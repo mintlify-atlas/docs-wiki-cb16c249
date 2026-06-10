@@ -60,7 +60,7 @@ Configured in `fineract-provider/src/main/java/org/apache/fineract/infrastructur
 | 2 | `RequestResponseFilter` | `infrastructure.core.filters` | Logs `[METHOD] URL → statusCode` at DEBUG level |
 | 3 | `CorrelationHeaderFilter` | `infrastructure.core.filters` | Reads `X-Correlation-ID` header (configurable via `fineract.correlation.header-name`), stores in MDC under key `correlationId` |
 | 4 | `CallerIpTrackingFilter` | `infrastructure.core.filters` | Optional (`fineract.ip-tracking.enabled`); extracts client IP from `X-Forwarded-For` and stores in request attribute `IP` |
-| 5 | `TwoFactorAuthenticationFilter` | `infrastructure.security` | Conditional on `fineract.security.two-factor.enabled`; validates TOTP token |
+| 5 | `TwoFactorAuthenticationFilter` | `infrastructure.security.filter` | Conditional on `fineract.security.two-factor.enabled`; validates TOTP token |
 | 6 | `FineractInstanceModeApiFilter` | `infrastructure.instancemode.filter` | Rejects requests not valid for the current instance mode (READ_ENABLED, WRITE_ENABLED, etc.) |
 | 7 | `LoanCOBApiFilter` | `infrastructure.jobs.filter` | Conditional; blocks loan-mutating requests for loans locked by COB batch processing |
 | 8 | `ProgressiveLoanModelCheckerFilter` | `infrastructure.jobs.filter` | Validates that progressive loan product endpoints are only called for compatible loan products |
@@ -161,13 +161,24 @@ At startup, `CommandHandlerProvider.afterPropertiesSet()` scans all Spring beans
 
 At dispatch time: `getHandler(entityName, actionName)` returns the `NewCommandSourceHandler` (interface: `fineract-core/src/main/java/org/apache/fineract/commands/handler/NewCommandSourceHandler.java`) bean for the matching entity+action pair.
 
-Example: a handler for loan creation would be annotated:
+Example: the real loan creation handler in `fineract-loan`:
 ```java
+// fineract-loan/.../portfolio/loanaccount/handler/LoanApplicationSubmittalCommandHandler.java
+@Service
+@RequiredArgsConstructor
 @CommandType(entity = "LOAN", action = "CREATE")
-public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements NewCommandSourceHandler {
-    public CommandProcessingResult processCommand(JsonCommand command) { ... }
+public class LoanApplicationSubmittalCommandHandler implements NewCommandSourceHandler {
+    private final LoanApplicationWritePlatformService writePlatformService;
+
+    @Transactional
+    @Override
+    public CommandProcessingResult processCommand(final JsonCommand command) {
+        return this.writePlatformService.submitApplication(command);
+    }
 }
 ```
+
+The service implementation (e.g. `LoanApplicationWritePlatformServiceJpaRepositoryImpl`) is **not** annotated `@CommandType` and does **not** implement `NewCommandSourceHandler` — it is a plain service called by the thin handler wrapper. All handlers follow this dedicated `*CommandHandler` class pattern (see `fineract-provider/.../handler/` and `fineract-loan/.../handler/` packages).
 
 ### Step 9: Handler Executes Domain Logic → `CommandProcessingResult`
 
@@ -208,7 +219,7 @@ Read-only endpoints annotated `@GET` do **not** use the command bus. They:
 3. Do not write to `m_portfolio_command_source`
 4. Are not subject to idempotency checks
 
-`ApiRequestParameterHelper` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/ApiRequestJsonSerializationSettings.java`) builds `ApiRequestJsonSerializationSettings` from query params to control field inclusion, pretty-printing, and template embedding.
+`ApiRequestParameterHelper` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/ApiRequestParameterHelper.java`) builds `ApiRequestJsonSerializationSettings` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/ApiRequestJsonSerializationSettings.java`) from query params to control field inclusion, pretty-printing, and template embedding.
 
 ---
 
@@ -221,7 +232,7 @@ Key `m_portfolio_command_source` columns:
 - `command_as_json` — raw request JSON (possibly sanitized)
 - `maker_id` — FK to `m_appuser`
 - `made_on_date_utc` — `OffsetDateTime`
-- `status` — `0=INITIAL`, `1=AWAITING_APPROVAL`, `2=PROCESSED`, `3=REJECTED`, `4=ERROR`, `5=UNDER_PROCESSING`
+- `status` — `0=INVALID`, `1=PROCESSED`, `2=AWAITING_APPROVAL`, `3=REJECTED`, `4=UNDER_PROCESSING`, `5=ERROR`
 - `idempotency_key` — stored for duplicate detection
 - `result`, `result_status_code` — response replay for idempotent requests
 - `client_ip` — populated by `IpAddressUtils.getClientIp()`

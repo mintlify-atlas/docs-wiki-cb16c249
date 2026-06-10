@@ -17,8 +17,8 @@ A loan product in Apache Fineract is a reusable template that defines every nume
 | `…/loanproduct/domain/InterestMethod.java` | Enum: DECLINING_BALANCE, FLAT |
 | `…/loanproduct/domain/AmortizationMethod.java` | Enum: EQUAL_PRINCIPAL, EQUAL_INSTALLMENTS |
 | `…/loanproduct/domain/InterestCalculationPeriodMethod.java` | Enum: DAILY, SAME_AS_REPAYMENT_PERIOD |
-| `…/loanproduct/domain/LoanScheduleType.java` (in loanschedule package) | Enum: CUMULATIVE, PROGRESSIVE |
-| `…/loanproduct/domain/LoanScheduleProcessingType.java` (in loanschedule package) | Enum: HORIZONTAL, VERTICAL |
+| `…/loanaccount/loanschedule/domain/LoanScheduleType.java` | Enum: CUMULATIVE, PROGRESSIVE |
+| `…/loanaccount/loanschedule/domain/LoanScheduleProcessingType.java` | Enum: HORIZONTAL, VERTICAL |
 | `…/loanproduct/domain/AllocationType.java` | Enum: PENALTY, FEE, PRINCIPAL, INTEREST |
 | `…/loanproduct/domain/PaymentAllocationType.java` | Enum: 12 cross-product of DueType × AllocationType |
 | `…/loanproduct/domain/PaymentAllocationTransactionType.java` | Enum: transaction types that have allocation rules |

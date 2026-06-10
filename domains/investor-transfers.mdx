@@ -160,10 +160,10 @@ File: `fineract-investor/src/main/java/org/apache/fineract/investor/cob/loan/Loa
 This implements `LoanCOBBusinessStep` and runs within the standard loan COB job.
 
 **What it does per loan:**
-1. Fetches all `ExternalAssetOwnerTransfer` rows where `loanId = loan.getId()`, `settlementDate = today (COB business date)`, and `status` is in `PENDING_STATUSES` (`PENDING`, `PENDING_INTERMEDIATE`) or `BUYBACK_STATUSES` (`BUYBACK`, `BUYBACK_INTERMEDIATE`).
-2. For **PENDING** transfers: calls `LoanTransferabilityService.isTransferable(loan, transfer)`. If non-transferable, sets `status = DECLINED` with the appropriate `subStatus`. If transferable, transitions status to `ACTIVE` and creates an `ExternalAssetOwnerTransferLoanMapping` row.
-3. For **BUYBACK** transfers: reverses the active loan mapping, transitions transfer to terminal state, generates reversal GL entries via `InvestorAccountingHelper`.
-4. Fires `LoanOwnershipTransferBusinessEvent` and `LoanAccountSnapshotBusinessEvent` after each successful transfer.
+1. Fetches all `ExternalAssetOwnerTransfer` rows where `loanId = loan.getId()`, `settlementDate = today (COB business date)`, and `status` is in `PENDING_STATUSES` (`PENDING_INTERMEDIATE`, `PENDING`) or `BUYBACK_STATUSES` (`BUYBACK_INTERMEDIATE`, `BUYBACK`).
+2. For **PENDING / PENDING_INTERMEDIATE** transfers: calls `LoanTransferabilityService.isTransferable(loan, transfer)`. If non-transferable, sets `status = DECLINED` with the appropriate `subStatus`. If transferable, calls `sellAssetOrDecline()` which transitions the pending transfer to `ACTIVE` (for `PENDING`) or `ACTIVE_INTERMEDIATE` (for `PENDING_INTERMEDIATE`), creates an `ExternalAssetOwnerTransferLoanMapping` row, and posts GL journal entries via `loanJournalEntryPoster.postJournalEntriesForExternalOwnerTransfer()` (which delegates to `AccountingServiceImpl` → `InvestorAccountingHelper`).
+3. For **BUYBACK / BUYBACK_INTERMEDIATE** transfers: looks up the corresponding `ACTIVE` or `ACTIVE_INTERMEDIATE` transfer for the same loan and owner. If found: sets `effectiveDateTo = settlementDate` on the active transfer, deletes the `ExternalAssetOwnerTransferLoanMapping`, and posts reversal GL entries. If no active transfer is found (loan was never actually sold), sets `status = CANCELLED` with `subStatus = UNSOLD`.
+4. Fires `LoanOwnershipTransferBusinessEvent` and `LoanAccountSnapshotBusinessEvent` after each successful transfer (for DECLINED transfers, only `LoanOwnershipTransferBusinessEvent` is fired).
 
 `FUTURE_DATE_9999_12_31` is used as the `effectiveDateTo` sentinel for open-ended active transfers.
 
@@ -230,22 +230,33 @@ sequenceDiagram
     participant WS as ExternalAssetOwnersWriteService
     participant DB as m_external_asset_owner_transfer
     participant COB as LoanAccountOwnerTransferBusinessStep
-    participant ACCT as InvestorAccountingHelper
+    participant ACCT as AccountingServiceImpl/InvestorAccountingHelper
 
     API->>WS: saleLoanByLoanId(command)
     WS->>DB: INSERT transfer (status=PENDING, settlementDate=T+1)
     Note over DB: Transfer awaits COB on T+1
 
-    COB->>DB: SELECT WHERE loanId=X AND settlementDate=today AND status IN (PENDING)
-    COB->>COB: LoanTransferabilityService.isTransferable(loan, transfer)
-    alt transferable
-        COB->>DB: UPDATE transfer SET status=ACTIVE, effectiveDateTo=9999-12-31
-        COB->>DB: INSERT ExternalAssetOwnerTransferLoanMapping
-        COB->>ACCT: createDebitJournalEntryForInvestor(...)
-        COB->>ACCT: createCreditJournalEntryForInvestor(...)
-        COB-->>COB: fire LoanOwnershipTransferBusinessEvent
-    else not transferable
-        COB->>DB: UPDATE transfer SET status=DECLINED, subStatus=BALANCE_ZERO
+    COB->>DB: SELECT WHERE loanId=X AND settlementDate=today AND status IN (PENDING, PENDING_INTERMEDIATE, BUYBACK, BUYBACK_INTERMEDIATE)
+    alt PENDING or PENDING_INTERMEDIATE transfer
+        COB->>COB: LoanTransferabilityService.isTransferable(loan, transfer)
+        alt transferable
+            COB->>DB: SET status=ACTIVE (or ACTIVE_INTERMEDIATE), effectiveDateTo=9999-12-31
+            COB->>DB: INSERT ExternalAssetOwnerTransferLoanMapping
+            COB->>ACCT: postJournalEntriesForExternalOwnerTransfer(loan, transfer, previousOwner)
+            COB-->>COB: fire LoanOwnershipTransferBusinessEvent + LoanAccountSnapshotBusinessEvent
+        else not transferable
+            COB->>DB: SET status=DECLINED, subStatus=BALANCE_ZERO (or BALANCE_NEGATIVE)
+        end
+    else BUYBACK or BUYBACK_INTERMEDIATE transfer
+        COB->>DB: find ACTIVE (or ACTIVE_INTERMEDIATE) transfer for same loan+owner
+        alt active transfer found
+            COB->>DB: SET active transfer effectiveDateTo=settlementDate
+            COB->>DB: DELETE ExternalAssetOwnerTransferLoanMapping
+            COB->>ACCT: postJournalEntriesForExternalOwnerTransfer(loan, buybackTransfer, null)
+            COB-->>COB: fire LoanOwnershipTransferBusinessEvent + LoanAccountSnapshotBusinessEvent
+        else no active transfer found
+            COB->>DB: SET status=CANCELLED, subStatus=UNSOLD
+        end
     end
 ```
 

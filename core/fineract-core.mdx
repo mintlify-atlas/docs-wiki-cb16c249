@@ -34,7 +34,10 @@ The `fineract-core` module is the shared kernel that every other Fineract module
 | `org.apache.fineract.infrastructure.core.aop` | `FlushModeAspect`, `@WithFlushMode` annotation |
 | `org.apache.fineract.infrastructure.core.annotation` | `@WithFlushMode` annotation definition |
 | `org.apache.fineract.commands.domain` | `CommandWrapper`, `CommandSource`, `CommandWrapperConstants`, `CommandProcessingResultType` |
-| `org.apache.fineract.commands.service` | `CommandWrapperBuilder`, `SynchronousCommandProcessingService`, `CommandHandlerProvider`, `IdempotencyKeyResolver` |
+| `org.apache.fineract.commands.service` | `CommandWrapperBuilder`, `SynchronousCommandProcessingService`, `PortfolioCommandSourceWritePlatformService`, `CommandSourceService`, `IdempotencyKeyResolver`, `IdempotencyKeyGenerator` |
+| `org.apache.fineract.commands.provider` | `CommandHandlerProvider` — looks up `NewCommandSourceHandler` beans by `@CommandType` annotation |
+| `org.apache.fineract.commands.configuration` | `RetryConfigurationAssembler` — resilience4j retry config for command persistence |
+| `org.apache.fineract.commands.jobs` | `PurgeProcessedCommandsTasklet`, `PurgeProcessedCommandsConfig` — Spring Batch job to purge old `m_portfolio_command_source` rows |
 | `org.apache.fineract.commands.handler` | `NewCommandSourceHandler` interface — implemented per entity action |
 | `org.apache.fineract.infrastructure.event.business` | `BusinessEvent`, `BusinessEventListener`, `AbstractBusinessEvent`, `BusinessEventNotifierService` |
 | `org.apache.fineract.infrastructure.event.external` | External event pipeline, `ExternalEvent` entity, `ExternalEventService`, `ExternalEventProducer`, Avro serializers |
@@ -192,16 +195,35 @@ Located in `org.apache.fineract.infrastructure.core.exceptionmapper`:
 | Mapper | Handles | HTTP Code |
 |---|---|---|
 | `PlatformApiDataValidationExceptionMapper` | `PlatformApiDataValidationException` | 400 |
+| `PlatformDomainRuleExceptionMapper` | `AbstractPlatformDomainRuleException` | 403 |
 | `PlatformDataIntegrityExceptionMapper` | `PlatformDataIntegrityException` | 403 |
+| `PlatformResourceNotFoundExceptionMapper` | `AbstractPlatformResourceNotFoundException` | 404 |
+| `PlatformInternalServerExceptionMapper` | `PlatformInternalServerException` | 500 |
+| `PlatformServiceUnavailableExceptionMapper` | `PlatformServiceUnavailableException` | 503 |
+| `PlatformRequestBodyItemLimitValidationExceptionMapper` | Request body item limit exceeded | 400 |
 | `AccessDeniedExceptionMapper` | Spring's `AccessDeniedException` | 403 |
 | `BadCredentialsExceptionMapper` | Spring's `BadCredentialsException` | 401 |
+| `UnAuthenticatedUserExceptionMapper` | Unauthenticated user | 401 |
 | `NoAuthorizationExceptionMapper` | `NoAuthorizationException` | 403 |
 | `InvalidJsonExceptionMapper` | `InvalidJsonException` | 400 |
-| `InvalidTenantIdentifierExceptionMapper` | `InvalidTenantIdentifierException` | 400 |
+| `JsonSyntaxExceptionMapper` | Gson `JsonSyntaxException` | 400 |
+| `MalformedJsonExceptionMapper` | Malformed JSON | 400 |
+| `JsonPathExceptionMapper` | JSONPath exceptions | 400 |
+| `InvalidTenantIdentifierExceptionMapper` | `InvalidTenantIdentifierException` | 401 |
 | `JpaOptimisticLockExceptionMapper` | JPA `OptimisticLockException` | 409 |
+| `JakartaOptimisticLockExceptionMapper` | Jakarta `OptimisticLockException` | 409 |
+| `OptimisticLockExceptionMapper` | Generic optimistic lock | 409 |
 | `ConcurrencyFailureExceptionMapper` | Spring `ConcurrencyFailureException` | 409 |
-| `DefaultExceptionMapper` | Anything else | 500 |
+| `UnsupportedCommandExceptionMapper` | `UnsupportedCommandException` | 400 |
+| `UnsupportedParameterExceptionMapper` | `UnsupportedParameterException` | 400 |
+| `UnrecognizedQueryParamExceptionMapper` | `UnrecognizedQueryParamException` | 400 |
+| `JakartaValidationExceptionMapper` | Jakarta Bean Validation | 400 |
+| `JobIsNotFoundOrNotEnabledExceptionMapper` | Job not found/enabled | 403 |
+| `InvalidInstanceTypeMethodExceptionMapper` | Invalid instance type | 405 |
+| `UnsupporterOperationExceptionMapper` | Unsupported operation | 501 |
+| `RollbackTransactionNotApprovedExceptionMapper` | `RollbackTransactionNotApprovedException` | 200 (returns result) |
 | `IdempotentCommandExceptionMapper` | `AbstractIdempotentCommandException` | varies |
+| `DefaultExceptionMapper` | Anything else | 500 |
 
 The `ErrorHandler` class in `exception/ErrorHandler.java` acts as the central `@ControllerAdvice` that delegates to these mappers.
 
@@ -386,7 +408,7 @@ Entities that need `Long` as their ID extend `AbstractPersistableCustom<Long>`. 
 ## Key Invariants and Gotchas
 
 <Note>
-`ThreadLocalContextUtil.reset()` is called in `TenantAwareBasicAuthenticationFilter` in the `finally` block of every request. Asynchronous jobs that need tenant context must call `ThreadLocalContextUtil.init(FineractContext)` before touching any data source or service.
+`ThreadLocalContextUtil.reset()` is called in `TenantAwareBasicAuthenticationFilter` (`fineract-security/src/main/java/org/apache/fineract/infrastructure/security/filter/TenantAwareBasicAuthenticationFilter.java`) in the `finally` block of every request. Asynchronous jobs that need tenant context must call `ThreadLocalContextUtil.init(FineractContext)` before touching any data source or service.
 </Note>
 
 <Warning>

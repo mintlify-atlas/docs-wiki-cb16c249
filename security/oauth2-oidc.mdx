@@ -212,7 +212,7 @@ public FineractJwtAuthenticationToken convert(Jwt jwt) {
 }
 ```
 
-The `JwtGrantedAuthoritiesConverter` extracts the `scope` claim as authorities (prefix `SCOPE_`). These are *in addition to* the `AppUser.getAuthorities()` — which means the authority list in the token may contain both Fineract permission codes and JWT scope claims.
+The `JwtGrantedAuthoritiesConverter` extracts the `scope` claim as authorities (prefix `SCOPE_`). For the internal (Fineract AS) JWT path these scope-derived authorities **replace** `AppUser.getAuthorities()` — the token carries only JWT scopes, not Fineract permission codes. Contrast this with `FineractOidcJwtAuthenticationConverter`, which always passes `appUser.getAuthorities()` (i.e., Fineract permission codes) to the token constructor.
 
 ---
 
@@ -308,7 +308,7 @@ Builds IdP-specific RP-Initiated Logout URLs based on `fineractProperties.getSec
 | `azure_ad` | `{issuer}/oauth2/v2.0/logout?post_logout_redirect_uri={uri}` |
 | `okta` | `{issuer}/v1/logout?id_token_hint={idToken}&post_logout_redirect_uri={uri}` |
 | `auth0` | `{issuer}/v2/logout?returnTo={uri}` |
-| `generic` | Delegates to Spring's auto-discovered `end_session_endpoint` |
+| `generic` (and any unrecognised value) | No IdP redirect — falls back to local `SimpleUrlLogoutSuccessHandler` pointing to `/login?logout` |
 
 ---
 

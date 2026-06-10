@@ -99,18 +99,35 @@ Interface at `fineract-progressive-loan/…/loanproduct/calc/EMICalculator.java`
 
 | Method | Description |
 |--------|-------------|
-| `generatePeriodInterestScheduleModel(periods, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` | Builds model from `LoanScheduleModelRepaymentPeriod` list |
-| `generateInstallmentInterestScheduleModel(installments, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` | Builds model from persisted `RepaymentScheduleInstallmentData` list |
-| `findRepaymentPeriod(model, fromDate, dueDate)` | Locates a period by date range |
-| `addDisbursement(model, disbursementDueDate, disbursedAmount)` | Applies a disbursement and recalculates EMIs forward |
-| `addCapitalizedIncome(model, transactionDueDate, transactionAmount)` | Applies capitalized income as principal increase |
-| `changeInterestRate(model, newInterestSubmittedOnDate, newInterestRate)` | Changes rate and recalculates from change date |
-| `addRepaymentPeriods(model, submittedOnDate, count, alreadyProcessed)` | Extends loan term |
-| `addBalanceCorrection(model, balanceCorrectionDate, amount)` | Adjusts outstanding balance (positive = increase, negative = decrease) |
-| `payInterest(model, fromDate, dueDate, transactionDate, amount)` | Records interest payment on a period |
-| `payPrincipal(model, fromDate, dueDate, transactionDate, amount)` | Records principal payment on a period |
-| `creditPrincipal(model, transactionDate, amount)` | Credits principal (e.g., chargeback) — increases outstanding |
-| `creditInterest(model, transactionDate, amount)` | Credits interest (e.g., chargeback) |
+| `generatePeriodInterestScheduleModel(periods, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` | Builds `ProgressiveLoanInterestScheduleModel` from `LoanScheduleModelRepaymentPeriod` list (used at origination / preview) |
+| `generateInstallmentInterestScheduleModel(installments, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` | Builds model from persisted `RepaymentScheduleInstallmentData` list (used for recalculation on active loans) |
+| `findRepaymentPeriod(model, fromDate, dueDate)` | Locates a `RepaymentPeriod` by exact `fromDate`/`dueDate` pair; returns `Optional` |
+| `addDisbursement(model, disbursementDueDate, disbursedAmount)` | Applies a disbursement and recalculates EMIs forward from the disbursement date |
+| `addCapitalizedIncome(model, transactionDueDate, transactionAmount)` | Applies capitalized income as a principal increase and triggers forward EMI recalculation |
+| `changeInterestRate(model, newInterestSubmittedOnDate, newInterestRate)` | Changes the interest rate and recalculates all EMIs from the change date forward |
+| `addRepaymentPeriods(model, submittedOnDate, count, alreadyProcessed)` | Extends the loan term by adding new repayment periods |
+| `addBalanceCorrection(model, balanceCorrectionDate, amount)` | Adjusts outstanding balance (negative = decrease, e.g. repayment; positive = increase, e.g. late fee) |
+| `payInterest(model, fromDate, dueDate, transactionDate, amount)` | Records an interest payment on the matching period |
+| `payPrincipal(model, fromDate, dueDate, transactionDate, amount)` | Records a principal payment on the matching period |
+| `creditPrincipal(model, transactionDate, amount)` | Credits principal (e.g., chargeback); increases outstanding and creates a virtual EMI |
+| `creditInterest(model, transactionDate, amount)` | Credits interest (e.g., chargeback); adds extra interest due |
+| `getDueAmounts(model, periodFromDate, periodDueDate, targetDate)` | Returns `PeriodDueDetails` with max due principal and max due interest for the requested day |
+| `getPeriodInterestTillDate(model, periodFromDate, periodDueDate, targetDate, includeChargebackInterest, fixedInterestTillDate)` | Sum of interest from the model on a given date; `fixedInterestTillDate=true` for accrual calculations |
+| `getOutstandingLoanBalanceOfPeriod(model, targetDate)` | Outstanding loan balance as of the target date |
+| `getOutstandingAmountsTillDate(model, targetDate)` | Returns `OutstandingDetails` (principal + interest outstanding) up to the target date |
+| `calculateRateFactorForRepaymentPeriod(repaymentPeriod, model)` | Computes and stores the rate factor for a single repayment period |
+| `getSumOfDueInterestsOnDate(model, subjectDate)` | Sum of all due interest amounts across the model on the given date |
+| `applyInterestPause(model, fromDate, endDate)` | Marks the date range as paused — no interest accrues; chargeback interest still counts |
+| `updateModelRepaymentPeriodsDuringReAge(model, loanTransactionDate, reAgeFirstDueDate, transactionDate, loanApplicationTerms, mc)` | Restructures repayment periods for a re-age transaction |
+| `recalculateModelOverdueAmountsTillDate(model, targetDate, prepayAttempt)` | Recalculates overdue balance corrections up to the target date; returns `true` if changes were made |
+| `getOutstandingInterestTillDate(model, tillDate)` | Sum of outstanding interest from the whole model up to the given date |
+| `precalculateReAgeEqualAmortizationAmount(model, transactionDate, reageParameter)` | Pre-calculates equal-amortization values for a re-age without applying them |
+| `reAgeEqualAmortization(model, transactionDate, reageParameter, feesPenaltiesOutstanding, feesPenaltiesEqualAmortizationValues)` | Applies equal amortization across re-aged periods |
+| `calculateEqualAmortizationValues(totalOutstanding, numberOfInstallments, installmentAmountInMultiplesOf, currency)` | Computes equal amortization split for a given outstanding amount |
+| `calculateAdjustedEqualAmortizationValues(outstanding, total, sumOfOtherValues, numberOfInstallments, installmentAmountInMultiplesOf, currency)` | Computes an adjusted equal amortization split when other components already have values |
+| `changeDueDate(model, loanApplicationTerms, targetRepaymentPeriodDueDate, newDueDate)` | Moves the due date of a specific repayment period |
+| `updateModelRepaymentPeriodsDuringReAmortization(model, transactionDate)` | Restructures repayment periods for a re-amortization transaction |
+| `updateModelRepaymentPeriodsDuringReAmortizationWithEqualInterestSplit(model, transactionDate)` | Re-amortization variant that splits interest equally across periods |
 
 ---
 
@@ -173,27 +190,32 @@ Class at `fineract-progressive-loan/…/loanproduct/calc/data/RepaymentPeriod.ja
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `previous` | `RepaymentPeriod` | `@JsonExclude`; nullable; forms a linked list |
-| `fromDate` | `LocalDate` | Inclusive start |
-| `dueDate` | `LocalDate` | Inclusive end |
-| `interestPeriods` | `List<InterestPeriod>` | Sub-periods within this repayment window |
-| `emi` | `Money` | Current target EMI |
-| `originalEmi` | `Money` | EMI at origination (before adjustments) |
-| `paidPrincipal` | `Money` | Accumulated principal paid |
-| `paidInterest` | `Money` | Accumulated interest paid |
-| `futureUnrecognizedInterest` | `Money` | Interest deferred to future periods |
-| `totalDisbursedAmount` | `Money` | Disbursements in this period |
-| `totalCapitalizedIncomeAmount` | `Money` | Capitalized income in this period |
-| `creditedPrincipalMovedDueReAge` | `Money` | Re-aging principal movement |
-| `creditedInterestMovedDueReAge` | `Money` | Re-aging interest movement |
-| `fixedInterest` | `Money` | Pre-computed interest for re-aged periods |
-| `isInterestMovedUpward` | boolean | Interest pushed forward due to early repayment |
-| `isInterestMovedDownward` | boolean | Interest moved back (re-age) |
-| `interestPaymentGrace` | boolean | No interest charged this period |
-| `reAged` | boolean | Period has been re-aged |
-| `reAgedEarlyRepaymentHolder` | boolean | Placeholder period for re-age early repayment |
-| `mc` | `MathContext` | `@JsonExclude` |
-| `loanProductRelatedDetail` | `ILoanConfigurationDetails` | `@JsonExclude` |
+| `previous` | `RepaymentPeriod` | `@JsonExclude`; nullable; forms a backward linked list |
+| `fromDate` | `LocalDate` | `@Getter @Setter` — inclusive start of repayment period |
+| `dueDate` | `LocalDate` | `@Getter @Setter` — inclusive end / due date |
+| `interestPeriods` | `List<InterestPeriod>` | `@Getter @Setter` — sub-periods within this repayment window |
+| `emi` | `Money` | `@Setter` — current target EMI |
+| `originalEmi` | `Money` | `@Setter` — EMI at origination (before adjustments) |
+| `paidPrincipal` | `Money` | Accumulated principal paid in this period |
+| `paidInterest` | `Money` | Accumulated interest paid in this period |
+| `futureUnrecognizedInterest` | `Money` | `@Setter` — interest deferred to future periods |
+| `totalDisbursedAmount` | `Money` | Disbursements applied within this period |
+| `totalCapitalizedIncomeAmount` | `Money` | Capitalized income applied within this period |
+| `loanProductRelatedDetail` | `ILoanConfigurationDetails` | `@JsonExclude`; `final` — product config (currency, interest method, etc.) |
+| `currency` | `MonetaryCurrency` | Derived from `loanProductRelatedDetail`; cached locally |
+| `creditedPrincipalMovedDueReAge` | `Money` | Re-aging principal movement (excluded from totals to avoid double-count) |
+| `creditedInterestMovedDueReAge` | `Money` | Re-aging interest movement (excluded from totals to avoid double-count) |
+| `fixedInterest` | `Money` | Pre-computed fixed interest for re-aged periods |
+| `isInterestMovedUpward` | `boolean` | Default `false`; interest pushed forward due to early repayment |
+| `isInterestMovedDownward` | `boolean` | Interest moved back (re-age) |
+| `interestPaymentGrace` | `boolean` | Default `false`; no interest charged this period |
+| `reAged` | `boolean` | Period has been re-aged |
+| `reAgedEarlyRepaymentHolder` | `boolean` | Placeholder period for re-age early repayment |
+| `mc` | `MathContext` | `@Getter @JsonExclude`; `final` |
+| `rateFactorPlus1Calculation` | `Memo<BigDecimal>` | `@JsonExclude` — memoised rate-factor + 1 |
+| `calculatedDueInterestCalculation` | `Memo<Money>` | `@JsonExclude` — memoised calculated due interest |
+| `dueInterestCalculation` | `Memo<Money>` | `@JsonExclude` — memoised capped due interest |
+| `outstandingBalanceCalculation` | `Memo<Money>` | `@JsonExclude` — memoised outstanding balance |
 
 **Key computed methods:**
 

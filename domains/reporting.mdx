@@ -234,7 +234,7 @@ Key constants:
 - `IDENTIFIER = "000000"` — default entity identifier
 - `UNITID_PURE = "Unit1"` — unit for pure (ratio) values
 - `UNITID_CUR = "Unit2"` — unit for monetary values
-- Schema reference URL: `"http://www.themix.org/sites/default/files/Taxonomy2010/dct/dc-all_2010-08-31.xsd"`
+- `schemaRef` namespace URI for `link` prefix: `"http://www.themix.org/sites/default/files/Taxonomy2010/dct/dc-all_2010-08-31.xsd"` — attached via `addNamespace("link", ...)` on the `<schemaRef>` element
 
 `build(MixReportXBRLData)` delegates to `build(Map<MixTaxonomyData, BigDecimal>, startDate, endDate, currency)`:
 1. Creates a root `<xbrl>` element.

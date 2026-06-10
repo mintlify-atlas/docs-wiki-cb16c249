@@ -182,6 +182,7 @@ Active when the `liquibase-only` Spring profile is in use (condition: `FineractL
 
 ```java
 @Conditional(FineractLiquibaseOnlyApplicationCondition.class)
+@Slf4j
 @EnableConfigurationProperties({ FineractProperties.class, LiquibaseProperties.class })
 @Import({ HikariCpConfig.class, JdbcConfig.class })
 @ComponentScan(basePackages = {
@@ -189,8 +190,17 @@ Active when the `liquibase-only` Spring profile is in use (condition: `FineractL
     "org.apache.fineract.infrastructure.core.service.database",
     "org.apache.fineract.infrastructure.core.service.tenant"
 })
-public class FineractLiquibaseOnlyApplicationConfiguration implements InitializingBean { ... }
+public class FineractLiquibaseOnlyApplicationConfiguration implements InitializingBean {
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Fineract is running in Liquibase only mode");
+    }
+}
 ```
+
+<Note>
+`FineractLiquibaseOnlyApplicationConfiguration` does **not** carry `@Configuration`. It is treated as a Spring configuration because it is registered as an `@Import` target from `ServerApplication`'s inner `Configuration` class. The `@Conditional` annotation activates it only when the `liquibase-only` condition is met.
+</Note>
 
 Key difference from `FineractWebApplicationConfiguration`: no `@EnableWebSecurity`, no full component scan, only migration services are loaded.
 
@@ -227,7 +237,10 @@ All values sourced from `fineract-provider/src/main/resources/application.proper
 | `server.tomcat.threads.min-spare` | `FINERACT_SERVER_TOMCAT_THREADS_MIN_SPARE` | `10` |
 | `server.tomcat.max-connections` | `FINERACT_SERVER_TOMCAT_MAX_CONNECTIONS` | `8192` |
 | `server.tomcat.accept-count` | `FINERACT_SERVER_TOMCAT_ACCEPT_COUNT` | `100` |
+| `server.tomcat.accesslog.enabled` | `FINERACT_SERVER_TOMCAT_ACCESSLOG_ENABLED` | `false` |
+| `server.tomcat.max-http-form-post-size` | `FINERACT_SERVER_TOMCAT_MAX_HTTP_FORM_POST_SIZE` | `2MB` |
 | `server.tomcat.max-keep-alive-requests` | `FINERACT_SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS` | `100` |
+| `server.tomcat.mbeanregistry.enabled` | `FINERACT_SERVER_TOMCAT_MBEANREGISTRY_ENABLED` | `false` |
 
 The bundled `keystore.jks` with password `openmf` is a **self-signed certificate for development only**. Production deployments must supply a proper keystore via `FINERACT_SERVER_SSL_KEY_STORE`.
 
@@ -269,6 +282,8 @@ Annotated `@ConfigurationProperties(prefix = "fineract")`. Every `fineract.*` ap
 | `FineractTenantProperties` | `fineract.tenant` | Default tenant DB host, port, credentials, encryption |
 | `FineractModeProperties` | `fineract.mode` | Flags: `read-enabled`, `write-enabled`, `batch-worker-enabled`, `batch-manager-enabled` |
 | `FineractSecurityProperties` | `fineract.security` | Basic auth, OAuth2, 2FA, CORS, OIDC federation |
+| `FineractCorrelationProperties` | `fineract.correlation` | HTTP correlation ID logging (`enabled`, `header-name`) |
+| `FineractIpTrackingProperties` | `fineract.ip-tracking` | Client IP tracking for audit (`enabled`) |
 | `FineractRemoteJobMessageHandlerProperties` | `fineract.remote-job-message-handler` | JMS/Kafka config for COB remote partitioning |
 | `FineractEventsProperties` | `fineract.events` | External event publishing settings |
 | `FineractJobProperties` | `fineract.job` | `loan-cob-enabled`, stuck-retry threshold, aggregation settings |

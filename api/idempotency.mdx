@@ -177,7 +177,7 @@ JPA entity mapped to `m_portfolio_command_source`:
 | `idempotency_key` | `idempotencyKey` | The resolved idempotency key; max length 50; used as duplicate detection key |
 | `action_name` | `actionName` | e.g. `"CREATE"`, `"APPROVE"` |
 | `entity_name` | `entityName` | e.g. `"LOAN"`, `"CLIENT"` |
-| `status` | `status` | Integer: 0=INITIAL, 1=AWAITING_APPROVAL, 2=PROCESSED, 3=REJECTED, 4=ERROR, 5=UNDER_PROCESSING |
+| `status` | `status` | Integer: 0=INVALID, 1=PROCESSED, 2=AWAITING_APPROVAL, 3=REJECTED, 4=UNDER_PROCESSING, 5=ERROR (see `CommandProcessingResultType` enum) |
 | `result` | `result` | Serialized JSON response body stored after successful execution |
 | `result_status_code` | `resultStatusCode` | HTTP status code stored alongside result (e.g. 200) |
 | `command_as_json` | `commandAsJson` | Original request JSON; may be sanitized if `sanitizeJsonKeys` is set |
@@ -219,7 +219,7 @@ private void exceptionWhenTheRequestAlreadyProcessed(CommandWrapper wrapper, Str
             }
             // retry=true: allow re-execution
         }
-        default -> { /* INITIAL, AWAITING_APPROVAL: continue */ }
+        default -> { /* INVALID (0), AWAITING_APPROVAL (2): continue */ }
     }
 }
 ```
@@ -231,11 +231,11 @@ private void exceptionWhenTheRequestAlreadyProcessed(CommandWrapper wrapper, Str
 | `CommandSource.status` | Behavior on duplicate request |
 |---|---|
 | `null` / row not found | First submission — proceed normally |
-| `UNDER_PROCESSING (5)` | Another thread is processing the same key right now → throw `IdempotentCommandProcessUnderProcessingException` (unless Resilience4j retry is in progress) |
-| `PROCESSED (2)` | Already succeeded → throw `IdempotentCommandProcessSucceedException`; caller replays stored response |
-| `ERROR (4)` | Previously failed → throw `IdempotentCommandProcessFailedException` (unless `retry=true`); caller replays stored error response |
-| `INITIAL (0)` | In-flight but not yet under processing → continue |
-| `AWAITING_APPROVAL (1)` | In maker-checker queue → continue |
+| `UNDER_PROCESSING (4)` | Another thread is processing the same key right now → throw `IdempotentCommandProcessUnderProcessingException` (unless Resilience4j retry is in progress) |
+| `PROCESSED (1)` | Already succeeded → throw `IdempotentCommandProcessSucceedException`; caller replays stored response |
+| `ERROR (5)` | Previously failed → throw `IdempotentCommandProcessFailedException` (unless `retry=true`); caller replays stored error response |
+| `INVALID (0)` | Treated as unrecognized status → continue normally |
+| `AWAITING_APPROVAL (2)` | In maker-checker queue → continue |
 
 ### Concurrent Submission Guard
 
@@ -329,9 +329,12 @@ The separation ensures the error state is persisted even though the main transac
 
 `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/FineractRequestContextHolder.java`
 
-Stores request-scoped attributes. Two backends:
-- When running in an HTTP request context: uses `HttpServletRequest.setAttribute()`/`getAttribute()`
-- When running outside HTTP context (e.g. batch jobs): falls back to a `ThreadLocal` map
+Stores request-scoped attributes. The lookup priority (in `getAttribute(key, request)`) is:
+1. `HttpServletRequest.getAttribute(key)` — when an `HttpServletRequest` parameter is provided
+2. `BatchRequestContextHolder` (thread-local `HashMap` per batch item) — when `BatchRequestContextHolder.isBatchRequest()` is true
+3. Spring `RequestContextHolder.getRequestAttributes()` with `SCOPE_REQUEST` — the default HTTP request scope provided by Spring's `DispatcherServlet` / `RequestContextFilter`
+
+When running completely outside of any request scope (e.g. Spring application events), `getAttribute()` returns `null`.
 
 Key attributes for idempotency:
 

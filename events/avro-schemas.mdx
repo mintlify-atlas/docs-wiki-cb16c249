@@ -1,7 +1,7 @@
 ---
 title: "Avro Schemas: Fineract Event Payload Definitions"
 sidebarTitle: Avro Schemas
-description: "Complete reference for all 84 Avro schemas in fineract-avro-schemas: root envelopes, domain schemas, BigDecimal encoding, code generation pipeline, and versioning conventions."
+description: "Complete reference for all 83 Avro schemas in fineract-avro-schemas: root envelopes, domain schemas, BigDecimal encoding, code generation pipeline, and versioning conventions."
 ---
 
 All external event payloads in Apache Fineract are serialised using Apache Avro. The `fineract-avro-schemas` module is the single source of truth for every schema definition. Generated Java classes are produced at Gradle build time and published as a library consumed by `fineract-core` and `fineract-provider`. Schema files live under `fineract-avro-schemas/src/main/avro/` and are organised into a two-level directory hierarchy: `<domain>/v1/<SchemaName>V1.avsc`.
@@ -198,7 +198,7 @@ When a breaking schema change is required (field removal or type change), a new 
 | `GroupGeneralDataV1.avsc` | `org.apache.fineract.avro.group.v1.GroupGeneralDataV1` | `id` (long), `accountNo`, `externalId`, `name`, `status`, `officeId`, `officeName`, `centerId`, `centerName`, `staffId`, `staffName` |
 | `GroupRoleDataV1.avsc` | `org.apache.fineract.avro.group.v1.GroupRoleDataV1` | `id` (long), `clientId`, `clientName`, `role`, `roleName` |
 
-### `loan/v1/` — 30 schemas
+### `loan/v1/` — 39 schemas
 
 This is the largest domain. Schemas reference each other extensively via Avro namespace-qualified names.
 

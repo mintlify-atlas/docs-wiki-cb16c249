@@ -30,7 +30,7 @@ The savings account subsystem is the central ledger abstraction for all demand-d
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsSchedularInterestPoster.java` | Batch scheduled poster |
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/search/SavingsAccountTransactionSearchService.java` | Advanced transaction search |
 | `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsAccountTransactionType.java` | Transaction-type enum |
-| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java` | Status enum (inside domain package) |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java` | Status enum (**fineract-core** module) |
 
 ---
 
@@ -146,7 +146,7 @@ stateDiagram-v2
     ACTIVE --> MATURED : maturity date reached [FD/RD]
 ```
 
-`SavingsAccountStatusType` enum values (file: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java`):
+`SavingsAccountStatusType` enum values (file: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java`):
 
 | Value | Constant |
 |---|---|

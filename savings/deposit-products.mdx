@@ -31,7 +31,7 @@ Deposit products in Apache Fineract are layered on top of the `SavingsProduct` b
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsProduct.java` | Base product entity — `m_savings_product` |
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/FixedDepositProduct.java` | FD product entity (discriminator 200) |
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/RecurringDepositProduct.java` | RD product entity (discriminator 300) |
-| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductTermAndPreClosure.java` | Product-level term/pre-closure — no dedicated table (embedded on product) |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductTermAndPreClosure.java` | Product-level term/pre-closure — `m_deposit_product_term_and_preclosure` |
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountTermAndPreClosure.java` | Account-level term/pre-closure — `m_deposit_account_term_and_preclosure` |
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositPreClosureDetail.java` | Embeddable pre-closure fields |
 | `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositTermDetail.java` | Embeddable term-range fields |
@@ -139,7 +139,9 @@ Additional association:
 ## `DepositProductTermAndPreClosure` — Product-Level Term Config
 
 **Class:** `org.apache.fineract.portfolio.savings.domain.DepositProductTermAndPreClosure`
-This entity has its own table (linked via `@OneToOne` from `FixedDepositProduct`). It embeds two objects:
+**Table:** `m_deposit_product_term_and_preclosure`
+
+This is a genuine `@Entity` with its own table, linked to `FixedDepositProduct` via `@OneToOne(mappedBy="product", CascadeType.ALL)`. The FK column on this side is `savings_product_id`. It embeds three objects: `DepositPreClosureDetail`, `DepositTermDetail`, and `DepositProductAmountDetails`.
 
 ### `DepositPreClosureDetail` (Embeddable)
 
@@ -442,7 +444,7 @@ Read-only DTO exposed to interop API consumers:
 ## Gotchas & Invariants
 
 - **Chart copy vs. product chart:** When a deposit account is created, `DepositAccountInterestRateChart.from(productChart)` _clones_ the product chart into `m_savings_account_interest_rate_chart`. Updates to the product chart after account creation do **not** propagate. Reopen or close-and-reopen is the only way to refresh.
-- **`DepositProductTermAndPreClosure` has no dedicated table:** Its fields are embedded in the product entity row via `@Embedded`-like delegation. However, it is a real `@Entity` with its own identity column. Do not confuse with `@Embeddable`.
+- **`DepositProductTermAndPreClosure` has its own table:** It is a real `@Entity` backed by `m_deposit_product_term_and_preclosure`, linked to the product via `@OneToOne` with FK `savings_product_id`. It also embeds `DepositProductAmountDetails` (min/default/max deposit amount), which is not part of `DepositProductTermAndPreClosure` itself on the account side.
 - **Maturity instruction:** `onAccountClosureType` stored in `DepositAccountTermAndPreClosure.on_account_closure_enum` drives post-maturity behavior. Code `300`/`400` (reinvest) triggers a new FD account creation.
 - **Pre-mature closure penalty:** Calculated by comparing the actual held period against the minimum deposit term using `DepositTermDetail.depositPeriod(start, end)`. If `preClosurePenalApplicable=false`, no reduction is applied.
 - **SINGLE_TABLE inheritance for `SavingsProduct`:** All three product types share `m_savings_product`. Adding a column to `FixedDepositProduct` that is NOT in `SavingsProduct` requires a nullable column in `m_savings_product` — Liquibase changesets must reflect this.

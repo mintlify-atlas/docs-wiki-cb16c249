@@ -13,7 +13,7 @@ Fineract's authorization model is a flat role-permission system layered on top o
 | File | Role |
 |---|---|
 | `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformSecurityContext.java` | Interface defining all authorization entry points for service-layer code |
-| `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformUserRightsContext.java` | Parent interface of `PlatformSecurityContext`; declares `isAuthenticated()` and `hasReadPermission()` etc. |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformUserRightsContext.java` | Parent interface of `PlatformSecurityContext`; declares a single method `isAuthenticated()` |
 | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/SpringSecurityPlatformSecurityContext.java` | Sole `@Service` implementation of `PlatformSecurityContext`; reads from `SecurityContextHolder` |
 | `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/AppUser.java` | JPA entity (`m_appuser`); implements `UserDetails`; contains all permission-check helpers |
 | `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Role.java` | JPA entity (`m_role`); has a many-to-many to `Permission` via `m_role_permission` |
@@ -24,7 +24,7 @@ Fineract's authorization model is a flat role-permission system layered on top o
 | `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/PasswordPreferencesApiResource.java` | REST resource for password policy configuration |
 | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/ForcePasswordResetException.java` | Domain rule exception for password-reset policy violations |
 | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/ResetPasswordException.java` | Thrown by `SpringSecurityPlatformSecurityContext.authenticatedUser()` when password has expired |
-| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/NoAuthorizationException.java` | Thrown when office-hierarchy access check fails |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/exception/NoAuthorizationException.java` | Thrown when office-hierarchy access check fails |
 | `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` | Declares `@EnableMethodSecurity` and URL-level authority rules |
 
 ---
@@ -33,7 +33,7 @@ Fineract's authorization model is a flat role-permission system layered on top o
 
 **File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformSecurityContext.java`
 
-Extends `PlatformUserRightsContext`. All service-layer code should inject this interface — never `SpringSecurityPlatformSecurityContext` directly.
+Extends `PlatformUserRightsContext` (which declares only `void isAuthenticated()`). All service-layer code should inject this interface — never `SpringSecurityPlatformSecurityContext` directly.
 
 ```java
 public interface PlatformSecurityContext extends PlatformUserRightsContext {

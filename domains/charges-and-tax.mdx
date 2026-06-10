@@ -18,8 +18,13 @@ The Charges, Tax, and Floating Rates subsystem spans three Gradle modules — `f
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeAppliesTo.java` | Enum: product type the charge applies to |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeCalculationType.java` | Enum: how the charge amount is computed |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargePaymentMode.java` | Enum: how the charge is collected |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeCalculationTypeConverter.java` | JPA `AttributeConverter` for `ChargeCalculationType` ↔ `Integer` |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargePaymentModeConverter.java` | JPA `AttributeConverter` for `ChargePaymentMode` ↔ `Integer` |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeRepository.java` | Spring Data JPA repository |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeRepositoryWrapper.java` | Repository wrapper with `findOneWithNotFoundDetection` |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeDropdownReadPlatformService.java` | Interface: filtered enum lists by `chargeAppliesTo` for UI dropdowns |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeDropdownReadPlatformServiceImpl.java` | Implementation of `ChargeDropdownReadPlatformService` |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeEnumerations.java` | Static helpers mapping enum values to `EnumOptionData` DTOs for API responses |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeReadPlatformService.java` | Read-side service interface |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeWritePlatformService.java` | Write-side service interface |
 | `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/handler/CreateChargeDefinitionCommandHandler.java` | CQRS handler: `CREATE_CHARGE` command |
@@ -30,6 +35,12 @@ The Charges, Tax, and Floating Rates subsystem spans three Gradle modules — `f
 
 **Exception classes** in `fineract-charge/.../exception/`:
 `ChargeNotFoundException`, `ChargeCannotBeDeletedException`, `ChargeCannotBeUpdatedException`, `ChargeCannotBeAppliedToException`, `ChargeIsNotActiveException`, `ChargeDueAtDisbursementCannotBePenaltyException`, `ChargeMustBePenaltyException`, `LoanChargeNotFoundException`, `LoanChargeCannotBeAddedException`, `LoanChargeCannotBeDeletedException`, `LoanChargeCannotBePayedException`, `LoanChargeCannotBeUpdatedException`, `LoanChargeCannotBeWaivedException`, `LoanChargeWaiveCannotBeReversedException`, `LoanChargeWithoutMandatoryFieldException`, `ShareAccountChargeWithoutMandatoryFieldException`
+
+**Key type from `fineract-core`** (shared across modules):
+
+| File | Purpose |
+|------|---------| 
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeTimeType.java` | Enum: when the charge is triggered (16 values; see enum reference below) |
 
 ### `fineract-tax`
 

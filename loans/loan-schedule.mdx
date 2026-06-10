@@ -32,7 +32,7 @@ The loan schedule subsystem converts a set of loan terms (principal, interest ra
 | `…/loanschedule/domain/LoanScheduleType.java` | Enum: CUMULATIVE, PROGRESSIVE |
 | `…/loanschedule/domain/LoanScheduleProcessingType.java` | Enum: HORIZONTAL, VERTICAL |
 | `…/loanschedule/domain/FinanicalFunctions.java` | PMT / financial math utilities |
-| `…/loanschedule/domain/LoanScheduleParams.java` | Mutable working state during generation |
+| `…/loanschedule/data/LoanScheduleParams.java` | Mutable working state during schedule generation (\`data/\` package) |
 | `…/loanschedule/domain/ScheduleCurrentPeriodParams.java` | Per-period state during generation loop |
 | `…/loanschedule/domain/LoanTermVariationParams.java` | Term variation inputs |
 | `…/loanschedule/domain/RecalculationDetail.java` | Holds a transaction for recalculation |
@@ -42,7 +42,6 @@ The loan schedule subsystem converts a set of loan terms (principal, interest ra
 | `…/loanschedule/data/LoanScheduleDTO.java` | DTO: model + installments result |
 | `…/loanschedule/data/LoanScheduleData.java` | Read-side DTO for API responses |
 | `…/loanschedule/data/LoanSchedulePeriodData.java` | Single period for API response |
-| `…/loanschedule/data/LoanScheduleParams.java` | Internal state bag for generation |
 | `…/loanschedule/service/LoanScheduleCalculationPlatformService.java` | Service interface |
 | `…/loanschedule/service/LoanScheduleHistoryReadPlatformService.java` | Read past schedules |
 | `…/loanschedule/service/LoanScheduleHistoryWritePlatformService.java` | Write schedule history |

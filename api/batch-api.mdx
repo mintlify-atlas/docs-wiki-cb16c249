@@ -1,7 +1,7 @@
 ---
 title: "Fineract Batch API: Strategies, Transactions, and Dependencies"
 sidebarTitle: "Batch API"
-description: "Deep dive into BatchApiResource, BatchRequest/BatchResponse fields, all 70+ CommandStrategy classes, ResolutionHelper dependency chaining, and transaction modes."
+description: "Deep dive into BatchApiResource, BatchRequest/BatchResponse fields, all 66 registered CommandStrategy implementations, ResolutionHelper dependency chaining, and transaction modes."
 ---
 
 The Fineract Batch API allows multiple logical HTTP operations to be submitted in a single HTTP round-trip. It maps each item in a JSON array to an internal `CommandStrategy`, executes them in dependency order, and returns a consolidated response array. The entry point is `BatchApiResource` (`fineract-core/src/main/java/org/apache/fineract/batch/api/BatchApiResource.java`) at `POST /api/v1/batches`. The orchestration layer is `BatchApiServiceImpl` (`fineract-core/src/main/java/org/apache/fineract/batch/service/BatchApiServiceImpl.java`), and per-request routing is handled by `CommandStrategyProvider` (`fineract-core/src/main/java/org/apache/fineract/batch/command/CommandStrategyProvider.java`).

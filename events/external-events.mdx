@@ -273,6 +273,12 @@ All classes are in `fineract-loan/src/main/java/org/apache/fineract/infrastructu
 | `LoanRefundPreBusinessEvent` | `loan/transaction/` | Before refund (implements `NoExternalEvent`) |
 | `LoanRefundPostBusinessEvent` | `loan/transaction/` | After refund |
 | `LoanCreditBalanceRefundPreBusinessEvent` | `loan/transaction/` | Before credit balance refund |
+| `LoanCreditBalanceRefundPostBusinessEvent` | `loan/transaction/` | After credit balance refund |
+| `LoanChargePaymentPreBusinessEvent` | `loan/transaction/` | Before charge payment |
+| `LoanChargePaymentPostBusinessEvent` | `loan/transaction/` | After charge payment |
+| `LoanChargeRefundBusinessEvent` | `loan/transaction/` | Charge refund posted |
+| `LoanChargeAdjustmentPreBusinessEvent` | `loan/transaction/` | Before charge adjustment |
+| `LoanChargeAdjustmentPostBusinessEvent` | `loan/transaction/` | After charge adjustment |
 | `LoanTransactionMerchantIssuedRefundPreBusinessEvent` | `loan/transaction/` | Before merchant refund |
 | `LoanTransactionMerchantIssuedRefundPostBusinessEvent` | `loan/transaction/` | After merchant refund |
 | `LoanTransactionPayoutRefundPreBusinessEvent` | `loan/transaction/` | Before payout refund |
@@ -334,7 +340,6 @@ All classes are in `fineract-loan/src/main/java/org/apache/fineract/infrastructu
 
 | Class | Module / Path | When Fired |
 |-------|--------------|------------|
-| `LoanChargeAdjustmentPostBusinessEvent` | `fineract-loan/.../loan/transaction/` | Charge adjustment posted |
 | `LoanJournalEntryCreatedBusinessEvent` | `fineract-loan/.../journalentry/` | Journal entry created (implements `NoExternalEvent`) |
 | `LoanAccountsStayedLockedBusinessEvent` | `fineract-provider/src/main/java/org/apache/fineract/cob/loan/` | COB: loans stayed locked past window |
 

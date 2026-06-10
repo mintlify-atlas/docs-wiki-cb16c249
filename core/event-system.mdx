@@ -30,12 +30,12 @@ Fineract's event system has two layers. The **internal layer** — `BusinessEven
 | `fineract-core/.../event/business/service/BusinessEventNotifierServiceImpl.java` | Full implementation with transactional awareness |
 | `fineract-core/.../event/business/service/ExternalBusinessEventConfigurationService.java` | Per-event-type enable/disable config |
 | `fineract-core/.../event/external/repository/domain/ExternalEvent.java` | JPA entity for `m_external_event` table |
-| `fineract-core/.../event/external/repository/domain/ExternalEventStatus.java` | Enum: `PENDING`, `SENT`, `ERROR` |
+| `fineract-core/.../event/external/repository/domain/ExternalEventStatus.java` | Enum: `TO_BE_SENT`, `SENT` |
 | `fineract-core/.../event/external/repository/ExternalEventRepository.java` | Spring Data JPA repository |
 | `fineract-core/.../event/external/service/ExternalEventService.java` | Serializes and persists `ExternalEvent` rows |
 | `fineract-core/.../event/external/producer/ExternalEventProducer.java` | Sends serialized events to external broker |
 | `fineract-core/.../event/external/producer/NoopExternalEventProducer.java` | Default no-op producer (disabled by default) |
-| `fineract-core/.../event/external/jobs/SendAsynchronousEventsTasklet.java` | Spring Batch tasklet: reads PENDING events, sends via producer |
+| `fineract-core/.../event/external/jobs/SendAsynchronousEventsTasklet.java` | Spring Batch tasklet: reads `TO_BE_SENT` events, sends via producer |
 | `fineract-core/.../event/external/service/serialization/serializer/BusinessEventSerializer.java` | Per-event Avro serializer interface |
 | `fineract-core/.../event/external/service/serialization/serializer/BusinessEventSerializerFactory.java` | Looks up the right serializer by event type |
 | `fineract-core/.../event/external/service/serialization/mapper/support/AvroDateTimeMapper.java` | MapStruct mapper: `LocalDate`/`OffsetDateTime` ↔ Avro |
@@ -183,13 +183,13 @@ Table: `m_external_event`
 | `schema` | `schema` | `String` | Avro schema name/version |
 | `data` | `data` | `byte[]` | Avro binary payload (`LAZY` fetch) |
 | `created_at` | `createdAt` | `OffsetDateTime` | Set at persist time |
-| `status` | `status` | `ExternalEventStatus` | `PENDING`, `SENT`, `ERROR` |
+| `status` | `status` | `ExternalEventStatus` | `TO_BE_SENT` (initial), `SENT` (after delivery) |
 | `sent_at` | `sentAt` | `OffsetDateTime` | Set when `SendAsynchronousEventsTasklet` sends |
 | `idempotency_key` | `idempotencyKey` | `String` | Prevents duplicate sends |
 | `business_date` | `businessDate` | `LocalDate` | Business date at event creation time |
 | `aggregate_root_id` | `aggregateRootId` | `Long` | ID of the aggregate root (for partitioning) |
 
-`ExternalEventStatus` enum values: `PENDING`, `SENT` (after successful delivery), `ERROR`.
+`ExternalEventStatus` enum values (`fineract-core/.../event/external/repository/domain/ExternalEventStatus.java`): `TO_BE_SENT` (persisted on creation), `SENT` (set after `ExternalEventProducer.sendEvents` succeeds). There is no `PENDING` or `ERROR` value in the enum.
 
 ---
 
@@ -205,7 +205,7 @@ Called from `BusinessEventNotifierServiceImpl` (either directly or from `beforeC
 3. Calls `dataEnricherProcessor.enrich(avroDto)` for any data enrichment.
 4. Serializes to `ByteBuffer` via the Avro-generated `toByteBuffer()`.
 5. Generates `idempotencyKey` via `ExternalEventIdempotencyKeyGenerator`.
-6. Constructs and persists an `ExternalEvent` row with `status = PENDING`.
+6. Constructs and persists an `ExternalEvent` row with `status = TO_BE_SENT`.
 
 ### Step 2: SendAsynchronousEventsTasklet
 
@@ -213,7 +213,7 @@ Called from `BusinessEventNotifierServiceImpl` (either directly or from `beforeC
 
 A Spring Batch `Tasklet` run on a schedule (typically every few seconds). It:
 1. Checks `isDownstreamChannelEnabled()` — whether a non-noop producer is configured.
-2. Reads a batch of `ExternalEventView` records with `status = PENDING` (paged via `Pageable`).
+2. Reads a batch of `ExternalEventView` records with `status = TO_BE_SENT` (paged via `Pageable`, ordered by `businessDate ASC, id ASC`).
 3. Groups events by `aggregateRootId` (the partition key).
 4. For each group, calls `messageFactory.buildMessageBytes(events)` to produce Avro `MessageV1` bytes.
 5. Calls `eventProducer.sendEvents(partitions)` — the map is `aggregateRootId → List<byte[]>`.

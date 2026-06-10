@@ -61,13 +61,15 @@ This utility class parses common URL query parameters from `jakarta.ws.rs.core.M
 | `commandId(queryParams)` | `commandId` | Retrieve an existing `CommandSource` by ID |
 | `extractFieldsForResponseIfProvided(queryParams)` | `fields` | Comma-separated set of field names to include in response |
 | `extractAssociationsForResponseIfProvided(queryParams)` | `associations` | Comma-separated associations to embed |
-| `excludeAssociationsForResponseIfProvided(queryParams, fields)` | `exclude` | Associations to strip from embedded set |
+| `excludeAssociationsForResponseIfProvided(queryParams, fields)` | `exclude` | Associations to strip from embedded set (takes `MultivaluedMap` query params) |
+| `excludeAssociationsForResponseIfProvided(commaSeparatedParameters, fields)` | — | Overload taking a raw comma-separated `String` instead of query params; removes named associations from `fields` set |
 | `extractLocale(queryParams)` | `locale` | `Locale` for date/number parsing (e.g. `en_GB`) |
 | `parameterType(queryParams)` | `parameterType` | Boolean flag |
 | `template(queryParams)` | `template` | Returns template/metadata alongside payload when `true` |
 | `makerCheckerable(queryParams)` | `makerCheckerable` | Enables maker-checker routing |
 | `includeJson(queryParams)` | `includeJson` | Include raw JSON in audit response |
 | `genericResultSet(queryParams)` | `genericResultSet` | Return datatable query as generic row set |
+| `genericResultSetPassed(queryParams)` | `genericResultSet` | Returns `true` if the `genericResultSet` query param was present at all (regardless of value) |
 
 ---
 

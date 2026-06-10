@@ -272,12 +272,13 @@ The COB job accepts a single Spring Batch `JobParameter` named `SpringBatchJobCo
 **Config file:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanInlineCOBConfig.java`
 **Conditional:** `LoanCOBEnabledCondition` (`fineract-provider/.../cob/conditions/LoanCOBEnabledCondition.java`)
 
-The inline job `INLINE_LOAN_COB` uses a simplified single-step pipeline without remote partitioning:
+The inline job `INLINE_LOAN_COB` uses a simplified three-step pipeline without remote partitioning:
 
 ```
 inlineLoanCOBJob
   ├── inlineLoanCOBBuildExecutionContextStep  (InlineLoanCOBBuildExecutionContextTasklet)
-  └── inlineLoanCOBStep                       (reader=InlineCOBLoanItemReader, processor=InlineCOBLoanItemProcessor, writer=InlineCOBLoanItemWriter)
+  ├── inlineLoanCOBStep                       (reader=InlineCOBLoanItemReader, processor=InlineCOBLoanItemProcessor, writer=InlineCOBLoanItemWriter)
+  └── inlineCOBResetContextStep               (ResetContextTasklet — resets ActionContext.DEFAULT)
 ```
 
 `InlineCOBLoanItemReader` (`fineract-provider/.../cob/loan/InlineCOBLoanItemReader.java`) reads its loan ID list directly from the job execution context key `LoanCOBConstant.COB_PARAMETER` (set to a `List<Long>` by the calling code) rather than querying the database.

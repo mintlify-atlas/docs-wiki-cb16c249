@@ -187,6 +187,7 @@ Header name for idempotency key is read from `CommandProperties.idemPotencyKeyHe
 
 `CommandConstants` defines:
 ```java
+COMMAND_JSON_CLASS_ATTRIBUTE   = "@class"               // JSON type discriminator attribute name
 COMMAND_HTTP_HEADER_REQUEST_ID = "x-fineract-request-id"
 COMMAND_HTTP_HEADER_TENANT_ID  = "Fineract-Platform-TenantId"
 COMMAND_HTTP_HEADER_IP         = "IP"
@@ -360,7 +361,7 @@ Requires `fineract.command.disruptor.enabled=true`. Provides a `Disruptor<Comman
 The new `fineract-command` bus operates **independently** of the legacy system in `fineract-core`. The two are not wired together. The legacy system uses:
 
 - `CommandWrapper` (`fineract-core/.../commands/domain/CommandWrapper.java`) — routing key `(actionName, entityName)`
-- `NewCommandSourceHandler` (`fineract-core/.../commands/handler/NewCommandSourceHandler.java`) — handler interface with `processWithClosureTransaction(JsonCommand)` and `processWithoutClosureTransaction(JsonCommand)`
+- `NewCommandSourceHandler` (`fineract-core/.../commands/handler/NewCommandSourceHandler.java`) — handler interface with a single method `processCommand(JsonCommand): CommandProcessingResult`
 - `CommandHandlerProvider` (`fineract-core/.../commands/provider/CommandHandlerProvider.java`) — looks up handlers by `@CommandType` annotation
 - `SynchronousCommandProcessingService` (`fineract-core/.../commands/service/SynchronousCommandProcessingService.java`) — the legacy dispatcher
 - `PortfolioCommandSourceWritePlatformService` — the entry point called from REST resources

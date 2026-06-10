@@ -265,6 +265,8 @@ spec:
           failureThreshold: 3
         env:
         - { name: FINERACT_NODE_ID, value: '1' }
+        # NOTE: the manifest uses FINERACT_HIKARI_DRIVER_CLASS_NAME but application.properties
+        # maps FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME — this env var is effectively ignored.
         - { name: FINERACT_HIKARI_DRIVER_CLASS_NAME,
             value: org.mariadb.jdbc.Driver }
         - { name: FINERACT_HIKARI_JDBC_URL,
@@ -416,6 +418,7 @@ minikube service mifos-community
 | Single replica | `fineract-server-deployment.yml` does not set `replicas`; defaults to 1 |
 | No resource quotas | No `LimitRange` or `ResourceQuota` namespaced |
 | Community UI pinned to `master` | `openmf/web-app:master` is a floating tag |
+| Wrong driver env var name | `fineract-server-deployment.yml` sets `FINERACT_HIKARI_DRIVER_CLASS_NAME` but `application.properties` maps `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` to `spring.datasource.hikari.driverClassName`. The manifest's variable name is therefore silently ignored and the default PostgreSQL driver loads instead. Workaround: replace `FINERACT_HIKARI_DRIVER_CLASS_NAME` with `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` in the manifest. |
 
 ---
 

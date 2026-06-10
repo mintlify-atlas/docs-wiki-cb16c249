@@ -92,13 +92,12 @@ When an API operation (e.g., a repayment posting) targets a loan whose `last_clo
 
 The split is controlled by Spring properties and their corresponding environment variables:
 
-| Property | Environment variable equivalent | Effect |
-|----------|----------------------------------|--------|
-| `fineract.mode.batch-enabled` | `FINERACT_MODE_BATCH_ENABLED` | Enables the batch subsystem (required for COB) |
-| Checked via `BatchManagerCondition` | `FINERACT_MODE_BATCH_MANAGER_ENABLED` (Spring Batch property) | Activates manager-side beans |
-| Checked via `BatchWorkerCondition` | `FINERACT_MODE_BATCH_WORKER_ENABLED` (Spring Batch property) | Activates worker-side beans |
+| Property | Environment variable | Default | Effect |
+|----------|----------------------|---------|--------|
+| `fineract.mode.batch-manager-enabled` | `FINERACT_MODE_BATCH_MANAGER_ENABLED` | `true` | Activates manager-side beans; checked by `BatchManagerCondition` via `FineractProperties.getMode().isBatchManagerEnabled()` |
+| `fineract.mode.batch-worker-enabled` | `FINERACT_MODE_BATCH_WORKER_ENABLED` | `true` | Activates worker-side beans; checked by `BatchWorkerCondition` via `FineractProperties.getMode().isBatchWorkerEnabled()` |
 
-`FineractInstanceModeConstants` (`fineract-provider/...instancemode/api/FineractInstanceModeConstants.java`) defines the canonical property names: `fineract.mode.read-enabled`, `fineract.mode.write-enabled`, `fineract.mode.batch-enabled`.
+`FineractInstanceModeConstants` (`fineract-core/.../instancemode/api/FineractInstanceModeConstants.java`) defines several mode property name constants including `FINERACT_MODE_BATCH_ENABLE_PROPERTY = "fineract.mode.batch-enabled"`, which is used by the `FineractInstanceModeApiFilter` to restrict API access. Note that this constant is distinct from the `batch-manager-enabled` / `batch-worker-enabled` properties that actually govern Spring bean activation.
 
 ## Business Date and COB Date
 
@@ -122,7 +121,7 @@ A loan's `last_closed_business_date` column tracks the last COB date that was su
 
 When the scheduled COB job fails to run for one or more calendar days (e.g., due to an outage), catch-up mode replays the COB job for each missed day in sequence until the oldest unprocessed loan is caught up to the current COB date. The `IS_CATCH_UP_PARAMETER_NAME` (`"IS_CATCH_UP"`) flag is stored in the job execution context to signal catch-up behavior to the partitioner and ID retrieval service.
 
-`COBCatchUpService` (`fineract-cob/.../cob/service/COBCatchUpService.java`) interface:
+`COBCatchUpService` (`fineract-provider/.../cob/service/COBCatchUpService.java`) interface:
 ```java
 void unlockHardLockedLoans();
 OldestCOBProcessedLoanDTO getOldestCOBProcessedLoan();
@@ -162,7 +161,7 @@ Same three endpoints as `LoanCOBCatchUpApiResource` but for working-capital loan
 |--------|------|-------------|
 | `GET` | `/v1/loans/locked?page=0&limit=50` | Paginated list of locked loan IDs as `LoanAccountLockResponseDTO` |
 
-Backed by `LoanAccountLockService` (`fineract-cob/.../cob/service/LoanAccountLockService.java`).
+Backed by `LoanAccountLockService` (`fineract-provider/.../cob/service/LoanAccountLockService.java`).
 
 ### `ConfigureBusinessStepApiResource`
 **Path:** `/v1/jobs`

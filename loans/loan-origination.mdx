@@ -64,7 +64,7 @@ The entire module is gated by a Spring Boot conditional property:
 fineract:
   module:
     loan-origination:
-      enabled: true   # default: false
+      enabled: true   # default: true (env var: FINERACT_MODULE_LOAN_ORIGINATION_ENABLED)
 ```
 
 The condition class is `LoanOriginationModuleIsEnabledCondition`, located at `fineract-loan-origination/src/main/java/org/apache/fineract/portfolio/loanorigination/config/LoanOriginationModuleIsEnabledCondition.java`. It extends `PropertiesCondition` from `org.apache.fineract.infrastructure.core.condition` and delegates to:

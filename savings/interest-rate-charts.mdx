@@ -136,7 +136,7 @@ public class InterestRateChartSlab extends AbstractPersistableCustom<Long> {
 | Column | Java Field | Type | Notes |
 |---|---|---|---|
 | `description` | `description` | `String` | Nullable label |
-| `period_type_enum` | `periodType` | `Integer` → `SavingsPeriodFrequencyType` | DAYS=1, WEEKS=2, MONTHS=3, YEARS=4 |
+| `period_type_enum` | `periodType` | `Integer` → `SavingsPeriodFrequencyType` | DAYS=0, WEEKS=1, MONTHS=2, YEARS=3, INVALID=4 |
 | `from_period` | `fromPeriod` | `Integer` | Lower bound (inclusive) |
 | `to_period` | `toPeriod` | `Integer` | Upper bound (inclusive); null = open upper |
 | `amount_range_from` | `amountRangeFrom` | `BigDecimal(19,6)` | Used when `isPrimaryGroupingByAmount=true` |
@@ -146,15 +146,15 @@ public class InterestRateChartSlab extends AbstractPersistableCustom<Long> {
 
 ### Period Type Options
 
-`SavingsPeriodFrequencyType` (referenced from `fineract-core`):
+`SavingsPeriodFrequencyType` (file: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsPeriodFrequencyType.java`):
 
 | Value | Constant | `ChronoUnit` used in `depositPeriod()` |
 |---|---|---|
-| 0 | `INVALID` | — |
-| 1 | `DAYS` | `ChronoUnit.DAYS` (exact) |
-| 2 | `WEEKS` | `ChronoUnit.WEEKS` |
-| 3 | `MONTHS` | `ChronoUnit.MONTHS` |
-| 4 | `YEARS` | `ChronoUnit.YEARS` |
+| 0 | `DAYS` | `ChronoUnit.DAYS` (exact) |
+| 1 | `WEEKS` | `ChronoUnit.WEEKS` |
+| 2 | `MONTHS` | `ChronoUnit.MONTHS` |
+| 3 | `YEARS` | `ChronoUnit.YEARS` |
+| 4 | `INVALID` | — |
 
 `depositPeriod(periodStartDate, periodEndDate)` computes the integer number of units between the two dates using the slab's `periodType`. This value is then tested via `isPeriodBetween(compare)`.
 

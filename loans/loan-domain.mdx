@@ -13,7 +13,7 @@ The loan domain is the central pillar of Apache Fineract's lending module. Every
 | File (relative to `fineract-loan/src/main/java/`) | Role |
 |---|---|
 | `…/loanaccount/domain/Loan.java` | Root JPA aggregate for the `m_loan` table |
-| `…/loanaccount/domain/LoanStatus.java` | Enum for loan lifecycle states with integer codes |
+| `…/loanaccount/domain/LoanStatus.java` | Enum for loan lifecycle states with integer codes (module: `fineract-core`) |
 | `…/loanaccount/domain/LoanEvent.java` | Enum of domain events that drive state transitions |
 | `…/loanaccount/domain/LoanLifecycleStateMachine.java` | Interface for validating and executing state transitions |
 | `…/loanaccount/domain/DefaultLoanLifecycleStateMachine.java` | Spring `@Component` implementation of `LoanLifecycleStateMachine` |
@@ -110,7 +110,7 @@ private LocalDate overpaidOnDate;       // column: overpaidon_date
 
 ## `LoanStatus` Enum
 
-File: `…/loanaccount/domain/LoanStatus.java`
+File: `fineract-core/…/loanaccount/domain/LoanStatus.java`
 
 | Enum Constant | Integer Code | Description |
 |---|---|---|
@@ -135,9 +135,11 @@ Integer codes are stored in `m_loan.loan_status_id`. The `LoanStatusConverter` J
 
 File: `…/loanaccount/domain/LoanEvent.java`
 
-Defines every domain action that may trigger a state transition. Key values:
+Defines every domain action that may trigger a state transition. Complete list of enum values (in declaration order):
 
-`LOAN_CREATED`, `LOAN_REJECTED`, `LOAN_WITHDRAWN`, `LOAN_APPROVED`, `LOAN_APPROVAL_UNDO`, `LOAN_DISBURSED`, `LOAN_DISBURSAL_UNDO`, `LOAN_REPAYMENT_OR_WAIVER`, `REPAID_IN_FULL`, `WRITE_OFF_OUTSTANDING`, `WRITE_OFF_OUTSTANDING_UNDO`, `LOAN_RESCHEDULE`, `LOAN_OVERPAYMENT`, `LOAN_CHARGE_PAYMENT`, `LOAN_ADJUST_TRANSACTION`, `LOAN_INITIATE_TRANSFER`, `LOAN_REJECT_TRANSFER`, `LOAN_WITHDRAW_TRANSFER`, `LOAN_COMPLETE_TRANSFER`, `LOAN_CREDIT_BALANCE_REFUND`, `LOAN_CHARGEBACK`, `LOAN_CHARGE_ADDED`, `LOAN_CHARGE_ADJUSTMENT`, `LOAN_CONTRACT_TERMINATION`.
+`LOAN_CREATED`, `LOAN_REJECTED`, `LOAN_WITHDRAWN`, `LOAN_APPROVED`, `LOAN_APPROVAL_UNDO`, `LOAN_RECOVERY_PAYMENT`, `LOAN_DISBURSED`, `LOAN_DISBURSAL_UNDO`, `LOAN_DISBURSAL_UNDO_LAST`, `LOAN_REPAYMENT_OR_WAIVER`, `REPAID_IN_FULL`, `WRITE_OFF_OUTSTANDING`, `WRITE_OFF_OUTSTANDING_UNDO`, `LOAN_RESCHEDULE`, `INTERST_REBATE_OWED`, `LOAN_OVERPAYMENT`, `LOAN_CHARGE_PAYMENT`, `LOAN_CLOSED`, `LOAN_EDIT_MULTI_DISBURSE_DATE`, `LOAN_REFUND`, `LOAN_FORECLOSURE`, `LOAN_ADJUST_TRANSACTION`, `LOAN_INITIATE_TRANSFER`, `LOAN_REJECT_TRANSFER`, `LOAN_WITHDRAW_TRANSFER`, `LOAN_COMPLETE_TRANSFER`, `LOAN_CREDIT_BALANCE_REFUND`, `LOAN_CHARGEBACK`, `LOAN_CHARGE_ADDED`, `LOAN_CHARGE_ADJUSTMENT`, `LOAN_CONTRACT_TERMINATION`.
+
+> **Note:** `INTERST_REBATE_OWED` is a misspelling preserved from the original implementation (missing the 'E' in `INTEREST`). Do not "correct" this in code — the enum name is part of the public API.
 
 ---
 
@@ -479,4 +481,4 @@ sequenceDiagram
 - **`LoanTransaction` immutability**: All monetary fields (`principalPortion`, etc.) are set once by the transaction processor. Direct mutation outside the processor contract will corrupt accounting.
 - **`LoanRepaymentScheduleInstallment.resetDerivedComponents()`**: Must be called before re-running the transaction processor during recalculation. Failure to reset produces cumulative double-counting.
 - **`ACTIVE` ↔ `CLOSED_OBLIGATIONS_MET` round-trip**: `determineAndTransition()` can move a closed loan back to `ACTIVE` if a chargeback or charge addition creates outstanding balance. This is by design.
-- **`m_loan.loan_status_id` is not an ordinal**: The integer codes are not sequential. Code 11 is missing. Always use `LoanStatus.fromInt()`.
+- **`LoanTransactionType` integer codes are not sequential**: `m_loan_transaction.transaction_type_enum` stores integer codes that are not contiguous — code `11` is unused/reserved. Always use `LoanTransactionType.fromInt()` for conversion; never rely on ordinal arithmetic. Similarly `LoanStatus` codes skip from `304` to `400` — use `LoanStatus.fromInt()` for the same reason.

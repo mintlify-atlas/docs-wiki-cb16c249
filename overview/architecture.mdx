@@ -114,13 +114,14 @@ The `SecurityFilterChain` bean is built with `HttpSecurity`. Filters in order:
 | Filter Class | Package | Purpose |
 |---|---|---|
 | `TenantAwareBasicAuthenticationFilter` | `fineract-security/.../security/filter/` | Extracts `Authorization: Basic` + `Fineract-Platform-TenantId` header; resolves `FineractPlatformTenant`; stores in `ThreadLocalContextUtil` |
-| `TwoFactorAuthenticationFilter` | `fineract-provider/.../security/filter/` | Checks TOTP token when `fineract.security.2fa.enabled=true` |
-| `CorrelationHeaderFilter` | `fineract-core/.../core/filters/` | Populates MDC with `X-Correlation-ID` |
-| `CallerIpTrackingFilter` | `fineract-core/.../core/filters/` | Tracks client IP for audit (when `fineract.ip-tracking.enabled=true`) |
-| `FineractInstanceModeApiFilter` | `fineract-core/.../instancemode/filter/` | Rejects requests incompatible with current instance mode (read/write/batch flags) |
-| `LoanCOBApiFilter` | `fineract-core/.../jobs/filter/` | Blocks loan write ops when account is locked by COB; redirects to inline COB if needed |
-| `IdempotencyStoreFilter` | `fineract-core/.../core/filters/` | Looks up idempotency key; returns cached result if command already processed |
-| `RequestResponseFilter` | `fineract-core/.../core/filters/` | Logs request/response |
+| `RequestResponseFilter` | `fineract-core/.../core/filters/` | Logs request/response; added after `ExceptionTranslationFilter` |
+| `CorrelationHeaderFilter` | `fineract-core/.../core/filters/` | Populates MDC with `X-Correlation-ID`; added after `RequestResponseFilter` |
+| `TwoFactorAuthenticationFilter` | `fineract-security/.../security/filter/` | Checks TOTP token when `fineract.security.2fa.enabled=true`; added after `CorrelationHeaderFilter` (conditional) |
+| `CallerIpTrackingFilter` | `fineract-core/.../core/filters/` | Tracks client IP for audit; added after `RequestResponseFilter` when `fineract.ip-tracking.enabled=true` (conditional) |
+| `FineractInstanceModeApiFilter` | `fineract-core/.../instancemode/filter/` | Rejects requests incompatible with current instance mode (read/write/batch flags); added after `CorrelationHeaderFilter` |
+| `ProgressiveLoanModelCheckerFilter` | `fineract-provider/.../jobs/filter/` | Recalculates progressive loan interest schedule model when stale; inserted before `LoanCOBApiFilter` (or after `FineractInstanceModeApiFilter` when COB helper absent) |
+| `LoanCOBApiFilter` | `fineract-provider/.../jobs/filter/` | Blocks loan write ops when account is locked by COB; redirects to inline COB if needed (conditional on `LoanCOBFilterHelper` bean presence) |
+| `IdempotencyStoreFilter` | `fineract-core/.../core/filters/` | Looks up idempotency key; returns cached result if command already processed; added after `LoanCOBApiFilter` (or `FineractInstanceModeApiFilter`) |
 
 Session policy is `STATELESS` (JWT / Basic only). Method security is enabled via `@EnableMethodSecurity` on `SecurityConfig`.
 
@@ -244,9 +245,9 @@ The Close of Business engine is a **Spring Batch** partitioned job:
 | `BatchManagerCondition` | Evaluates `fineract.mode.batch-manager-enabled` |
 | `BatchWorkerCondition` | Evaluates `fineract.mode.batch-worker-enabled` |
 
-**COB Business Steps in `fineract-provider`** (all implement `COBBusinessStep<Loan>`):
+**COB Business Steps implementing `LoanCOBBusinessStep` (extends `COBBusinessStep<Loan>`):**
 
-| Step Class | Package |
+| Step Class | Module / Path |
 |---|---|
 | `AccrualActivityPostingBusinessStep` | `fineract-provider/.../cob/loan/` |
 | `AddPeriodicAccrualEntriesBusinessStep` | `fineract-provider/.../cob/loan/` |
@@ -256,6 +257,10 @@ The Close of Business engine is a **Spring Batch** partitioned job:
 | `CheckDueInstallmentsBusinessStep` | `fineract-provider/.../cob/loan/` |
 | `CheckLoanRepaymentDueBusinessStep` | `fineract-provider/.../cob/loan/` |
 | `CheckLoanRepaymentOverdueBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `LoanInterestRecalculationCOBBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `SetLoanDelinquencyTagsBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `UpdateLoanArrearsAgingBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `LoanAccountOwnerTransferBusinessStep` | `fineract-investor/.../investor/cob/loan/` |
 
 ### 6. Event Bus
 

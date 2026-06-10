@@ -22,7 +22,7 @@ Apache Fineract's HTTP Basic Authentication subsystem is responsible for identif
 | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/AuthTenantDetailsServiceJdbc.java` | Loads `FineractPlatformTenant` from the master DB by tenant identifier |
 | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/AuthTenantDetailsService.java` | Interface for `AuthTenantDetailsServiceJdbc` |
 | `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/PlatformRequestLog.java` | Timing/logging DTO serialised to the DEBUG log per request |
-| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/InvalidTenantIdentifierException.java` | Thrown when `Fineract-Platform-TenantId` header is missing or unknown; mapped to HTTP 400 |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/exception/InvalidTenantIdentifierException.java` | Thrown when `Fineract-Platform-TenantId` header is missing or unknown; mapped to HTTP 400 |
 | `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/ThreadLocalContextUtil.java` | Thread-local store for the resolved `FineractPlatformTenant` and business dates |
 | `fineract-provider/src/main/resources/application.properties` | Source of all `FINERACT_SECURITY_*` env-var defaults |
 
@@ -38,13 +38,13 @@ Apache Fineract's HTTP Basic Authentication subsystem is responsible for identif
 | 2 | `RequestResponseFilter` | `addFilterAfter(…, ExceptionTranslationFilter.class)` | `fineract-core/.../filters/RequestResponseFilter.java` |
 | 3 | `CallerIpTrackingFilter` *(optional)* | `addFilterAfter(…, RequestResponseFilter.class)` | `fineract-core/.../filters/CallerIpTrackingFilter.java` |
 | 4 | `CorrelationHeaderFilter` | `addFilterAfter(…, RequestResponseFilter.class)` | `fineract-core/.../filters/CorrelationHeaderFilter.java` |
-| 5 | `TwoFactorAuthenticationFilter` *(optional)* | `addFilterAfter(…, CorrelationHeaderFilter.class)` | `fineract-security/.../filter/TwoFactorAuthenticationFilter.java` |
-| 6 | `FineractInstanceModeApiFilter` | `addFilterAfter(…, CorrelationHeaderFilter.class)` | `fineract-core/.../filter/FineractInstanceModeApiFilter.java` |
+| 5 | `FineractInstanceModeApiFilter` | `addFilterAfter(…, CorrelationHeaderFilter.class)` | `fineract-core/.../instancemode/filter/FineractInstanceModeApiFilter.java` |
+| 6 | `TwoFactorAuthenticationFilter` *(optional)* | `addFilterAfter(…, CorrelationHeaderFilter.class)` | `fineract-security/.../filter/TwoFactorAuthenticationFilter.java` |
 | 7 | `LoanCOBApiFilter` *(optional)* | `addFilterAfter(…, FineractInstanceModeApiFilter.class)` | `fineract-provider/.../jobs/filter/LoanCOBApiFilter.java` |
 | 8 | `ProgressiveLoanModelCheckerFilter` | before `LoanCOBApiFilter` or after `FineractInstanceModeApiFilter` | `fineract-provider/.../jobs/filter/ProgressiveLoanModelCheckerFilter.java` |
 | 9 | `IdempotencyStoreFilter` | after `LoanCOBApiFilter` or `FineractInstanceModeApiFilter` | `fineract-core/.../filters/IdempotencyStoreFilter.java` |
 
-`CallerIpTrackingFilter` is only added when `fineractProperties.getIpTracking().isEnabled()`. `LoanCOBApiFilter` and `ProgressiveLoanModelCheckerFilter` are only added when `loanCOBFilterHelper != null` (i.e., the Loan COB batch module is on the classpath). `TwoFactorAuthenticationFilter` is only added when `fineractProperties.getSecurity().getTwoFactor().isEnabled()`.
+`CallerIpTrackingFilter` is only added when `fineractProperties.getIpTracking().isEnabled()`. `LoanCOBApiFilter` and `ProgressiveLoanModelCheckerFilter` are only added when `loanCOBFilterHelper != null` (i.e., the Loan COB batch module is on the classpath). `TwoFactorAuthenticationFilter` is only added when `fineractProperties.getSecurity().getTwoFactor().isEnabled()`. Both `FineractInstanceModeApiFilter` and `TwoFactorAuthenticationFilter` are anchored after `CorrelationHeaderFilter`; because `FineractInstanceModeApiFilter` is registered unconditionally on line 424 of `SecurityConfig.java` and `TwoFactorAuthenticationFilter` conditionally on line 438, Spring Security inserts the unconditional filter first.
 
 ### Session Policy
 
