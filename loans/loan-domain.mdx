@@ -1,0 +1,482 @@
+---
+title: "Fineract Loan Domain Model: Entities & State Machine"
+sidebarTitle: "Loan Domain"
+description: "Deep reference for the Loan JPA entity, LoanStatus, LoanTransactionType, LoanCharge, repayment schedule installments, lifecycle state machine, and the service layer that orchestrates it all."
+---
+
+The loan domain is the central pillar of Apache Fineract's lending module. Everything from application submission to write-off is modelled through a handful of JPA entities that live in the `fineract-loan` module under `org.apache.fineract.portfolio.loanaccount.domain`. Understanding the field layout of each entity, the valid state transitions, and how the service layer wires them together is prerequisite knowledge for any code change that touches a loan.
+
+---
+
+## File Inventory
+
+| File (relative to `fineract-loan/src/main/java/`) | Role |
+|---|---|
+| `…/loanaccount/domain/Loan.java` | Root JPA aggregate for the `m_loan` table |
+| `…/loanaccount/domain/LoanStatus.java` | Enum for loan lifecycle states with integer codes |
+| `…/loanaccount/domain/LoanEvent.java` | Enum of domain events that drive state transitions |
+| `…/loanaccount/domain/LoanLifecycleStateMachine.java` | Interface for validating and executing state transitions |
+| `…/loanaccount/domain/DefaultLoanLifecycleStateMachine.java` | Spring `@Component` implementation of `LoanLifecycleStateMachine` |
+| `…/loanaccount/domain/LoanTransaction.java` | JPA entity for `m_loan_transaction`; every monetary event |
+| `…/loanaccount/domain/LoanTransactionType.java` | Enum of all transaction types with integer codes |
+| `…/loanaccount/domain/LoanCharge.java` | JPA entity for `m_loan_charge` |
+| `…/loanaccount/domain/LoanRepaymentScheduleInstallment.java` | JPA entity for `m_loan_repayment_schedule` |
+| `…/loanaccount/domain/LoanDisbursementDetails.java` | JPA entity for `m_loan_disbursement_detail` (multi-tranche) |
+| `…/loanaccount/domain/LoanOfficerAssignmentHistory.java` | JPA entity for `m_loan_officer_assignment_history` |
+| `…/loanaccount/domain/LoanSummary.java` | Embedded balance totals on `Loan` |
+| `…/loanaccount/domain/LoanPaymentAllocationRule.java` | Loan-level copy of payment allocation rules (progressive loans) |
+| `…/loanaccount/domain/LoanCreditAllocationRule.java` | Loan-level credit allocation rules |
+| `…/loanaccount/domain/LoanRepository.java` | Spring Data JPA repository |
+| `…/loanaccount/domain/LoanRepositoryWrapper.java` | Repository wrapper with convenience finders and exception handling |
+| `…/loanaccount/service/LoanApplicationWritePlatformService.java` | Interface: submit/approve/reject/withdraw loan applications |
+| `…/loanaccount/service/LoanTransactionService.java` | Spring `@Component` for schedule-related transaction logic |
+| `…/loanaccount/service/LoanChargeWritePlatformService.java` | Interface: add/update/waive/pay/delete charges |
+| `…/loanaccount/service/LoanReadPlatformService.java` | Interface: read loan data and schedule |
+| `…/loanaccount/service/LoanAssembler.java` | Interface: constructs `Loan` from API JSON |
+
+---
+
+## The `Loan` Entity (`m_loan`)
+
+`Loan` is annotated `@Entity @Table(name = "m_loan")` and extends `AbstractAuditableWithUTCDateTimeCustom<Long>`. It carries a `@Version int version` field for optimistic locking. Every mutable field uses `@Setter` (or `@Setter(AccessLevel.PACKAGE)` for sensitive ones like `loanStatus`).
+
+### Identity and Reference fields
+
+```java
+@Column(name = "account_no", length = 20, unique = true, nullable = false)
+private String accountNumber;
+
+@Column(name = "external_id")
+private ExternalId externalId;
+
+@ManyToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "product_id", nullable = false)
+private LoanProduct loanProduct;
+
+@ManyToOne @JoinColumn(name = "client_id")
+private Client client;
+
+@ManyToOne @JoinColumn(name = "group_id")
+private Group group;
+
+@Enumerated @Column(name = "loan_type_enum", nullable = false)
+private AccountType loanType;  // INDIVIDUAL / GROUP / JLG / GLIM
+
+@Column(name = "loan_transaction_strategy_code", nullable = false)
+private String transactionProcessingStrategyCode;
+```
+
+### Embedded terms — `LoanProductRelatedDetail`
+
+```java
+@Embedded
+private LoanProductRelatedDetail loanRepaymentScheduleDetail;
+```
+
+`LoanProductRelatedDetail` (file: `…/loanproduct/domain/LoanProductRelatedDetail.java`) is `@Embeddable` and holds all the numerical loan terms that are copied from the product at origination: `principal`, `nominalInterestRatePerPeriod`, `annualNominalInterestRate`, `interestMethod`, `interestCalculationPeriodMethod`, `repayEvery`, `repaymentPeriodFrequencyType`, `numberOfRepayments`, `amortizationMethod`, `loanScheduleType`, `loanScheduleProcessingType`, and more. See [Loan Products](./loan-products) for the full field list.
+
+### Status and date fields
+
+```java
+@Column(name = "loan_status_id", nullable = false)
+@Convert(converter = LoanStatusConverter.class)
+private LoanStatus loanStatus;
+
+private LocalDate submittedOnDate;      // column: submittedon_date
+private LocalDate approvedOnDate;       // column: approvedon_date
+private LocalDate expectedDisbursementDate; // column: expected_disbursedon_date
+private LocalDate actualDisbursementDate;   // column: disbursedon_date
+private LocalDate closedOnDate;         // column: closedon_date
+private LocalDate writtenOffOnDate;     // column: writtenoffon_date
+private LocalDate rescheduledOnDate;    // column: rescheduledon_date
+private LocalDate expectedMaturityDate; // column: expected_maturedon_date
+private LocalDate actualMaturityDate;   // column: maturedon_date
+private LocalDate overpaidOnDate;       // column: overpaidon_date
+```
+
+### Collections
+
+| Field | Cascade | Table / Mapping |
+|---|---|---|
+| `Set<LoanCharge> charges` | `CascadeType.ALL` | `m_loan_charge.loan_id` |
+| `List<LoanRepaymentScheduleInstallment> repaymentScheduleInstallments` | `ALL` | `m_loan_repayment_schedule.loan_id` |
+| `List<LoanTransaction> loanTransactions` | `ALL` | `m_loan_transaction.loan_id` |
+| `List<LoanDisbursementDetails> disbursementDetails` | `ALL` | `m_loan_disbursement_detail.loan_id` |
+| `List<LoanOfficerAssignmentHistory> loanOfficerHistory` | `ALL` | `m_loan_officer_assignment_history.loan_id` |
+| `List<LoanPaymentAllocationRule> paymentAllocationRules` | `ALL` | mapped by `loan` |
+| `List<LoanCreditAllocationRule> creditAllocationRules` | `ALL` | mapped by `loan` |
+
+---
+
+## `LoanStatus` Enum
+
+File: `…/loanaccount/domain/LoanStatus.java`
+
+| Enum Constant | Integer Code | Description |
+|---|---|---|
+| `INVALID` | `0` | Sentinel / default null-safe value |
+| `SUBMITTED_AND_PENDING_APPROVAL` | `100` | Application submitted, awaiting approval |
+| `APPROVED` | `200` | Approved but not yet disbursed |
+| `ACTIVE` | `300` | Disbursed, has outstanding balance |
+| `TRANSFER_IN_PROGRESS` | `303` | Loan transfer initiated |
+| `TRANSFER_ON_HOLD` | `304` | Transfer rejected, on hold |
+| `WITHDRAWN_BY_CLIENT` | `400` | Client withdrew their application |
+| `REJECTED` | `500` | Application rejected by staff |
+| `CLOSED_OBLIGATIONS_MET` | `600` | Fully repaid |
+| `CLOSED_WRITTEN_OFF` | `601` | Outstanding balance written off |
+| `CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT` | `602` | Outstanding amount rescheduled |
+| `OVERPAID` | `700` | Payments exceeded loan balance |
+
+Integer codes are stored in `m_loan.loan_status_id`. The `LoanStatusConverter` Jakarta `AttributeConverter` handles ORM conversion.
+
+---
+
+## `LoanEvent` Enum
+
+File: `…/loanaccount/domain/LoanEvent.java`
+
+Defines every domain action that may trigger a state transition. Key values:
+
+`LOAN_CREATED`, `LOAN_REJECTED`, `LOAN_WITHDRAWN`, `LOAN_APPROVED`, `LOAN_APPROVAL_UNDO`, `LOAN_DISBURSED`, `LOAN_DISBURSAL_UNDO`, `LOAN_REPAYMENT_OR_WAIVER`, `REPAID_IN_FULL`, `WRITE_OFF_OUTSTANDING`, `WRITE_OFF_OUTSTANDING_UNDO`, `LOAN_RESCHEDULE`, `LOAN_OVERPAYMENT`, `LOAN_CHARGE_PAYMENT`, `LOAN_ADJUST_TRANSACTION`, `LOAN_INITIATE_TRANSFER`, `LOAN_REJECT_TRANSFER`, `LOAN_WITHDRAW_TRANSFER`, `LOAN_COMPLETE_TRANSFER`, `LOAN_CREDIT_BALANCE_REFUND`, `LOAN_CHARGEBACK`, `LOAN_CHARGE_ADDED`, `LOAN_CHARGE_ADJUSTMENT`, `LOAN_CONTRACT_TERMINATION`.
+
+---
+
+## `LoanLifecycleStateMachine`
+
+**Interface:** `…/loanaccount/domain/LoanLifecycleStateMachine.java`
+
+```java
+LoanStatus dryTransition(LoanEvent loanEvent, Loan loan);   // preview only
+void transition(LoanEvent loanEvent, Loan loan);             // mutates loan.loanStatus
+void determineAndTransition(Loan loan, LocalDate transactionDate); // auto-determine event
+```
+
+**Implementation:** `DefaultLoanLifecycleStateMachine` (`@Component`, `@RequiredArgsConstructor`)
+
+- On every `transition()` call, it calls `loanBalanceService.updateLoanSummaryDerivedFields(loan)` first, then `internalTransition()`.
+- `internalTransition()` calls `getNextStatus(LoanEvent, Loan)` to compute the new state, sets `loan.setLoanStatus(newStatus)`, then fires `LoanStatusChangedBusinessEvent` via `BusinessEventNotifierService`.
+- After transition it clears date fields that no longer apply (e.g., after moving back to `SUBMITTED_AND_PENDING_APPROVAL` it nulls `approvedOnDate`).
+- `determineAndTransition()` inspects `loan.getSummary()` balances to infer the correct event rather than requiring the caller to supply one. This is used after bulk transaction reprocessing.
+
+### State Machine Diagram
+
+```mermaid
+stateDiagram-v2
+    [*] --> SUBMITTED_AND_PENDING_APPROVAL : LOAN_CREATED
+    SUBMITTED_AND_PENDING_APPROVAL --> APPROVED : LOAN_APPROVED
+    SUBMITTED_AND_PENDING_APPROVAL --> REJECTED : LOAN_REJECTED
+    SUBMITTED_AND_PENDING_APPROVAL --> WITHDRAWN_BY_CLIENT : LOAN_WITHDRAWN
+    APPROVED --> SUBMITTED_AND_PENDING_APPROVAL : LOAN_APPROVAL_UNDO
+    APPROVED --> ACTIVE : LOAN_DISBURSED
+    ACTIVE --> APPROVED : LOAN_DISBURSAL_UNDO
+    ACTIVE --> CLOSED_OBLIGATIONS_MET : REPAID_IN_FULL
+    ACTIVE --> CLOSED_WRITTEN_OFF : WRITE_OFF_OUTSTANDING
+    ACTIVE --> CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT : LOAN_RESCHEDULE
+    ACTIVE --> OVERPAID : LOAN_OVERPAYMENT
+    ACTIVE --> TRANSFER_IN_PROGRESS : LOAN_INITIATE_TRANSFER
+    CLOSED_OBLIGATIONS_MET --> ACTIVE : LOAN_REPAYMENT_OR_WAIVER (chargeback/charge added)
+    CLOSED_OBLIGATIONS_MET --> OVERPAID : LOAN_OVERPAYMENT
+    CLOSED_WRITTEN_OFF --> ACTIVE : WRITE_OFF_OUTSTANDING_UNDO
+    OVERPAID --> CLOSED_OBLIGATIONS_MET : LOAN_CREDIT_BALANCE_REFUND
+    OVERPAID --> ACTIVE : LOAN_REPAYMENT_OR_WAIVER (balance restored)
+    TRANSFER_IN_PROGRESS --> TRANSFER_ON_HOLD : LOAN_REJECT_TRANSFER
+    TRANSFER_IN_PROGRESS --> ACTIVE : LOAN_WITHDRAW_TRANSFER / LOAN_COMPLETE_TRANSFER
+```
+
+---
+
+## `LoanTransactionType` Enum
+
+File: `…/loanaccount/domain/LoanTransactionType.java`
+
+| Code | Enum Constant | Description |
+|---|---|---|
+| 0 | `INVALID` | Default / null-safe |
+| 1 | `DISBURSEMENT` | Principal disbursed to borrower |
+| 2 | `REPAYMENT` | Regular repayment |
+| 3 | `CONTRA` | Reversal contra entry |
+| 4 | `WAIVE_INTEREST` | Interest waiver |
+| 5 | `REPAYMENT_AT_DISBURSEMENT` | Fee payment at disbursement |
+| 6 | `WRITEOFF` | Write-off outstanding |
+| 7 | `MARKED_FOR_RESCHEDULING` | Placeholder for reschedule |
+| 8 | `RECOVERY_REPAYMENT` | Post-write-off recovery |
+| 9 | `WAIVE_CHARGES` | Charge waiver |
+| 10 | `ACCRUAL` | Interest/fee accrual |
+| 12 | `INITIATE_TRANSFER` | Start loan transfer |
+| 13 | `APPROVE_TRANSFER` | Approve transfer |
+| 14 | `WITHDRAW_TRANSFER` | Withdraw transfer |
+| 15 | `REJECT_TRANSFER` | Reject transfer |
+| 16 | `REFUND` | General refund |
+| 17 | `CHARGE_PAYMENT` | Direct charge payment |
+| 18 | `REFUND_FOR_ACTIVE_LOAN` | Refund on active loan |
+| 19 | `INCOME_POSTING` | Non-cash income recognition |
+| 20 | `CREDIT_BALANCE_REFUND` | Refund of credit balance |
+| 21 | `MERCHANT_ISSUED_REFUND` | Merchant-initiated refund |
+| 22 | `PAYOUT_REFUND` | Payout refund |
+| 23 | `GOODWILL_CREDIT` | Goodwill credit |
+| 24 | `CHARGE_REFUND` | Charge refund |
+| 25 | `CHARGEBACK` | Chargeback |
+| 26 | `CHARGE_ADJUSTMENT` | Charge adjustment |
+| 27 | `CHARGE_OFF` | Charge-off (NPA classification) |
+| 28 | `DOWN_PAYMENT` | Down payment at disbursement |
+| 29 | `REAGE` | Re-age (progressive) |
+| 30 | `REAMORTIZE` | Re-amortize (progressive) |
+| 31 | `INTEREST_PAYMENT_WAIVER` | Interest payment waiver |
+| 32 | `ACCRUAL_ACTIVITY` | Accrual activity posting |
+| 33 | `INTEREST_REFUND` | Interest refund |
+| 34 | `ACCRUAL_ADJUSTMENT` | Accrual adjustment |
+| 35 | `CAPITALIZED_INCOME` | Capitalized income |
+| 36 | `CAPITALIZED_INCOME_AMORTIZATION` | Amortization of capitalized income |
+| 37 | `CAPITALIZED_INCOME_ADJUSTMENT` | Adjustment of capitalized income |
+| 38 | `CONTRACT_TERMINATION` | Contract termination |
+| 39 | `CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT` | Adjustment of capitalized income amortization |
+| 40 | `BUY_DOWN_FEE` | Buy-down fee |
+| 41 | `BUY_DOWN_FEE_ADJUSTMENT` | Buy-down fee adjustment |
+| 42 | `BUY_DOWN_FEE_AMORTIZATION` | Buy-down fee amortization |
+| 43 | `BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT` | Adjustment |
+| 44 | `DISCOUNT_FEE` | Discount fee |
+| 45 | `DISCOUNT_FEE_AMORTIZATION` | Discount fee amortization |
+| 46 | `DISCOUNT_FEE_ADJUSTMENT` | Discount fee adjustment |
+| 47 | `DISCOUNT_FEE_AMORTIZATION_ADJUSTMENT` | Adjustment |
+
+The `isRepaymentType()` method returns `true` for: `REPAYMENT`, `MERCHANT_ISSUED_REFUND`, `PAYOUT_REFUND`, `GOODWILL_CREDIT`, `CHARGE_REFUND`, `DOWN_PAYMENT`, `INTEREST_PAYMENT_WAIVER`. This set matters because transaction processors route by `isRepaymentType()`.
+
+---
+
+## `LoanTransaction` Entity (`m_loan_transaction`)
+
+File: `…/loanaccount/domain/LoanTransaction.java`
+
+`@Table(name = "m_loan_transaction")` with a unique constraint on `external_id`. Uses `@Version Long version` for optimistic locking.
+
+### Key Fields
+
+| Field | Column | Type | Description |
+|---|---|---|---|
+| `loan` | `loan_id` | FK → `m_loan` | Owning loan |
+| `office` | `office_id` | FK | Office where transaction was posted |
+| `paymentDetail` | `payment_detail_id` | FK (nullable) | Payment channel details |
+| `typeOf` | `transaction_type_enum` | `LoanTransactionType` | See enum above |
+| `dateOf` | `transaction_date` | `LocalDate` | Effective date |
+| `submittedOnDate` | `submitted_on_date` | `LocalDate` | Date of record creation |
+| `amount` | `amount` | `BigDecimal(19,6)` | Gross amount |
+| `principalPortion` | `principal_portion_derived` | `BigDecimal(19,6)` | Derived split |
+| `interestPortion` | `interest_portion_derived` | `BigDecimal(19,6)` | Derived split |
+| `feeChargesPortion` | `fee_charges_portion_derived` | `BigDecimal(19,6)` | Derived split |
+| `penaltyChargesPortion` | `penalty_charges_portion_derived` | `BigDecimal(19,6)` | Derived split |
+| `overPaymentPortion` | `overpayment_portion_derived` | `BigDecimal(19,6)` | Excess beyond balance |
+| `outstandingLoanBalance` | `outstanding_loan_balance_derived` | `BigDecimal(19,6)` | Snapshot at transaction time |
+| `reversed` | `is_reversed` | `boolean` | Soft-delete flag |
+| `manuallyAdjustedOrReversed` | `manually_adjusted_or_reversed` | `boolean` | Human-initiated reversal |
+| `externalId` | `external_id` | `ExternalId` | Idempotency key |
+| `reversalExternalId` | `reversal_external_id` | `ExternalId` | Reversal idempotency key |
+
+Static factory methods create `LoanTransaction` instances: `disbursement()`, `repayment()`, `chargeback()`, `incomePosting()`, `repaymentType()`, etc. No public constructor.
+
+The set `loanTransactionToRepaymentScheduleMappings` (table `m_loan_transaction_repayment_period`) records which portion of this transaction was applied to which installment.
+
+---
+
+## `LoanCharge` Entity (`m_loan_charge`)
+
+File: `…/loanaccount/domain/LoanCharge.java`
+
+`@Table(name = "m_loan_charge")` with unique constraint on `external_id`.
+
+### Key Fields
+
+| Field | Column | Description |
+|---|---|---|
+| `loan` | `loan_id` | FK → `m_loan` |
+| `charge` | `charge_id` | FK → `m_charge` (product charge definition) |
+| `chargeTime` | `charge_time_enum` | `ChargeTimeType` ordinal: DISBURSEMENT, SPECIFIED_DUE_DATE, INSTALLMENT_FEE, OVERDUE_INSTALLMENT_FEE, etc. |
+| `chargeCalculation` | `charge_calculation_enum` | `ChargeCalculationType` ordinal: FLAT, PERCENT_OF_AMOUNT, etc. |
+| `chargePaymentMode` | `charge_payment_mode_enum` | REGULAR vs. ACCOUNT_TRANSFER |
+| `dueDate` | `due_for_collection_as_of_date` | For `SPECIFIED_DUE_DATE` charges |
+| `amount` | `amount` | Total charge amount |
+| `amountPaid` | `amount_paid_derived` | Paid so far |
+| `amountWaived` | `amount_waived_derived` | Waived portion |
+| `amountOutstanding` | `amount_outstanding_derived` | Remaining |
+| `penaltyCharge` | `is_penalty` | `true` for penalty, `false` for fee |
+| `paid` | `is_paid_derived` | Convenience flag |
+| `waived` | `waived` | Convenience flag |
+| `active` | `is_active` | Soft-delete |
+
+The `loanInstallmentCharge` collection (`m_loan_installment_charges`) maps an installment-level charge back to its per-period amounts.
+
+---
+
+## `LoanRepaymentScheduleInstallment` Entity (`m_loan_repayment_schedule`)
+
+File: `…/loanaccount/domain/LoanRepaymentScheduleInstallment.java`
+
+Implements `Comparable<LoanRepaymentScheduleInstallment>`. Ordered by `installmentNumber`.
+
+### Key Fields
+
+| Field | Column | Description |
+|---|---|---|
+| `loan` | `loan_id` | FK → `m_loan` |
+| `installmentNumber` | `installment` | Sequence number (1-based) |
+| `fromDate` | `fromdate` | Period start |
+| `dueDate` | `duedate` | Period end / due date |
+| `principal` | `principal_amount` | Scheduled principal |
+| `principalCompleted` | `principal_completed_derived` | Paid principal |
+| `principalWrittenOff` | `principal_writtenoff_derived` | Written-off principal |
+| `interestCharged` | `interest_amount` | Scheduled interest |
+| `interestPaid` | `interest_completed_derived` | Paid interest |
+| `interestWaived` | `interest_waived_derived` | Waived interest |
+| `interestAccrued` | `accrual_interest_derived` | Accrued interest |
+| `feeChargesCharged` | `fee_charges_amount` | Scheduled fees |
+| `feeChargesPaid` | `fee_charges_completed_derived` | Paid fees |
+| `penaltyCharges` | `penalty_charges_amount` | Scheduled penalties |
+| `penaltyChargesPaid` | `penalty_charges_completed_derived` | Paid penalties |
+| `totalPaidInAdvance` | `total_paid_in_advance_derived` | Advance payments |
+| `totalPaidLate` | `total_paid_late_derived` | Late payments |
+| `obligationsMet` | `completed_derived` | `true` when fully paid |
+| `obligationsMetOnDate` | `obligations_met_on_date` | Date closed |
+| `additional` | `is_additional` | Extra installment (e.g., charge-only period) |
+| `creditedPrincipal` | `credits_amount` | Credited principal (progressive) |
+
+---
+
+## `LoanDisbursementDetails` Entity (`m_loan_disbursement_detail`)
+
+File: `…/loanaccount/domain/LoanDisbursementDetails.java`
+
+Used for multi-tranche loans. Each tranche is a separate row.
+
+| Field | Column | Description |
+|---|---|---|
+| `loan` | `loan_id` | FK → `m_loan` |
+| `expectedDisbursementDate` | `expected_disburse_date` | Planned tranche date |
+| `actualDisbursementDate` | `disbursedon_date` | Actual disbursement date |
+| `principal` | `principal` | Tranche principal amount |
+| `netDisbursalAmount` | `net_disbursal_amount` | Net after charges deducted at source |
+| `reversed` | `is_reversed` | Tranche-level reversal flag |
+
+`equals()` and `hashCode()` are based on `expectedDisbursementDate` + `principal`, so duplicate tranches on the same date with the same amount are not permitted.
+
+---
+
+## `LoanOfficerAssignmentHistory` Entity (`m_loan_officer_assignment_history`)
+
+File: `…/loanaccount/domain/LoanOfficerAssignmentHistory.java`
+
+| Field | Column |
+|---|---|
+| `loan` | `loan_id` |
+| `loanOfficer` | `loan_officer_id` (nullable – null = unassigned) |
+| `startDate` | `start_date` |
+| `endDate` | `end_date` (null = current assignment) |
+
+`createNew(Loan, Staff, LocalDate)` is the only static factory. Each reassignment closes the current open record (`endDate = today`) and creates a new one.
+
+---
+
+## Service Layer
+
+### `LoanApplicationWritePlatformService`
+
+File: `…/loanaccount/service/LoanApplicationWritePlatformService.java`
+
+The primary write interface for the loan application lifecycle:
+
+| Method | Description |
+|---|---|
+| `submitApplication(JsonCommand)` | Validates and persists a new loan application; status → `SUBMITTED_AND_PENDING_APPROVAL` |
+| `modifyApplication(Long, JsonCommand)` | Modifies an unsubmitted/pending loan |
+| `deleteApplication(Long)` | Hard-deletes a pending application |
+| `approveApplication(Long, JsonCommand)` | Status → `APPROVED` |
+| `undoApplicationApproval(Long, JsonCommand)` | Status → `SUBMITTED_AND_PENDING_APPROVAL` |
+| `rejectApplication(Long, JsonCommand)` | Status → `REJECTED` |
+| `applicantWithdrawsFromApplication(Long, JsonCommand)` | Status → `WITHDRAWN_BY_CLIENT` |
+| `approveGLIMLoanAppication / undoGLIMLoanApplicationApproval / rejectGLIMApplicationApproval` | GLIM group loan variants |
+
+### `LoanTransactionService`
+
+File: `…/loanaccount/service/LoanTransactionService.java`
+
+Spring `@Component` (`@RequiredArgsConstructor`) responsible for loan schedule management and transaction reprocessing. Depends on `LoanChargeService`, `ReprocessLoanTransactionsService`, `LoanScheduleComponent`.
+
+### `LoanChargeWritePlatformService`
+
+File: `…/loanaccount/service/LoanChargeWritePlatformService.java`
+
+| Method | Description |
+|---|---|
+| `addLoanCharge(Long loanId, JsonCommand)` | Attaches a charge to an active loan |
+| `updateLoanCharge(Long, Long, JsonCommand)` | Modifies an existing charge |
+| `waiveLoanCharge(Long, Long, JsonCommand)` | Waives outstanding amount |
+| `deleteLoanCharge(Long, Long, JsonCommand)` | Removes a charge |
+| `payLoanCharge(Long, Long, JsonCommand, boolean)` | Posts payment against a specific charge |
+| `loanChargeRefund(Long, JsonCommand)` | Generates charge refund transaction |
+| `undoWaiveLoanCharge(JsonCommand)` | Undoes a waiver |
+
+### `LoanReadPlatformService`
+
+File: `…/loanaccount/service/LoanReadPlatformService.java`
+
+Key read methods:
+
+| Method | Description |
+|---|---|
+| `retrieveOne(Long loanId)` | Full `LoanAccountData` with all sub-entities |
+| `retrieveRepaymentSchedule(...)` | `LoanScheduleData` for display |
+| `retrieveLoanTransactions(Long loanId)` | All `LoanTransactionData` for a loan |
+| `retrieveAllLoansWithPaymentAllocation(LoanScheduleType)` | Bulk retrieval for progressive |
+
+### `LoanAssembler`
+
+File: `…/loanaccount/service/LoanAssembler.java`
+
+The bridge between JSON API input and the `Loan` entity. Key methods:
+
+| Method | Description |
+|---|---|
+| `assembleFrom(JsonCommand)` | Full construction from API body: resolves product, client, terms, charges |
+| `assembleFrom(Long accountId)` | Load by primary key with lazy collections initialized |
+| `assembleFrom(ExternalId)` | Load by external id |
+| `updateFrom(JsonCommand, Loan)` | Apply modification to an existing loan |
+| `accountNumberGeneration(JsonCommand, Loan)` | Generate or validate account number |
+| `updateLoanApplicationAttributesForWithdrawal / Rejection` | Apply withdraw/reject metadata |
+
+---
+
+## Data / Control Flow: Loan Disbursement
+
+```mermaid
+sequenceDiagram
+    participant API as LoansApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant SVC as LoanApplicationWritePlatformService (impl)
+    participant ASM as LoanAssembler
+    participant FSM as DefaultLoanLifecycleStateMachine
+    participant REPO as LoanRepositoryWrapper
+
+    API->>CMD: POST /v1/loans/{id}?command=disburse
+    CMD->>SVC: disburseLoan(loanId, command)
+    SVC->>ASM: assembleFrom(loanId)
+    ASM->>REPO: findById(loanId)
+    REPO-->>ASM: Loan (APPROVED)
+    ASM-->>SVC: Loan entity
+    SVC->>Loan: createDisbursal(amount, date, ...)
+    Loan->>LoanTransaction: disbursement(...)
+    SVC->>FSM: transition(LOAN_DISBURSED, loan)
+    FSM->>LoanBalanceService: updateLoanSummaryDerivedFields(loan)
+    FSM->>loan: setLoanStatus(ACTIVE)
+    FSM->>BusinessEventNotifier: notifyPostBusinessEvent(LoanStatusChangedBusinessEvent)
+    SVC->>REPO: save(loan)
+```
+
+---
+
+## Gotchas & Invariants
+
+- **Optimistic locking**: `Loan.version` and `LoanTransaction.version` use `@Version`. Any concurrent modification of the same loan within a single transaction will throw `ObjectOptimisticLockingFailureException`. Retry logic must be implemented in the caller.
+- **`loanStatus` setter access**: The field is annotated `@Setter(AccessLevel.PACKAGE)`. Only `DefaultLoanLifecycleStateMachine.internalTransition()` (same package) should call `loan.setLoanStatus()`. Never set it directly from a service.
+- **Lazy loading traps**: `loanProduct` is `FetchType.LAZY`. Services that need product fields must call `assembleFrom(loanId, true)` (which forces collection initialization) or use explicit `JOIN FETCH` queries.
+- **`LoanTransaction` immutability**: All monetary fields (`principalPortion`, etc.) are set once by the transaction processor. Direct mutation outside the processor contract will corrupt accounting.
+- **`LoanRepaymentScheduleInstallment.resetDerivedComponents()`**: Must be called before re-running the transaction processor during recalculation. Failure to reset produces cumulative double-counting.
+- **`ACTIVE` ↔ `CLOSED_OBLIGATIONS_MET` round-trip**: `determineAndTransition()` can move a closed loan back to `ACTIVE` if a chargeback or charge addition creates outstanding balance. This is by design.
+- **`m_loan.loan_status_id` is not an ordinal**: The integer codes are not sequential. Code 11 is missing. Always use `LoanStatus.fromInt()`.

@@ -1,0 +1,245 @@
+---
+title: "Accrual Accounting: Periodic Accruals & COB Steps"
+sidebarTitle: "Accrual Accounting"
+description: "Reference for AccrualAccountingApiResource, LoanAccrualsProcessingService, COB AddPeriodicAccrualEntriesBusinessStep, batch tasklets, and capitalized income accruals in Apache Fineract."
+---
+
+Accrual accounting in Fineract recognizes interest, fee, and penalty income when it is earned rather than when cash is received. This page covers every code path that creates accrual journal entries: the on-demand REST endpoint, the scheduled batch tasklets, the COB business step used in Loan Close-of-Business processing, and the capitalized income path unique to progressive loan products.
+
+---
+
+## Accrual vs Cash Accounting
+
+Fineract supports four accounting modes, configured per loan/savings product via the `accounting_type` field in the product table:
+
+| Mode | `accounting_type` value | Description |
+|---|---|---|
+| `NONE` | 1 | No journal entries posted |
+| `CASH_BASED` | 2 | Journal entries only on cash transactions (repayment, disbursement) |
+| `ACCRUAL_PERIODIC` | 3 | Accruals posted on a periodic schedule (daily batch / COB); income recognized ratably |
+| `ACCRUAL_UPFRONT` | 4 | Full accrual posted on disbursement; reversals on repayment |
+
+Only loan products support `ACCRUAL_PERIODIC` and `ACCRUAL_UPFRONT`. Savings products use `CASH_BASED` or `NONE`. Share products use `CASH_BASED` or `NONE`.
+
+At runtime, `AccountingProcessorForLoanFactory` (`fineract-provider/...service/AccountingProcessorForLoanFactory.java`) selects:
+- `CashBasedAccountingProcessorForLoan` for mode 2
+- `AccrualBasedAccountingProcessorForLoan` for modes 3 and 4
+- `CashBasedAccountingProcessorForWorkingCapitalLoan` for working capital loans
+
+---
+
+## File Inventory
+
+| File | Module | Purpose |
+|---|---|---|
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/api/AccrualAccountingApiResource.java` | fineract-accounting | JAX-RS resource `/v1/runaccruals` |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/api/AccrualAccountingConstants.java` | fineract-accounting | Constants: `ACCRUE_TILL_PARAM_NAME`, error codes |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/service/AccrualAccountingWritePlatformService.java` | fineract-accounting | Write service interface |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/accrual/service/AccrualAccountingWritePlatformServiceImpl.java` | fineract-provider | Write service implementation |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/serialization/AccrualAccountingDataValidator.java` | fineract-accounting | Validates `tillDate` parameter |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/request/AccrualAccountRequest.java` | fineract-accounting | DTO for the POST body |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/handler/ExecutePeriodicAccrualCommandHandler.java` | fineract-accounting | Command handler routing to the write service |
+| `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/service/LoanAccrualsProcessingService.java` | fineract-loan | Core accrual processing interface |
+| `fineract-provider/src/main/java/org/apache/fineract/cob/loan/AddPeriodicAccrualEntriesBusinessStep.java` | fineract-provider | COB business step for per-loan accruals |
+| `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/jobs/addperiodicaccrualentries/AddPeriodicAccrualEntriesTasklet.java` | fineract-loan | Batch tasklet for all-loans periodic accruals |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/jobs/addperiodicaccrualentriesforloanswithincomepostedastransactions/AddPeriodicAccrualEntriesForLoansTasklet.java` | fineract-provider | Batch tasklet for income-posting loans |
+| `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/service/CapitalizedIncomePlatformService.java` | fineract-loan | Capitalized income accrual service interface |
+| `fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/service/CapitalizedIncomeWritePlatformServiceImpl.java` | fineract-progressive-loan | Implementation for progressive loan capitalization |
+| `fineract-provider/src/main/java/org/apache/fineract/cob/loan/CapitalizedIncomeAmortizationBusinessStep.java` | fineract-provider | COB step for amortizing capitalized income |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/AccrualBasedAccountingProcessorForLoan.java` | fineract-provider | Accrual journal entry processor for loans |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/AccrualBasedAccountingProcessorForSavings.java` | fineract-provider | Accrual journal entry processor for savings |
+
+---
+
+## `AccrualAccountingApiResource` — `/v1/runaccruals`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/api/AccrualAccountingApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/v1/runaccruals` | Triggers periodic accrual computation for all active accrual-basis loans up to the specified `tillDate`. |
+
+### Request Body
+
+```json
+{
+  "tillDate": "2024-12-31",
+  "dateFormat": "yyyy-MM-dd",
+  "locale": "en"
+}
+```
+
+The single mandatory field is `tillDate`. It is defined in `AccrualAccountingConstants.ACCRUE_TILL_PARAM_NAME` (`"tillDate"`).
+
+### Control Flow
+
+```
+POST /v1/runaccruals
+  → AccrualAccountingApiResource.executePeriodicAccrualAccounting()
+  → CommandWrapperBuilder.excuteAccrualAccounting()   [note: typo in codebase]
+  → ExecutePeriodicAccrualCommandHandler.process()
+  → AccrualAccountingWritePlatformService.executeLoansPeriodicAccrual(JsonCommand)
+  → AccrualAccountingWritePlatformServiceImpl
+      → AccrualAccountingDataValidator.validateLoanPeriodicAccrualData(json)
+      → LoanAccrualsProcessingService.addPeriodicAccruals(tillDate)
+```
+
+---
+
+## `AccrualAccountingWritePlatformService`
+
+**Interface:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/service/AccrualAccountingWritePlatformService.java`  
+**Implementation:** `fineract-provider/src/main/java/org/apache/fineract/accounting/accrual/service/AccrualAccountingWritePlatformServiceImpl.java`
+
+| Method | Description |
+|---|---|
+| `executeLoansPeriodicAccrual(JsonCommand)` | Validates the `tillDate` param, calls `LoanAccrualsProcessingService.addPeriodicAccruals(tillDate)`. Wraps `MultiException` (partial failures across loans) into a `PlatformApiDataValidationException` so the caller receives structured error details per failing loan. |
+
+---
+
+## `LoanAccrualsProcessingService`
+
+**File:** `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/service/LoanAccrualsProcessingService.java`
+
+This is the central interface for all accrual operations on loans. The implementation lives in `fineract-loan/.../service/LoanAccrualsProcessingServiceImpl.java`.
+
+| Method | Description |
+|---|---|
+| `addPeriodicAccruals(LocalDate tillDate)` | Loads all active loans in `ACCRUAL_PERIODIC` mode and calls `addPeriodicAccruals(tillDate, loan)` for each. Collects per-loan exceptions and re-throws as `MultiException`. |
+| `addPeriodicAccruals(LocalDate tillDate, Loan loan)` | Single-loan variant — computes due accruals up to `tillDate` and posts them as `LoanTransaction` entries of type `ACCRUAL`. |
+| `addAccruals(LocalDate tillDate)` | Similar to `addPeriodicAccruals` but used for upfront-accrual mode. |
+| `reprocessExistingAccruals(Loan loan, boolean addEvent)` | Recomputes accruals from scratch for a loan — used when a loan schedule is recalculated (e.g., after interest recalculation). |
+| `processAccrualsOnInterestRecalculation(Loan loan, boolean, boolean)` | Posts or reverses accruals after interest recalculation. |
+| `addIncomePostingAndAccruals(Long loanId)` | For loans with income posted as transactions — posts income to the correct transaction and associated accruals. |
+| `processIncomePostingAndAccruals(Loan loan, boolean addEvent)` | Same, operating on an already-loaded `Loan` domain object. |
+| `processAccrualsOnLoanClosure(Loan loan, boolean addJournal)` | Final accrual catchup when a loan closes (fully repaid, written off, etc.). |
+| `processAccrualsOnLoanForeClosure(Loan loan, LocalDate foreClosureDate, List<LoanTransaction>)` | Generates catchup accrual transactions as part of foreclosure. |
+
+---
+
+## `AddPeriodicAccrualEntriesBusinessStep` (COB Step)
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/AddPeriodicAccrualEntriesBusinessStep.java`
+
+This COB business step runs daily during Loan Close-of-Business processing for each individual loan. It implements `LoanCOBBusinessStep`.
+
+```java
+@Override
+public Loan execute(Loan loan) {
+    loanAccrualsProcessingService.addPeriodicAccruals(DateUtils.getBusinessLocalDate(), loan);
+    return loan;
+}
+
+@Override
+public String getEnumStyledName() { return "ADD_PERIODIC_ACCRUAL_ENTRIES"; }
+
+@Override
+public String getHumanReadableName() { return "Add periodic accrual entries"; }
+```
+
+**When it runs:** During the COB job's `LOAN` chunk processing. Each loan gets its own transaction. A `BusinessStepException` wrapping a `MultiException` is thrown on failure, causing the COB to record the failure against that loan ID without aborting the entire batch.
+
+**Difference from batch tasklet:** `AddPeriodicAccrualEntriesTasklet` processes all loans in one pass using `addPeriodicAccruals(tillDate)`. The COB business step processes one loan at a time within the COB framework, enabling per-loan error isolation and idempotent retries.
+
+---
+
+## `AddPeriodicAccrualEntriesTasklet` (Batch Tasklet — All Loans)
+
+**File:** `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/jobs/addperiodicaccrualentries/AddPeriodicAccrualEntriesTasklet.java`
+
+A Spring Batch `Tasklet` that calls `LoanAccrualsProcessingService.addPeriodicAccruals(DateUtils.getBusinessLocalDate())`. This processes all active accrual-basis loans in a single scheduled job run. Configured by `AddPeriodicAccrualEntriesConfig` in the same package.
+
+**When to use this vs COB step:** The tasklet is the legacy/standalone approach for tenants not using the COB framework. For tenants using the full COB pipeline, the `AddPeriodicAccrualEntriesBusinessStep` within the COB is the preferred path because it integrates with COB error tracking and per-loan audit trails.
+
+---
+
+## `AddPeriodicAccrualEntriesForLoansTasklet` (Income Posting Loans)
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/jobs/addperiodicaccrualentriesforloanswithincomepostedastransactions/AddPeriodicAccrualEntriesForLoansTasklet.java`
+
+Handles loans where income is posted as explicit transactions (the "income posted as transactions" feature). Uses `LoanReadPlatformService.retrieveLoanIdsWithPendingIncomePostingTransactions()` to identify candidate loans, then calls `LoanAccrualsProcessingService.addIncomePostingAndAccruals(loanId)` for each.
+
+---
+
+## Interest Income vs Fee Income Accrual
+
+Within `AccrualBasedAccountingProcessorForLoan` (`fineract-provider/...service/AccrualBasedAccountingProcessorForLoan.java`), different GL accounts are used for different income categories:
+
+| Income Type | `ProductToGLAccountMapping` key | Notes |
+|---|---|---|
+| Interest income | `INTEREST_ON_LOANS` (accrual: `INTEREST_RECEIVABLE`) | On accrual: DR Interest Receivable, CR Interest Income. On cash receipt: DR Cash, CR Interest Receivable |
+| Fee income | `INCOME_FROM_FEES` | Fees recognized as earned over the period |
+| Penalty income | `INCOME_FROM_PENALTIES` | Same pattern as fees |
+
+In **upfront accrual** mode (`ACCRUAL_UPFRONT`), the full projected interest is accrued at disbursement. Reversals are posted as repayments reduce the outstanding balance.
+
+In **periodic accrual** mode (`ACCRUAL_PERIODIC`), accruals are posted daily/periodically up to the current business date. Only accrued-but-not-received income appears on the `INTEREST_RECEIVABLE` account.
+
+---
+
+## Accrual Data Shapes
+
+The `AccrualAccountRequest` DTO (`fineract-accounting/src/main/java/org/apache/fineract/accounting/accrual/request/AccrualAccountRequest.java`) is the POST body:
+- `tillDate` — `LocalDate` parsed from JSON
+- `dateFormat` and `locale` — used by the deserializer
+
+The accrual computation logic in `LoanAccrualsProcessingService` works directly with `Loan` and `LoanTransaction` domain objects from `fineract-loan`. It does not use a separate "accrual data" DTO; results are persisted as `LoanTransaction` rows of type `ACCRUAL` in `m_loan_transaction`.
+
+Journal entries for accrual transactions are created by the standard `createJournalEntriesForLoanTransaction(LoanTransaction, ...)` path.
+
+---
+
+## Accrual Reversal on Prepayment
+
+When a loan is fully prepaid before schedule:
+
+1. `LoanAccrualsProcessingService.processAccrualsOnLoanClosure(loan, addJournal=true)` is called.
+2. This method calculates the over-accrued amount (accruals posted beyond the actual repayment date).
+3. Over-accrued `LoanTransaction` rows of type `ACCRUAL` are reversed.
+4. `JournalEntryWritePlatformService.createJournalEntryForReversedLoanTransaction(...)` is called for each reversed accrual transaction, producing mirror journal entries that zero out the over-accrued interest receivable.
+
+For foreclosure, `processAccrualsOnLoanForeClosure(loan, foreClosureDate, newAccrualTransactions)` performs the same catchup-and-reverse logic based on the foreclosure date.
+
+---
+
+## `CapitalizedIncomePlatformService` — Progressive Loan Capitalized Income
+
+**File:** `fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/service/CapitalizedIncomePlatformService.java`  
+**Implementation:** `fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/service/CapitalizedIncomeWritePlatformServiceImpl.java`
+
+Capitalized income is a feature specific to progressive loan schedules where income (fees, buy-down amounts) is capitalized into the loan principal rather than recognized immediately.
+
+| Method | Description |
+|---|---|
+| `addCapitalizedIncome(Long loanId, JsonCommand command)` | Adds a capitalized income entry; posts `LoanTransaction` of type `CAPITALIZED_INCOME` and associated journal entries using the `capitalizedIncomeClassification` GL account mapping. |
+| `capitalizedIncomeAdjustment(Long loanId, Long capitalizedIncomeTransactionId, JsonCommand command)` | Adjusts an existing capitalized income transaction. |
+| `resetBalance(Long loanId)` | Resets capitalized income balance tracking — used on loan modification. |
+
+The amortization of capitalized income runs as a COB step:  
+**`CapitalizedIncomeAmortizationBusinessStep`** (`fineract-provider/src/main/java/org/apache/fineract/cob/loan/CapitalizedIncomeAmortizationBusinessStep.java`)  
+Enum name: `"CAPITALIZED_INCOME_AMORTIZATION"`.
+
+GL account mapping: The `capitalizedIncomeClassification` `CodeValue` on `ProductToGLAccountMapping` determines which income account receives the amortized capitalized income.
+
+---
+
+## Connections to Other Domains
+
+| Connected System | How |
+|---|---|
+| **Loan Close-of-Business (COB)** | `AddPeriodicAccrualEntriesBusinessStep` implements `LoanCOBBusinessStep`; executed per loan in the COB chunk. |
+| **Journal Entries** | All accruals produce `JournalEntry` rows via `JournalEntryWritePlatformService.createJournalEntriesForLoanTransaction`. |
+| **Product-to-GL Account Mappings** | `AccrualBasedAccountingProcessorForLoan` reads `ProductToGLAccountMapping` rows to determine which GL accounts to debit/credit for interest receivable, interest income, fee income, etc. |
+| **Loan Transactions** | Accruals are persisted as `LoanTransaction` rows of type `ACCRUAL` in `m_loan_transaction` before the journal entry is posted. |
+| **Capitalized Income** | `CapitalizedIncomePlatformService` + `CapitalizedIncomeAmortizationBusinessStep` handle the progressive-loan-specific income capitalization path. |
+
+---
+
+## Gotchas & Invariants
+
+1. **`tillDate` must be before today.** `AccrualAccountingDataValidator` validates that `tillDate ≤ DateUtils.getBusinessLocalDate()`. Posting future accruals is not supported via this endpoint.
+2. **Partial failure handling.** The API-level accrual (`/v1/runaccruals`) wraps `MultiException` and returns a `PlatformApiDataValidationException` listing which loans failed. The batch tasklet throws `JobExecutionException` on `MultiException`. The COB step throws `BusinessStepException` per loan.
+3. **Idempotency.** `LoanAccrualsProcessingService.addPeriodicAccruals` checks whether an accrual `LoanTransaction` already exists for the target period before creating a new one. Re-running for the same `tillDate` is safe.
+4. **Accrual transactions vs journal entries.** Accruals first create `LoanTransaction` rows, then create `JournalEntry` rows. If the journal entry step fails (e.g., no GL account mapping), the `LoanTransaction` may be persisted without a corresponding journal entry — a known inconsistency risk.
+5. **`AddPeriodicAccrualEntriesForLoansTasklet` vs `AddPeriodicAccrualEntriesTasklet`.** The former handles loans with `incomePostingEnabled=true` (income posted as explicit transactions). The latter handles all other accrual-basis loans. Both call `LoanAccrualsProcessingService` but through different methods (`addIncomePostingAndAccruals` vs `addPeriodicAccruals`).
+6. **`AccrualAccountingConstants.PERIODIC_ACCRUAL_ACCOUNTING_EXECUTION_ERROR_CODE`** is the error code string embedded in the validation exception when accrual processing encounters a `MultiException`. Monitoring alerts can key on this code.

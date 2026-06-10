@@ -1,0 +1,508 @@
+---
+title: "Fineract Loan Product Configuration: Entities & Enums"
+sidebarTitle: "Loan Products"
+description: "Complete reference for LoanProduct, LoanProductRelatedDetail, interest/amortization enums, payment & credit allocation rules, guarantee details, and the product service layer."
+---
+
+A loan product in Apache Fineract is a reusable template that defines every numerical, behavioural, and accounting attribute for loans of that type. When a loan is originated, the system copies the product's `LoanProductRelatedDetail` directly into the `Loan` entity, allowing per-loan overrides while the product continues to serve as the default for new originations. All product entities live in `fineract-loan` under `org.apache.fineract.portfolio.loanproduct`.
+
+---
+
+## File Inventory
+
+| File (relative to `fineract-loan/src/main/java/`) | Role |
+|---|---|
+| `…/loanproduct/domain/LoanProduct.java` | Root JPA entity for `m_product_loan` |
+| `…/loanproduct/domain/LoanProductRelatedDetail.java` | `@Embeddable` holding all repayment-schedule terms |
+| `…/loanproduct/domain/InterestMethod.java` | Enum: DECLINING_BALANCE, FLAT |
+| `…/loanproduct/domain/AmortizationMethod.java` | Enum: EQUAL_PRINCIPAL, EQUAL_INSTALLMENTS |
+| `…/loanproduct/domain/InterestCalculationPeriodMethod.java` | Enum: DAILY, SAME_AS_REPAYMENT_PERIOD |
+| `…/loanproduct/domain/LoanScheduleType.java` (in loanschedule package) | Enum: CUMULATIVE, PROGRESSIVE |
+| `…/loanproduct/domain/LoanScheduleProcessingType.java` (in loanschedule package) | Enum: HORIZONTAL, VERTICAL |
+| `…/loanproduct/domain/AllocationType.java` | Enum: PENALTY, FEE, PRINCIPAL, INTEREST |
+| `…/loanproduct/domain/PaymentAllocationType.java` | Enum: 12 cross-product of DueType × AllocationType |
+| `…/loanproduct/domain/PaymentAllocationTransactionType.java` | Enum: transaction types that have allocation rules |
+| `…/loanproduct/domain/CreditAllocationTransactionType.java` | Enum: CHARGEBACK only |
+| `…/loanproduct/domain/FutureInstallmentAllocationRule.java` | Enum: NEXT_INSTALLMENT, LAST_INSTALLMENT, NEXT_LAST_INSTALLMENT, REAMORTIZATION |
+| `…/loanproduct/domain/LoanProductPaymentAllocationRule.java` | JPA entity for `m_loan_product_payment_allocation_rule` |
+| `…/loanproduct/domain/LoanProductCreditAllocationRule.java` | JPA entity for `m_loan_product_credit_allocation_rule` |
+| `…/loanproduct/domain/LoanProductInterestRecalculationDetails.java` | JPA entity for `m_product_loan_recalculation_details` |
+| `…/loanproduct/domain/LoanProductGuaranteeDetails.java` | JPA entity for `m_product_loan_guarantee_details` |
+| `…/loanproduct/domain/LoanProductMinMaxConstraints.java` | `@Embeddable` min/max for principal, interest, repayments |
+| `…/loanproduct/domain/LoanProductTrancheDetails.java` | `@Embeddable` multi-tranche config |
+| `…/loanproduct/domain/LoanProductBorrowerCycleVariations.java` | Per-cycle overrides entity |
+| `…/loanproduct/domain/LoanProductFloatingRates.java` | JPA entity for floating-rate linkage |
+| `…/loanproduct/domain/LoanProductVariableInstallmentConfig.java` | Variable installment config entity |
+| `…/loanproduct/domain/LoanProductConfigurableAttributes.java` | Which fields can be overridden at loan origination |
+| `…/loanproduct/domain/LoanProductRepository.java` | Spring Data JPA repository for `LoanProduct` |
+| `…/loanproduct/service/LoanProductReadPlatformService.java` | Read interface |
+| `…/loanproduct/service/LoanProductWritePlatformService.java` | Write interface |
+| `fineract-provider/…/loanproduct/api/LoanProductsApiResource.java` | JAX-RS resource for `/v1/loanproducts` |
+
+---
+
+## `LoanProduct` JPA Entity (`m_product_loan`)
+
+File: `…/loanproduct/domain/LoanProduct.java`
+
+`@Table(name = "m_product_loan")` with unique constraints on `name`, `short_name`, and `external_id`. Extends `AbstractPersistableCustom<Long>`.
+
+### Identity fields
+
+```java
+@Column(name = "name", nullable = false, unique = true)
+private String name;
+
+@Column(name = "short_name", nullable = false, unique = true)
+private String shortName;
+
+@Column(name = "description")
+private String description;
+
+@Column(name = "external_id", length = 100, unique = true)
+private ExternalId externalId;
+```
+
+### Core terms — embedded
+
+```java
+@Embedded
+private LoanProductRelatedDetail loanProductRelatedDetail;  // all numerical terms
+
+@Embedded
+private LoanProductMinMaxConstraints loanProductMinMaxConstraints; // min/max bounds
+
+@Embedded
+private LoanProductTrancheDetails loanProductTrancheDetails;       // multi-tranche
+```
+
+### Allocation rules (progressive loans)
+
+```java
+@OneToMany(cascade = ALL, mappedBy = "loanProduct", fetch = EAGER)
+private List<LoanProductPaymentAllocationRule> paymentAllocationRules;
+
+@OneToMany(cascade = ALL, mappedBy = "loanProduct", fetch = EAGER)
+private List<LoanProductCreditAllocationRule> creditAllocationRules;
+```
+
+> **Note:** Both allocation rule collections are annotated with `// TODO FINERACT-1932-Fineract modularization: Move to fineract-progressive-loan module`. They are currently in `fineract-loan` to avoid circular module dependencies.
+
+### Product lifecycle and eligibility fields
+
+| Java field | Column | Type | Description |
+|---|---|---|---|
+| `startDate` | `start_date` | `LocalDate` | When product becomes available |
+| `closeDate` | `close_date` | `LocalDate` | When product stops accepting new loans |
+| `includeInBorrowerCycle` | `include_in_borrower_cycle` | `boolean` | Loan counts toward borrower cycle |
+| `useBorrowerCycle` | `use_borrower_cycle` | `boolean` | Use `borrowerCycleVariations` |
+| `overdueDaysForNPA` | `overdue_days_for_npa` | `Integer` | Days overdue before NPA classification |
+| `minimumDaysBetweenDisbursalAndFirstRepayment` | `min_days_between_disbursal_and_first_repayment` | `Integer` | Schedule constraint |
+| `principalThresholdForLastInstallment` | `principal_threshold_for_last_installment` | `BigDecimal(5,2)` | Threshold for last-period principal rounding |
+| `canDefineInstallmentAmount` | `can_define_fixed_emi_amount` | `boolean` | Allow overriding EMI amount |
+| `canUseForTopup` | `can_use_for_topup` | `boolean` | Product eligible for top-up loans |
+| `disallowExpectedDisbursements` | `disallow_expected_disbursements` | `boolean` | Prevent future-dated disbursements |
+| `allowApprovedDisbursedAmountsOverApplied` | `allow_approved_disbursed_amounts_over_applied` | `boolean` | Allow disbursal > approved amount |
+| `holdGuaranteeFunds` | `hold_guarantee_funds` | `boolean` | Requires guarantee funds |
+| `accountMovesOutOfNPAOnlyOnArrearsCompletion` | `account_moves_out_of_npa_only_on_arrears_completion` | `boolean` | NPA exit rule |
+| `repaymentStartDateType` | `repayment_start_date_type_enum` | `RepaymentStartDateType` | DISBURSEMENT_DATE or SUBMITTED_ON_DATE |
+| `enableInstallmentLevelDelinquency` | `enable_installment_level_delinquency` | `boolean` | Per-installment delinquency tracking |
+| `dueDaysForRepaymentEvent` | `due_days_for_repayment_event` | `Integer` | Days before due date for event |
+| `overDueDaysForRepaymentEvent` | `overdue_days_for_repayment_event` | `Integer` | Days after due date for overdue event |
+| `accountingRule` | `accounting_type` | `AccountingRuleType` | NONE, CASH, ACCRUAL_PERIODIC, ACCRUAL_UPFRONT |
+| `delinquencyBucket` | `delinquency_bucket_id` | FK | Delinquency classification bucket |
+
+### Optional one-to-one sub-entities
+
+| Field | Sub-entity | Table |
+|---|---|---|
+| `productInterestRecalculationDetails` | `LoanProductInterestRecalculationDetails` | `m_product_loan_recalculation_details` |
+| `loanProductGuaranteeDetails` | `LoanProductGuaranteeDetails` | `m_product_loan_guarantee_details` |
+| `loanConfigurableAttributes` | `LoanProductConfigurableAttributes` | inline/separate |
+| `floatingRates` | `LoanProductFloatingRates` | separate |
+| `variableInstallmentConfig` | `LoanProductVariableInstallmentConfig` | separate |
+
+---
+
+## `LoanProductRelatedDetail` (`@Embeddable`)
+
+File: `…/loanproduct/domain/LoanProductRelatedDetail.java`
+
+This `@Embeddable` is shared by both `LoanProduct` (columns in `m_product_loan`) and `Loan` (same column names embedded in `m_loan`). It holds the full set of numerical and method terms.
+
+### Financial terms
+
+| Field | Column | Type |
+|---|---|---|
+| `currency` | (embedded `MonetaryCurrency`) | Currency code + decimals |
+| `principal` | `principal_amount` | `BigDecimal(19,6)` |
+| `nominalInterestRatePerPeriod` | `nominal_interest_rate_per_period` | `BigDecimal(19,6)` |
+| `interestPeriodFrequencyType` | `interest_period_frequency_enum` | `PeriodFrequencyType` (ORDINAL) |
+| `annualNominalInterestRate` | `annual_nominal_interest_rate` | `BigDecimal(19,6)` |
+| `interestMethod` | `interest_method_enum` | `InterestMethod` (ORDINAL) |
+| `interestCalculationPeriodMethod` | `interest_calculated_in_period_enum` | `InterestCalculationPeriodMethod` (ORDINAL) |
+| `allowPartialPeriodInterestCalculation` | `allow_partial_period_interest_calcualtion` | `boolean` |
+
+### Repayment schedule
+
+| Field | Column | Type |
+|---|---|---|
+| `repayEvery` | `repay_every` | `Integer` |
+| `repaymentPeriodFrequencyType` | `repayment_period_frequency_enum` | `PeriodFrequencyType` (ORDINAL) |
+| `fixedLength` | `fixed_length` | `Integer` |
+| `numberOfRepayments` | `number_of_repayments` | `Integer` |
+| `graceOnPrincipalPayment` | `grace_on_principal_periods` | `Integer` |
+| `graceOnInterestPayment` | `grace_on_interest_periods` | `Integer` |
+| `graceOnInterestCharged` | `grace_interest_free_periods` | `Integer` |
+| `recurringMoratoriumOnPrincipalPeriods` | `recurring_moratorium_principal_periods` | `Integer` |
+| `graceOnArrearsAgeing` | `grace_on_arrears_ageing` | `Integer` |
+| `amortizationMethod` | `amortization_method_enum` | `AmortizationMethod` (ORDINAL) |
+| `inArrearsTolerance` | `arrearstolerance_amount` | `BigDecimal(19,6)` |
+
+### Days-in-year / days-in-month
+
+| Field | Column |
+|---|---|
+| `daysInMonthType` | `days_in_month_enum` |
+| `daysInYearType` | `days_in_year_enum` |
+| `daysInYearCustomStrategy` | `days_in_year_custom_strategy` |
+
+### Schedule type
+
+| Field | Column | Type |
+|---|---|---|
+| `loanScheduleType` | `loan_schedule_type` | `LoanScheduleType` (STRING) |
+| `loanScheduleProcessingType` | `loan_schedule_processing_type` | `LoanScheduleProcessingType` (STRING) |
+
+### Advanced features
+
+| Field | Column | Description |
+|---|---|---|
+| `isInterestRecalculationEnabled` | `interest_recalculation_enabled` | Enable dynamic recalculation |
+| `isEqualAmortization` | `is_equal_amortization` | Force equal installments |
+| `enableDownPayment` | `enable_down_payment` | Auto down-payment at disbursement |
+| `disbursedAmountPercentageForDownPayment` | `disbursed_amount_percentage_for_down_payment` | `BigDecimal(9,6)` |
+| `enableAutoRepaymentForDownPayment` | `enable_auto_repayment_for_down_payment` | Auto-post down payment transaction |
+| `enableAccrualActivityPosting` | `enable_accrual_activity_posting` | Post accrual activity transactions |
+| `supportedInterestRefundTypes` | `supported_interest_refund_types` | `List<LoanSupportedInterestRefundTypes>` (converter) |
+| `chargeOffBehaviour` | `charge_off_behaviour` | `LoanChargeOffBehaviour` (STRING) |
+| `interestRecognitionOnDisbursementDate` | `interest_recognition_on_disbursement_date` | First day interest |
+| `enableIncomeCapitalization` | `enable_income_capitalization` | Capitalize income |
+| `capitalizedIncomeCalculationType` | `capitalized_income_calculation_type` | Calculation method |
+| `capitalizedIncomeStrategy` | `capitalized_income_strategy` | Strategy |
+| `capitalizedIncomeType` | `capitalized_income_type` | Type |
+| `enableBuyDownFee` | `enable_buy_down_fee` | Buy-down fee feature |
+| `buyDownFeeCalculationType` | `buy_down_fee_calculation_type` | Calculation type |
+| `buyDownFeeStrategy` | `buy_down_fee_strategy` | Strategy |
+| `buyDownFeeIncomeType` | `buy_down_fee_income_type` | Income type |
+
+---
+
+## `InterestMethod` Enum
+
+File: `…/loanproduct/domain/InterestMethod.java`
+
+| Enum Constant | Ordinal | Code String |
+|---|---|---|
+| `DECLINING_BALANCE` | `0` | `interestType.declining.balance` |
+| `FLAT` | `1` | `interestType.flat` |
+| `INVALID` | `2` | `interestType.invalid` |
+
+Stored as ORDINAL (`interest_method_enum`). `DECLINING_BALANCE` (0) uses the outstanding principal balance at each period to compute interest. `FLAT` (1) computes total interest once on the initial principal and divides evenly across all periods.
+
+---
+
+## `AmortizationMethod` Enum
+
+File: `…/loanproduct/domain/AmortizationMethod.java`
+
+| Enum Constant | Ordinal | Description |
+|---|---|---|
+| `EQUAL_PRINCIPAL` | `0` | Fixed principal per period; interest varies |
+| `EQUAL_INSTALLMENTS` | `1` | Fixed total per period (annuity/EMI); interest and principal both vary |
+| `INVALID` | `2` | Sentinel |
+
+Stored as ORDINAL (`amortization_method_enum`). For `EQUAL_INSTALLMENTS`, the EMI is computed using the Excel-style `PMT` function implemented in `FinanicalFunctions.java`.
+
+---
+
+## `LoanScheduleType` Enum
+
+File: `…/loanaccount/loanschedule/domain/LoanScheduleType.java`
+
+| Enum Constant | Description |
+|---|---|
+| `CUMULATIVE` | Classic Fineract schedule — all transaction processing is cumulative |
+| `PROGRESSIVE` | New model — uses `AdvancedPaymentScheduleTransactionProcessor` in `fineract-progressive-loan` |
+
+Stored as STRING (`loan_schedule_type`). A `PROGRESSIVE` loan requires `transactionProcessingStrategyCode = "advanced-payment-allocation-strategy"`. See [Transaction Processors](./transaction-processors) for details.
+
+---
+
+## `LoanScheduleProcessingType` Enum
+
+File: `…/loanaccount/loanschedule/domain/LoanScheduleProcessingType.java`
+
+| Enum Constant | Description |
+|---|---|
+| `HORIZONTAL` | Process each transaction against installments from earliest to latest (standard) |
+| `VERTICAL` | Process each installment fully before moving to the next transaction |
+
+Stored as STRING (`loan_schedule_processing_type`). Only relevant for `PROGRESSIVE` loans; cumulative loans ignore this field.
+
+---
+
+## `AllocationType` Enum
+
+File: `…/loanproduct/domain/AllocationType.java`
+
+| Enum Constant | Human-readable Name |
+|---|---|
+| `PENALTY` | Penalty |
+| `FEE` | Fee |
+| `PRINCIPAL` | Principal |
+| `INTEREST` | Interest |
+
+Used in `LoanProductCreditAllocationRule.allocationTypes` and directly by `AdvancedPaymentScheduleTransactionProcessor` to determine what gets credited for chargeback transactions.
+
+---
+
+## `PaymentAllocationType` Enum
+
+File: `…/loanproduct/domain/PaymentAllocationType.java`
+
+Cross product of `DueType` (PAST_DUE, DUE, IN_ADVANCE) and `AllocationType` (PENALTY, FEE, PRINCIPAL, INTEREST):
+
+| Enum Constant | Due Type | Allocation Type |
+|---|---|---|
+| `PAST_DUE_PENALTY` | PAST_DUE | PENALTY |
+| `PAST_DUE_FEE` | PAST_DUE | FEE |
+| `PAST_DUE_PRINCIPAL` | PAST_DUE | PRINCIPAL |
+| `PAST_DUE_INTEREST` | PAST_DUE | INTEREST |
+| `DUE_PENALTY` | DUE | PENALTY |
+| `DUE_FEE` | DUE | FEE |
+| `DUE_PRINCIPAL` | DUE | PRINCIPAL |
+| `DUE_INTEREST` | DUE | INTEREST |
+| `IN_ADVANCE_PENALTY` | IN_ADVANCE | PENALTY |
+| `IN_ADVANCE_FEE` | IN_ADVANCE | FEE |
+| `IN_ADVANCE_PRINCIPAL` | IN_ADVANCE | PRINCIPAL |
+| `IN_ADVANCE_INTEREST` | IN_ADVANCE | INTEREST |
+
+The ordered list stored in `LoanProductPaymentAllocationRule.allocationTypes` determines priority: first item in the list is paid first. The list converter `PaymentAllocationTypeListConverter` serialises to a comma-separated string in column `allocation_types`.
+
+---
+
+## `PaymentAllocationTransactionType` Enum
+
+File: `…/loanproduct/domain/PaymentAllocationTransactionType.java`
+
+Defines which `LoanTransactionType` variants can have their own allocation rule. `DEFAULT` applies to all transactions not matched by a more specific rule.
+
+| Enum Constant | Underlying `LoanTransactionType` |
+|---|---|
+| `DEFAULT` | null (catch-all) |
+| `REPAYMENT` | `REPAYMENT` |
+| `DOWN_PAYMENT` | `DOWN_PAYMENT` |
+| `MERCHANT_ISSUED_REFUND` | `MERCHANT_ISSUED_REFUND` |
+| `PAYOUT_REFUND` | `PAYOUT_REFUND` |
+| `GOODWILL_CREDIT` | `GOODWILL_CREDIT` |
+| `CHARGE_REFUND` | `CHARGE_REFUND` |
+| `CHARGE_ADJUSTMENT` | `CHARGE_ADJUSTMENT` |
+| `WAIVE_INTEREST` | `WAIVE_INTEREST` |
+| `CHARGE_PAYMENT` | `CHARGE_PAYMENT` |
+| `REFUND_FOR_ACTIVE_LOAN` | `REFUND_FOR_ACTIVE_LOAN` |
+| `INTEREST_PAYMENT_WAIVER` | `INTEREST_PAYMENT_WAIVER` |
+| `INTEREST_REFUND` | `INTEREST_REFUND` |
+| `CAPITALIZED_INCOME_ADJUSTMENT` | `CAPITALIZED_INCOME_ADJUSTMENT` |
+
+---
+
+## `CreditAllocationTransactionType` Enum
+
+File: `…/loanproduct/domain/CreditAllocationTransactionType.java`
+
+Currently has a single value:
+
+| Enum Constant | Underlying `LoanTransactionType` |
+|---|---|
+| `CHARGEBACK` | `CHARGEBACK` |
+
+Used in `LoanProductCreditAllocationRule`. The list of `AllocationType` values determines how a chargeback credits components on an installment (e.g., `[PRINCIPAL, FEE, PENALTY, INTEREST]`).
+
+---
+
+## `FutureInstallmentAllocationRule` Enum
+
+File: `…/loanproduct/domain/FutureInstallmentAllocationRule.java`
+
+Determines where advance payments go when a transaction covers more than the current-due installment.
+
+| Enum Constant | Human-readable | Behaviour |
+|---|---|---|
+| `NEXT_INSTALLMENT` | Next installment | Overflow applied to the very next scheduled installment |
+| `LAST_INSTALLMENT` | Last installment | Overflow applied to the last installment first |
+| `NEXT_LAST_INSTALLMENT` | Next/Last installment | Alternates next and last |
+| `REAMORTIZATION` | Reamortization | Redistributes remaining balance across future installments |
+
+Each `LoanProductPaymentAllocationRule` row carries exactly one `futureInstallmentAllocationRule` value.
+
+---
+
+## `LoanProductPaymentAllocationRule` Entity
+
+File: `…/loanproduct/domain/LoanProductPaymentAllocationRule.java`  
+Table: `m_loan_product_payment_allocation_rule`
+
+Unique constraint: `(loan_product_id, transaction_type)`.
+
+| Field | Column | Type |
+|---|---|---|
+| `loanProduct` | `loan_product_id` | FK → `m_product_loan` |
+| `transactionType` | `transaction_type` | `PaymentAllocationTransactionType` (STRING) |
+| `allocationTypes` | `allocation_types` | Comma-separated `PaymentAllocationType` list via `PaymentAllocationTypeListConverter` |
+| `futureInstallmentAllocationRule` | `future_installment_allocation_rule` | `FutureInstallmentAllocationRule` (STRING) |
+
+---
+
+## `LoanProductCreditAllocationRule` Entity
+
+File: `…/loanproduct/domain/LoanProductCreditAllocationRule.java`  
+Table: `m_loan_product_credit_allocation_rule`
+
+Unique constraint: `(loan_product_id, transaction_type)`.
+
+| Field | Column | Type |
+|---|---|---|
+| `loanProduct` | `loan_product_id` | FK → `m_product_loan` |
+| `transactionType` | `transaction_type` | `CreditAllocationTransactionType` (STRING) |
+| `allocationTypes` | `allocation_types` | Comma-separated `AllocationType` list via `AllocationTypeListConverter` |
+
+---
+
+## `LoanProductInterestRecalculationDetails` Entity
+
+File: `…/loanproduct/domain/LoanProductInterestRecalculationDetails.java`  
+Table: `m_product_loan_recalculation_details`
+
+Linked via `@OneToOne` with `loanProduct`. Active only when `LoanProductRelatedDetail.isInterestRecalculationEnabled = true`.
+
+| Field | Column | Description |
+|---|---|---|
+| `interestRecalculationCompoundingMethod` | `compound_type_enum` | `InterestRecalculationCompoundingMethod` ordinal |
+| `rescheduleStrategyMethod` | `reschedule_strategy_enum` | `LoanRescheduleStrategyMethod` ordinal |
+| `restFrequencyType` | `rest_frequency_type_enum` | `RecalculationFrequencyType` ordinal |
+| `restInterval` | `rest_frequency_interval` | Integer interval value |
+| `restFrequencyNthDay` | `rest_frequency_nth_day_enum` | Nth day of week/month |
+| `compoundingFrequencyType` | `compounding_frequency_type_enum` | Compounding frequency |
+| `compoundingInterval` | `compounding_frequency_interval` | Integer interval |
+| `isArrearsBasedOnOriginalSchedule` | `arrears_based_on_original_schedule` | Use original schedule for arrears calculation |
+| `preCloseInterestCalculationStrategy` | `pre_close_interest_calculation_strategy` | `LoanPreCloseInterestCalculationStrategy` ordinal |
+| `isCompoundingToBePostedAsTransaction` | `is_compounding_to_be_posted_as_transaction` | Post compounding as LoanTransaction |
+| `allowCompoundingOnEod` | `allow_compounding_on_eod` | Allow compounding at end of day |
+| `disallowInterestCalcOnPastDue` | `disallow_interest_calc_on_past_due` | Block interest on overdue installments |
+
+---
+
+## `LoanProductGuaranteeDetails` Entity
+
+File: `…/loanproduct/domain/LoanProductGuaranteeDetails.java`  
+Table: `m_product_loan_guarantee_details`
+
+Active only when `LoanProduct.holdGuaranteeFunds = true`.
+
+| Field | Column | Description |
+|---|---|---|
+| `loanProduct` | `loan_product_id` | FK → `m_product_loan` |
+| `mandatoryGuarantee` | `mandatory_guarantee` | Minimum total guarantee percentage required |
+| `minimumGuaranteeFromOwnFunds` | `minimum_guarantee_from_own_funds` | Minimum from borrower's own savings |
+| `minimumGuaranteeFromGuarantor` | `minimum_guarantee_from_guarantor_funds` | Minimum from third-party guarantors |
+
+---
+
+## `LoanProductsApiResource`
+
+File: `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanproduct/api/LoanProductsApiResource.java`  
+Base path: `/v1/loanproducts`
+
+| HTTP Verb | Path | Description |
+|---|---|---|
+| `GET` | `/v1/loanproducts` | List all loan products |
+| `GET` | `/v1/loanproducts/{productId}` | Get single loan product |
+| `GET` | `/v1/loanproducts/template` | Get template with dropdown options |
+| `POST` | `/v1/loanproducts` | Create a new loan product |
+| `PUT` | `/v1/loanproducts/{productId}` | Update a loan product |
+
+The resource delegates `POST` and `PUT` through `PortfolioCommandSourceWritePlatformService` to `LoanProductWritePlatformService`.
+
+---
+
+## `LoanProductReadPlatformService`
+
+File: `…/loanproduct/service/LoanProductReadPlatformService.java`
+
+| Method | Description |
+|---|---|
+| `retrieveAllLoanProducts()` | All products as `Collection<LoanProductData>` |
+| `retrieveAllLoanProductsForLookup(boolean activeOnly)` | Minimal data for dropdowns |
+| `retrieveLoanProduct(Long productId)` | Full `LoanProductData` |
+| `retrieveLoanProductByExternalId(ExternalId)` | By external id |
+| `retrieveNewLoanProductDetails()` | Empty template with defaults |
+| `retrieveAllLoanProductsForCurrency(String currencyCode)` | Filtered by currency |
+| `retrieveAdvancedPaymentData(Long loanProductId)` | `List<AdvancedPaymentData>` for progressive allocation rules |
+| `retrieveCreditAllocationData(Long loanProductId)` | `List<CreditAllocationData>` |
+| `retrieveLoanProductBorrowerCycleVariations(Long)` | Cycle-specific overrides |
+| `retrieveLoanProductFloatingDetails(Long)` | Floating rate linkage details |
+
+---
+
+## `LoanProductWritePlatformService`
+
+File: `…/loanproduct/service/LoanProductWritePlatformService.java`
+
+```java
+CommandProcessingResult createLoanProduct(JsonCommand command);
+CommandProcessingResult updateLoanProduct(Long loanProductId, JsonCommand command);
+```
+
+The implementation (`LoanProductWritePlatformServiceJpaRepositoryImpl`) validates all parameters via `LoanProductDataValidator`, constructs or mutates the `LoanProduct` aggregate, saves via `LoanProductRepository`, and fires `LoanProductCreatedBusinessEvent` / `LoanProductUpdatedBusinessEvent`.
+
+---
+
+## Data / Control Flow: Creating a Loan Product
+
+```mermaid
+sequenceDiagram
+    participant API as LoanProductsApiResource
+    participant CMD as PortfolioCommandSourceWritePlatformService
+    participant SVC as LoanProductWritePlatformService (impl)
+    participant VAL as LoanProductDataValidator
+    participant REPO as LoanProductRepository
+
+    API->>CMD: POST /v1/loanproducts (JSON)
+    CMD->>SVC: createLoanProduct(JsonCommand)
+    SVC->>VAL: validateForCreate(json)
+    VAL-->>SVC: validation ok
+    SVC->>LoanProduct: new LoanProduct(fund, strategyCode, paymentRules, ..., relatedDetail, ...)
+    SVC->>REPO: save(loanProduct)
+    REPO-->>SVC: persisted LoanProduct with id
+    SVC-->>API: CommandProcessingResult(resourceId)
+```
+
+---
+
+## Connections
+
+- `LoanProduct` is referenced by `Loan.loanProduct` (LAZY FK). When a loan is originated, `LoanAssembler` copies `LoanProduct.getLoanProductRelatedDetail()` into `Loan.loanRepaymentScheduleDetail`.
+- `LoanProductPaymentAllocationRule` and `LoanProductCreditAllocationRule` rows are cloned into `LoanPaymentAllocationRule` and `LoanCreditAllocationRule` on the `Loan` at origination, so per-loan overrides are possible.
+- `LoanScheduleGeneratorFactory.create(LoanScheduleType, InterestMethod)` selects the schedule generator based on these enums — `CUMULATIVE + DECLINING_BALANCE` → `CumulativeDecliningBalanceInterestLoanScheduleGenerator`; `CUMULATIVE + FLAT` → `CumulativeFlatInterestLoanScheduleGenerator`; `PROGRESSIVE` → the generator from `fineract-progressive-loan`.
+
+---
+
+## Gotchas & Invariants
+
+- **Ordinal vs STRING storage**: `InterestMethod`, `AmortizationMethod`, `InterestCalculationPeriodMethod`, `PeriodFrequencyType` are stored as `ORDINAL`. `LoanScheduleType` and `LoanScheduleProcessingType` are stored as `STRING`. Adding new enum values between existing ordinal-stored values will corrupt existing data.
+- **`LoanProductRelatedDetail` is shared**: The same `@Embeddable` is embedded in both `m_product_loan` and `m_loan`. Column names are shared. Do not rename a column in the embeddable without migrating both tables.
+- **`updateLoanProductInRelatedClasses()`**: Must be called after constructing a `LoanProduct` when `isInterestRecalculationEnabled` or `holdGuaranteeFunds` is true. This method calls `productInterestRecalculationDetails.updateProduct(this)` and `loanProductGuaranteeDetails.updateProduct(this)` to fix the back-reference.
+- **`PaymentAllocationRule` unique constraint**: Only one rule per `(product_id, transaction_type)` pair. A product must have exactly one `DEFAULT` rule. Attempting to create two DEFAULT rules for the same product raises a database constraint violation.
+- **Progressive loans require allocation rules**: Creating a loan with `loanScheduleType = PROGRESSIVE` without at least one `LoanProductPaymentAllocationRule` (including a `DEFAULT`) will cause a `NullPointerException` in `AdvancedPaymentScheduleTransactionProcessor` at runtime.
+- **`AllocationTypeListConverter` / `PaymentAllocationTypeListConverter`**: Serialise to comma-separated strings. The order of values in the string is the priority order. Changing list element order changes repayment allocation behaviour.

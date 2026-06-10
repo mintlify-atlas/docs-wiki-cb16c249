@@ -1,0 +1,211 @@
+{
+  "projectType": "api-service",
+  "projectName": "Apache Fineract",
+  "projectDescription": "Apache Fineract is an open-source core banking platform providing a REST API-driven financial services engine for loans, savings, accounting, and microfinance operations, deployed as a multi-tenant Spring Boot application.",
+  "theme": "maple",
+  "primaryColor": "#c35696",
+  "lightColor": "#1d5e8b",
+  "darkColor": "#faf6fa",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Architecture",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "overview/introduction",
+              "overview/architecture",
+              "overview/module-map"
+            ]
+          },
+          {
+            "group": "Core Infrastructure",
+            "pages": [
+              "core/fineract-core",
+              "core/command-bus",
+              "core/event-system",
+              "core/multi-tenancy",
+              "core/database-routing"
+            ]
+          },
+          {
+            "group": "Security",
+            "pages": [
+              "security/authentication",
+              "security/authorization",
+              "security/two-factor",
+              "security/oauth2-oidc"
+            ]
+          },
+          {
+            "group": "REST API Layer",
+            "pages": [
+              "api/api-overview",
+              "api/request-lifecycle",
+              "api/batch-api",
+              "api/idempotency"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Domain Modules",
+        "groups": [
+          {
+            "group": "Loan Engine",
+            "pages": [
+              "loans/loan-domain",
+              "loans/loan-products",
+              "loans/loan-schedule",
+              "loans/progressive-loan",
+              "loans/transaction-processors",
+              "loans/delinquency",
+              "loans/loan-origination"
+            ]
+          },
+          {
+            "group": "Savings & Deposits",
+            "pages": [
+              "savings/savings-accounts",
+              "savings/deposit-products",
+              "savings/interest-rate-charts"
+            ]
+          },
+          {
+            "group": "Accounting",
+            "pages": [
+              "accounting/chart-of-accounts",
+              "accounting/journal-entries",
+              "accounting/accrual-accounting",
+              "accounting/provisioning"
+            ]
+          },
+          {
+            "group": "Supporting Domains",
+            "pages": [
+              "domains/charges-and-tax",
+              "domains/investor-transfers",
+              "domains/branch-teller",
+              "domains/working-capital-loan",
+              "domains/clients-and-groups",
+              "domains/reporting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Platform Services",
+        "groups": [
+          {
+            "group": "Close of Business (COB)",
+            "pages": [
+              "cob/cob-overview",
+              "cob/cob-pipeline",
+              "cob/cob-business-steps",
+              "cob/account-locking"
+            ]
+          },
+          {
+            "group": "Background Jobs",
+            "pages": [
+              "jobs/scheduler",
+              "jobs/partitioned-jobs",
+              "jobs/messaging-backends"
+            ]
+          },
+          {
+            "group": "External Events",
+            "pages": [
+              "events/external-events",
+              "events/avro-schemas",
+              "events/event-producers"
+            ]
+          },
+          {
+            "group": "Document & Content",
+            "pages": [
+              "documents/document-management",
+              "documents/content-store"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Operations",
+        "groups": [
+          {
+            "group": "Configuration",
+            "pages": [
+              "config/fineract-properties",
+              "config/spring-profiles",
+              "config/instance-modes"
+            ]
+          },
+          {
+            "group": "Database & Migrations",
+            "pages": [
+              "database/liquibase-migrations",
+              "database/multi-tenant-schema",
+              "database/supported-databases"
+            ]
+          },
+          {
+            "group": "Build & Deployment",
+            "pages": [
+              "deployment/build-system",
+              "deployment/docker-compose",
+              "deployment/kubernetes",
+              "deployment/custom-extensions"
+            ]
+          },
+          {
+            "group": "Client SDKs",
+            "pages": [
+              "clients/java-client",
+              "clients/feign-client"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Multi-tenant core banking engine with per-tenant schema isolation",
+    "Loan lifecycle management: origination, disbursement, repayment schedule generation (cumulative and progressive/EMI), COB processing",
+    "Savings, fixed deposits, and recurring deposits with configurable interest rate charts",
+    "Double-entry accounting with Chart of Accounts, journal entries, accrual/cash accounting, and provisioning",
+    "Close of Business (COB) Spring Batch pipeline with partitioning, account locking, and pluggable business steps",
+    "CQRS command bus with synchronous, async, and LMAX Disruptor dispatcher implementations",
+    "External event bus with Avro schemas, JMS/ActiveMQ, and Apache Kafka transport options",
+    "Pluggable authentication: Basic Auth, OAuth2/OIDC federation, Two-Factor Authentication (OTP)",
+    "Charges and tax components with flexible calculation types (flat, % of amount, etc.)",
+    "External asset owner / loan transfer marketplace (Investor module)",
+    "Working Capital Loan module with breach/near-breach detection",
+    "Branch teller and cashier cash management",
+    "MIX Market XBRL reporting for microfinance institutions",
+    "Floating/variable interest rates with time-bound periods",
+    "Custom extension system (Spring Boot autoconfiguration) for tenant-specific overrides",
+    "OpenAPI-generated Java client SDKs (OkHttp/Retrofit and OpenFeign transports)",
+    "Kubernetes and Docker Compose deployment with role-based node configuration (manager/worker)",
+    "236+ Liquibase changesets for schema management across MySQL, MariaDB, and PostgreSQL"
+  ],
+  "publicApiSurface": [
+    "org.apache.fineract.ServerApplication — Spring Boot entry point (fineract-provider)",
+    "GET/POST /api/v1/loans — Loan account lifecycle (LoansApiResource)",
+    "GET/POST /api/v1/savings — Savings account management (SavingsAccountsApiResource)",
+    "GET/POST /api/v1/glaccounts — Chart of accounts (GLAccountsApiResource)",
+    "GET/POST /api/v1/journalentries — Journal entries (JournalEntriesApiResource)",
+    "GET/POST /api/v1/clients — Client management",
+    "GET/POST /api/v1/loanproducts — Loan product configuration (LoanProductsApiResource)",
+    "GET/POST /api/v1/charges — Charge definitions (ChargesApiResource)",
+    "POST /api/v1/authentication — Basic Auth login (AuthenticationApiResource)",
+    "POST /api/v1/twofactor — Two-factor token validation (TwoFactorApiResource)",
+    "GET/POST /api/v1/externalassetowners — Investor loan transfers (ExternalAssetOwnersApiResource)",
+    "GET /api/v1/mixreport — XBRL report generation (MixReportApiResource)",
+    "GET/POST /api/v1/businessstepconfig — COB pipeline configuration (ConfigureBusinessStepApiResource)",
+    "POST /api/v1/batches — Batch API for multi-command requests (BatchApiResource)",
+    "GET/POST /api/v1/scheduler — Job scheduler management (SchedulerApiResource)",
+    "GET /actuator/health, /actuator/prometheus — Observability endpoints"
+  ]
+}

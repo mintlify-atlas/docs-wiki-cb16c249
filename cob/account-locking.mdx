@@ -1,0 +1,427 @@
+---
+title: "COB Account Locking: Mechanism, Entities & Exceptions"
+sidebarTitle: "Account Locking"
+description: "How Fineract's COB prevents concurrent loan modification: lock entities, LockOwner values, acquisition/release flow, exceptions, and inline COB bypass."
+---
+
+Account locking prevents concurrent modification of loan records during COB batch processing. When a loan enters the COB pipeline it receives a lock row in `m_loan_account_locks`. Any API operation that attempts to mutate a locked loan is rejected with `LoanIdsHardLockedException`. Locks are removed on successful processing, or retained with an error message when a step fails so the failure can be diagnosed and retried.
+
+## Why Locking Exists
+
+Spring Batch's partitioned processing does not provide row-level mutual exclusion within the database. If an API call (e.g., posting a repayment) and a COB worker attempt to update the same `m_loan` row simultaneously, the result is a data race: accruals computed on stale data, incorrect `last_closed_business_date`, or lost journal entries. The lock table serializes access by making lock acquisition the first thing a COB worker does and lock release the last.
+
+## Lock Entities
+
+### `AccountLock` (Abstract, Mapped Superclass)
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/domain/AccountLock.java`
+
+```java
+@MappedSuperclass
+public abstract class AccountLock implements Persistable<Long>, Serializable {
+
+    @Id
+    @Column(name = "loan_id", nullable = false)
+    private Long loanId;
+
+    @Version
+    @Column(name = "version")
+    private Long version;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "lock_owner", nullable = false)
+    private LockOwner lockOwner;
+
+    @Column(name = "lock_placed_on", nullable = false)
+    private OffsetDateTime lockPlacedOn;
+
+    @Column(name = "error")
+    private String error;
+
+    @Column(name = "stacktrace")
+    private String stacktrace;
+
+    @Column(name = "lock_placed_on_cob_business_date")
+    private LocalDate lockPlacedOnCobBusinessDate;
+
+    @Transient
+    private boolean isNew = true; // managed by @PrePersist / @PostLoad
+}
+```
+
+The `@Version` field enables optimistic locking — concurrent COB workers contending for the same loan will have one succeed and the other fail on the version check. The `lockPlacedOnCobBusinessDate` field is the key field used by `UnlockProcessedAccountsTasklet` to determine if a lock is orphaned (it matches the loan's `last_closed_business_date` after successful processing).
+
+### `LoanAccountLock` (Concrete Entity)
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/domain/LoanAccountLock.java`
+**Table:** `m_loan_account_locks`
+
+```java
+@Entity
+@Table(name = "m_loan_account_locks")
+public class LoanAccountLock extends AccountLock {
+
+    public LoanAccountLock(Long loanId, LockOwner lockOwner, LocalDate lockPlacedOnCobBusinessDate) {
+        super(loanId, lockOwner, lockPlacedOnCobBusinessDate);
+    }
+}
+```
+
+**Table columns:**
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `loan_id` | BIGINT PK | References `m_loan.id`; one row per locked loan |
+| `version` | BIGINT | Optimistic lock counter, incremented on each update |
+| `lock_owner` | VARCHAR NOT NULL | One of `LOAN_COB_CHUNK_PROCESSING`, `LOAN_INLINE_COB_PROCESSING` |
+| `lock_placed_on` | TIMESTAMP WITH TIME ZONE NOT NULL | Wall-clock time when lock was acquired |
+| `lock_placed_on_cob_business_date` | DATE | COB date being processed when lock was applied |
+| `error` | TEXT | Error message if step failed; `NULL` = no error |
+| `stacktrace` | TEXT | Full stack trace of failure; `NULL` = no error |
+
+A row in this table with `error IS NULL` and `lock_placed_on_cob_business_date` matching the loan's `last_closed_business_date` is an **orphaned lock** — the loan completed COB but the lock was not removed (e.g., writer crashed after save but before delete). `UnlockProcessedAccountsTasklet` cleans these up at the end of each job run.
+
+## `LockOwner` Enum
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/domain/LockOwner.java`
+
+```java
+public enum LockOwner {
+    LOAN_COB_CHUNK_PROCESSING,   // lock held by the scheduled batch COB pipeline
+    LOAN_INLINE_COB_PROCESSING;  // lock held by inline COB triggered by an API call
+}
+```
+
+| Value | Set by | Released by | Purpose |
+|-------|--------|-------------|---------|
+| `LOAN_COB_CHUNK_PROCESSING` | `ApplyLoanLockTasklet` | `LoanItemWriter.write()` / `UnlockProcessedLoansTasklet` | Scheduled batch COB partition processing |
+| `LOAN_INLINE_COB_PROCESSING` | Inline COB path | `InlineCOBLoanItemWriter` | On-demand COB triggered before an API mutation |
+
+`AbstractAccountLockService.COB_LOCK_OWNERS` is `List.of(LOAN_COB_CHUNK_PROCESSING, LOAN_INLINE_COB_PROCESSING)` and is used in all "is any hard locked" queries.
+
+## `AccountLockService` Interface
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/AccountLockService.java`
+
+```java
+public interface AccountLockService<T extends AccountLock> {
+
+    List<T> getLockedLoanAccountByPage(int page, int limit);
+
+    boolean isAnyLoanHardLocked(List<Long> loanIds);
+
+    boolean isAnyLockOverrulable(List<Long> loanIds);
+
+    void updateCobAndRemoveLocks();
+
+    int removeOrphanedLocksForProcessedAccounts();
+}
+```
+
+| Method | When called | What it does |
+|--------|-------------|--------------|
+| `getLockedLoanAccountByPage` | `GET /v1/loans/locked` | Returns paginated `LoanAccountLock` rows |
+| `isAnyLoanHardLocked` | API write validators | True if any of the loan IDs has a non-error `LOAN_COB_CHUNK_PROCESSING` or `LOAN_INLINE_COB_PROCESSING` lock |
+| `isAnyLockOverrulable` | Catch-up service | True if any locked loan has a non-null `error` (i.e., can be unlocked and retried) |
+| `updateCobAndRemoveLocks` | `COBCatchUpService.unlockHardLockedLoans()` | Updates `last_closed_business_date` from lock records, then removes error locks |
+| `removeOrphanedLocksForProcessedAccounts` | `UnlockProcessedAccountsTasklet` | Deletes orphaned lock rows where `loan.last_closed_business_date = lock.lock_placed_on_cob_business_date` |
+
+### `AbstractAccountLockService`
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/AbstractAccountLockService.java`
+
+Provides all concrete implementations of `AccountLockService`. Delegates to `AccountLockRepository<T>` (Spring Data queries) and `CustomLoanAccountLockRepository<T>` (JPQL for complex updates).
+
+`updateCobAndRemoveLocks()` runs in `PROPAGATION_REQUIRES_NEW`:
+1. `customLoanAccountLockRepository.updateLoanFromAccountLocks()` — updates `m_loan.last_closed_business_date` from the lock's `lock_placed_on_cob_business_date`.
+2. `loanAccountLockRepository.removeByLockOwnerInAndErrorIsNotNullAndLockPlacedOnCobBusinessDateIsNotNull(COB_LOCK_OWNERS)` — removes error-state locks.
+
+### `LoanAccountLockService` (Concrete)
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/LoanAccountLockService.java`
+
+```java
+@Service
+public class LoanAccountLockService extends AbstractAccountLockService<LoanAccountLock> {
+    public LoanAccountLockService(
+        AccountLockRepository<LoanAccountLock> loanAccountLockRepository,
+        CustomLoanAccountLockRepository<LoanAccountLock> customLoanAccountLockRepository) {
+        super(loanAccountLockRepository, customLoanAccountLockRepository);
+    }
+}
+```
+
+The Spring-registered service bean for loan account locking. Autowired as `AccountLockService<LoanAccountLock>` throughout the manager configuration.
+
+## `LockingService` — Low-Level JDBC Operations
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/domain/LockingService.java`
+**Implementation:** `fineract-cob/src/main/java/org/apache/fineract/cob/domain/AbstractLockingService.java`
+**Loan implementation:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanLockingServiceImpl.java`
+
+```java
+public interface LockingService {
+    void upgradeLock(List<Long> accountsToLock, LockOwner lockOwner);
+    void deleteByLoanIdInAndLockOwner(List<Long> loanIds, LockOwner lockOwner);
+    List<Long> findLockIdsByLoanIdIn(List<Long> loanIds);
+    List<Long> findLockIdsByLoanIdInAndLockOwner(List<Long> loanIds, LockOwner lockOwner);
+    void applyLock(List<Long> loanIds, LockOwner lockOwner);
+    void updateLockError(Long loanId, LockOwner lockOwner, String error, String stacktrace);
+}
+```
+
+`AbstractLockingService` uses `JdbcTemplate`/`NamedParameterJdbcTemplate` directly (not JPA) for batch insert/update performance. `LoanLockingServiceImpl` provides the table name `"m_loan_account_locks"` and the SQL templates:
+
+```sql
+-- Insert new lock
+INSERT INTO m_loan_account_locks (loan_id, version, lock_owner, lock_placed_on, lock_placed_on_cob_business_date)
+VALUES (?,?,?,?,?)
+
+-- Upgrade existing lock to new owner
+UPDATE m_loan_account_locks SET version = version + 1, lock_owner = ?, lock_placed_on = ? WHERE loan_id = ?
+```
+
+`applyLock()` performs an upsert: it first tries to find existing lock rows and calls `upgradeLock()` for those that exist, then does a batch insert for new ones.
+
+The `LoanLockingServiceImpl` bean is registered as `"retrieveLoanLockingService"` and injected by qualifier throughout `LoanCOBWorkerConfiguration`.
+
+## Lock Acquisition Flow
+
+### `ApplyCommonLockTasklet` / `ApplyLoanLockTasklet`
+
+**Files:**
+- `fineract-cob/src/main/java/org/apache/fineract/cob/tasklet/ApplyCommonLockTasklet.java`
+- `fineract-provider/src/main/java/org/apache/fineract/cob/loan/ApplyLoanLockTasklet.java`
+
+`ApplyLoanLockTasklet` overrides two methods:
+```java
+public String getCOBParameter() { return COBConstant.COB_PARAMETER; }
+public LockOwner getLockOwner()  { return LockOwner.LOAN_COB_CHUNK_PROCESSING; }
+```
+
+The abstract `execute()` logic:
+1. Reads `COBParameter(minAccountId, maxAccountId)` from step context.
+2. If `minAccountId == 0 && maxAccountId == 0` (sentinel partition) → skip with empty loan list.
+3. Calls `retrieveIdService.retrieveAllNonClosedLoansByLastClosedBusinessDateAndMinAndMaxLoanId(param, isCatchUp)`.
+4. Calls `loanLockingService.findLockIdsByLoanIdIn(loanIds)` to find already-locked IDs.
+5. Subtracts already-locked IDs from the candidate list.
+6. Calls `loanLockingService.applyLock(toBeProcessedLoanIds, lockOwner)` inside a `PROPAGATION_REQUIRES_NEW` transaction.
+7. On exception, retries up to `NUMBER_OF_RETRIES = 3` times (using `RepeatStatus.CONTINUABLE`). After 3 retries, throws `LockCannotBeAppliedException`.
+
+### `BeforeStepLockingItemReaderHelper` — Read-Time Lock Verification
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BeforeStepLockingItemReaderHelper.java`
+
+Called from `LoanItemReader.beforeStep()`. After locks are applied in `CobWorkerStepListener.beforeStep()`, this helper verifies which loans were actually locked:
+
+```java
+public LinkedBlockingQueue<Long> filterRemainingData(StepExecution stepExecution) {
+    // 1. Read COBParameter from step context
+    // 2. retrieveAllNonClosedLoans(...) → full candidate list
+    // 3. findLockIdsByLoanIdInAndLockOwner(loanIds, LOAN_COB_CHUNK_PROCESSING)
+    // 4. loanIds.retainAll(lockedByCOBChunkProcessingAccountIds)
+    // 5. return new LinkedBlockingQueue<>(filtered loanIds)
+}
+```
+
+The intersection (step 4) ensures the reader only attempts to process loans that are confirmed locked by this specific worker's partition. Loans that another worker locked first, or that were already processed in a previous job run, are silently excluded.
+
+## Lock Release Flow
+
+### Normal Release (Writer)
+
+After `LoanItemWriter` saves the `Loan` entity via `RepositoryItemWriter.write()`:
+```java
+// AbstractLoanItemWriter.write()
+super.write(items);   // saves Loan entities
+List<Long> loanIds = items.getItems().stream().map(AbstractPersistableCustom::getId).toList();
+loanLockingService.deleteByLoanIdInAndLockOwner(loanIds, getLockOwner());
+```
+
+This delete runs in the same transaction as the save, so either both the loan update and lock removal commit, or neither does.
+
+### Orphan Cleanup (End of Job)
+
+After all partitions complete, `UnlockProcessedLoansTasklet` runs `removeOrphanedLocksForProcessedAccounts()`:
+
+```sql
+DELETE FROM LoanAccountLock lck
+WHERE lck.error IS NULL
+  AND lck.lockPlacedOnCobBusinessDate IS NOT NULL
+  AND lck.lockOwner IN :lockOwners
+  AND EXISTS (
+    SELECT l FROM Loan l
+    WHERE l.id = lck.loanId
+      AND l.lastClosedBusinessDate = lck.lockPlacedOnCobBusinessDate
+  )
+```
+
+This handles the case where `LoanItemWriter` saved the loan but the delete of the lock row failed (e.g., due to a transaction rollback that rolled back the delete but not the save, which is unusual with a single transaction but can occur in crash scenarios).
+
+## API Resources
+
+### `LoanAccountLockApiResource`
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/api/LoanAccountLockApiResource.java`
+**Base path:** `/v1/loans`
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/v1/loans/locked?page=0&limit=50` | Returns `LoanAccountLockResponseDTO` with paginated lock records |
+
+Response DTO `LoanAccountLockResponseDTO` (`fineract-provider/.../cob/data/LoanAccountLockResponseDTO.java`) wraps page metadata and the lock list.
+
+### `InternalLoanAccountLockApiResource` (Test Profile Only)
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/api/InternalLoanAccountLockApiResource.java`
+**Base path:** `/v1/internal/loans` — `@Profile(FineractProfiles.TEST)`
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/v1/internal/loans/{loanId}/place-lock/{lockOwner}` | Manually places a `LoanAccountLock` row; used in integration tests to simulate lock state |
+
+The request body `LockRequest` (`fineract-cob/.../cob/api/LockRequest.java`) optionally specifies `cobBusinessDate`, `nullCobBusinessDate`, and `error` fields. This endpoint logs a production warning on startup via `InitializingBean.afterPropertiesSet()`.
+
+## Exception Hierarchy
+
+### `LoanIdsHardLockedException`
+**File:** `fineract-loan/src/main/java/org/apache/fineract/infrastructure/jobs/exception/LoanIdsHardLockedException.java`
+
+```java
+@RequiredArgsConstructor @Getter
+public class LoanIdsHardLockedException extends RuntimeException {
+    private final Long loanIdFromRequest;
+}
+```
+
+Thrown when an API operation (e.g., posting a transaction) is attempted on a loan that is currently locked by `LOAN_COB_CHUNK_PROCESSING` or `LOAN_INLINE_COB_PROCESSING`. The loan ID that caused the rejection is available via `getLoanIdFromRequest()`. The API layer maps this to an HTTP 409 Conflict or similar error response.
+
+### `LockedReadException`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/exceptions/LockedReadException.java`
+
+```java
+public class LockedReadException extends Exception {
+    private final Long id;
+    public LockedReadException(Long id, Throwable t) {
+        super(String.format("Loan is in already locked state! loanId: %d", id), t);
+    }
+}
+```
+
+Thrown internally when the item reader encounters a loan that cannot be read due to a lock conflict. The checked exception nature (`extends Exception`) means callers must handle it explicitly.
+
+### `LockCannotBeAppliedException`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/exceptions/LockCannotBeAppliedException.java`
+
+```java
+public class LockCannotBeAppliedException extends Exception {
+    public LockCannotBeAppliedException(String message, Throwable cause) { ... }
+}
+```
+
+Thrown by `ApplyCommonLockTasklet` when `applyLock()` fails after all retries are exhausted. Since it's a checked exception thrown from a Spring Batch `Tasklet.execute()`, it causes the step (and thus the entire job execution) to fail.
+
+### `AccountLockCannotBeOverruledException`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/exceptions/AccountLockCannotBeOverruledException.java`
+
+```java
+public class AccountLockCannotBeOverruledException extends RuntimeException {
+    public AccountLockCannotBeOverruledException(String message) { ... }
+    public AccountLockCannotBeOverruledException(String message, Exception e) { ... }
+}
+```
+
+Thrown when a caller attempts to override a lock that cannot be overridden (e.g., trying to unlock a loan that is actively being processed, not just in an error state). Only loans with `error IS NOT NULL` are overrulable (`isAnyLockOverrulable()` returns true).
+
+### `LoanAccountWasAlreadyLockedOrProcessed`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/exceptions/LoanAccountWasAlreadyLockedOrProcessed.java`
+
+```java
+public class LoanAccountWasAlreadyLockedOrProcessed extends Exception {
+    public LoanAccountWasAlreadyLockedOrProcessed(Long loanId) {
+        super("Loan is in already locked state, or has been already processed! loanId: " + loanId);
+    }
+}
+```
+
+Thrown during inline COB when the target loan is already locked or has already been processed for the current COB date.
+
+## Inline COB Lock Bypass Mechanism
+
+When an API call triggers inline COB (`INLINE_LOAN_COB` job), the flow differs from the scheduled batch:
+
+1. The calling service checks `AccountLockService.isAnyLoanHardLocked(List<Long> loanIds)`.
+   - If **true** and the lock owner is `LOAN_COB_CHUNK_PROCESSING` → the loan is being batch-processed → throw `LoanIdsHardLockedException`.
+   - If **true** and the lock owner is `LOAN_INLINE_COB_PROCESSING` → another inline COB is in progress → also reject.
+2. If **false** → proceed with inline COB.
+3. The inline job sets `LockOwner.LOAN_INLINE_COB_PROCESSING` before processing.
+4. After completion, the inline writer removes the `LOAN_INLINE_COB_PROCESSING` lock.
+
+The key invariant: `isAnyLoanHardLocked()` considers BOTH lock owners as blocking. You cannot bypass the lock check by claiming an inline COB is not "real" COB — both lock types prevent concurrent modification.
+
+## Sequence Diagram — Lock Acquisition and Release
+
+```mermaid
+sequenceDiagram
+    participant W as Worker Node
+    participant AL as ApplyLoanLockTasklet
+    participant DB as m_loan_account_locks
+    participant R as LoanItemReader
+    participant P as LoanItemProcessor
+    participant WR as LoanItemWriter
+    participant UL as UnlockProcessedLoansTasklet
+
+    Note over W: CobWorkerStepListener.beforeStep()
+    W->>AL: execute(contribution, chunkContext)
+    AL->>DB: SELECT loan_id FROM m_loan_account_locks WHERE loan_id IN (...)
+    AL->>DB: INSERT/UPDATE m_loan_account_locks<br/>(loan_id, LOAN_COB_CHUNK_PROCESSING, cob_date)
+    AL-->>W: RepeatStatus.FINISHED
+
+    Note over W: Chunk loop begins
+    W->>R: beforeStep() → BeforeStepLockingItemReaderHelper.filterRemainingData()
+    R->>DB: SELECT loan_id ... WHERE lock_owner = 'LOAN_COB_CHUNK_PROCESSING'
+    R-->>W: LinkedBlockingQueue of locked loan IDs
+
+    loop for each loan in chunk
+        W->>R: read() → load Loan entity
+        W->>P: process(loan) → run business steps
+        P->>P: loan.setLastClosedBusinessDate(cobDate)
+    end
+
+    W->>WR: write(chunk)
+    WR->>DB: UPDATE m_loan (save Loan entities)
+    WR->>DB: DELETE FROM m_loan_account_locks WHERE loan_id IN (...) AND lock_owner = 'LOAN_COB_CHUNK_PROCESSING'
+
+    Note over W: CobWorkerStepListener.afterStep() → ResetContextTasklet
+
+    Note over W: Job post-processing
+    W->>UL: execute()
+    UL->>DB: DELETE orphaned locks<br/>(error IS NULL AND last_closed_business_date = lock_placed_on_cob_business_date)
+
+    Note over DB: m_loan_account_locks now empty for processed loans
+```
+
+## `AccountLockRepository` Interface
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/domain/AccountLockRepository.java`
+
+Key query methods:
+
+| Method | Use |
+|--------|-----|
+| `existsByLoanIdInAndLockOwnerIn(List<Long>, List<LockOwner>)` | Hard-lock check before API mutations |
+| `existsByLoanIdInAndLockOwnerInAndErrorIsNotNull(List<Long>, List<LockOwner>)` | Overrulable lock check for catch-up |
+| `findAllByLoanIdIn(List<Long>)` | Retrieve all locks for given loans |
+| `deleteByLoanIdInAndLockOwner(List<Long>, LockOwner)` | Bulk delete on successful processing |
+| `removeByLockOwnerInAndErrorIsNotNullAndLockPlacedOnCobBusinessDateIsNotNull(List<LockOwner>)` | Remove error locks after catch-up update |
+| `deleteOrphanedLocksForProcessedAccounts(List<LockOwner>)` | Orphan cleanup JPQL delete |
+
+`LoanAccountLockRepository` (`fineract-provider/.../cob/domain/LoanAccountLockRepository.java`) extends `AccountLockRepository<LoanAccountLock>`, `JpaRepository<LoanAccountLock, Long>`, and `JpaSpecificationExecutor<LoanAccountLock>`. It provides the `@Modifying @Query` for `deleteOrphanedLocksForProcessedAccounts()`.
+
+## Gotchas and Invariants
+
+- **`loan_id` is the primary key** — There is at most one lock row per loan. A second `applyLock()` call on an already-locked loan upgrades the lock (changes the owner and refreshes `lock_placed_on`) rather than inserting a duplicate row.
+- **Version column enables optimistic locking** — If two COB workers race to lock the same loan, the second `UPDATE ... SET version = version + 1` will fail with `OptimisticLockException`. The `applyLock()` upsert handles this.
+- **Error locks are not removed by the normal flow** — A lock row with a non-null `error` is left in place after job completion. Only `updateCobAndRemoveLocks()` (called by `COBCatchUpService.unlockHardLockedLoans()`) removes error locks after updating `last_closed_business_date`.
+- **`lock_placed_on_cob_business_date` can be null** — Locks inserted by the internal test API or legacy paths may have null `lockPlacedOnCobBusinessDate`. The orphan cleanup query excludes these (`AND lock_placed_on_cob_business_date IS NOT NULL`), so they must be cleaned up manually.
+- **Inline COB does not call `ApplyLoanLockTasklet`** — The inline job uses `LOAN_INLINE_COB_PROCESSING` and acquires the lock through a different code path (not the tasklet). The lock check in the API layer must still detect both owners.
+- **`AbstractAccountLockService.COB_LOCK_OWNERS` is a static list** — Adding a new `LockOwner` value requires updating this list, otherwise `isAnyLoanHardLocked()` will not block API calls for the new lock type.
+- **`@Version` and JDBC batch insert interact** — `AbstractLockingService.applyLock()` uses raw JDBC batch insert (not JPA) and sets `version = 0` explicitly. JPA entity operations increment this. Do not mix JPA save and raw JDBC on the same row in the same transaction.

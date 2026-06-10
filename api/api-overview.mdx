@@ -1,0 +1,567 @@
+---
+title: "Fineract REST API: Architecture & Resource Inventory"
+sidebarTitle: "API Overview"
+description: "Complete inventory of all Fineract JAX-RS API resource classes, JAX-RS and OpenAPI annotations, CommandWrapperBuilder usage, response shapes, and ApiParameterHelper URL parameters."
+---
+
+Apache Fineract exposes its entire surface area through JAX-RS (Jakarta RESTful Web Services) resources wired into a Spring Boot application. Every `*ApiResource` class is a Spring `@Component` annotated with `@Path("/v1/...")`, and all requests are rooted under the servlet context path `server.servlet.context-path=/fineract-provider`, giving an effective base URL of `/fineract-provider/api/v1/`. The JAX-RS runtime used is Jersey, registered via `org.glassfish.jersey.server.ResourceConfig`. This page catalogues every resource class, their JAX-RS metadata, and the supporting infrastructure classes used to build, dispatch, and serialize commands.
+
+---
+
+## JAX-RS Annotations
+
+Every resource class uses the following annotations from `jakarta.ws.rs.*`:
+
+| Annotation | Purpose |
+|---|---|
+| `@Path("/v1/...")` | URL pattern for the class or method |
+| `@GET` | Maps HTTP GET — read-only queries, no command bus |
+| `@POST` | Maps HTTP POST — create operations and state transitions |
+| `@PUT` | Maps HTTP PUT — update operations |
+| `@DELETE` | Maps HTTP DELETE — delete operations |
+| `@Consumes(MediaType.APPLICATION_JSON)` | Declares accepted request content type |
+| `@Produces(MediaType.APPLICATION_JSON)` | Declares response content type (default on all resources) |
+| `@PathParam` | Binds a URI template segment to a method parameter |
+| `@QueryParam` | Binds a query string parameter |
+| `@DefaultValue` | Default for an optional `@QueryParam` |
+| `@Context UriInfo` | Injects `jakarta.ws.rs.core.UriInfo` for URL introspection |
+
+## OpenAPI / Swagger v3 Annotations
+
+All resources use annotations from `io.swagger.v3.oas.annotations.*`:
+
+| Annotation | Location |
+|---|---|
+| `@Tag(name = "...", description = "...")` | Class-level — groups endpoints in Swagger UI |
+| `@Operation(summary = "...", description = "...")` | Method-level — describes individual endpoints |
+| `@ApiResponse(responseCode = "200", ...)` | Method-level — documents response codes |
+| `@Parameter(description = "...", required = true)` | Method parameter — documents path/query params |
+| `@RequestBody(required = true, content = @Content(...))` | Method-level — documents request body schema |
+| `@Schema(implementation = SomeData.class)` | Inside `@Content` — links to DTO class for schema generation |
+
+### SpringDoc / Swagger UI Configuration
+
+SpringDoc (not springfox) scans the Jersey ResourceConfig. The following environment variables control it:
+
+- `SPRINGDOC_API_DOCS_ENABLED` — enables `/api-docs` JSON endpoint (default `true`)
+- `SPRINGDOC_SWAGGER_UI_ENABLED` — enables Swagger UI at `/swagger-ui.html` (default `true`)
+
+SpringDoc configuration class: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/springdoc/`
+
+---
+
+## ApiParameterHelper
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/ApiParameterHelper.java`
+
+This utility class parses common URL query parameters from `jakarta.ws.rs.core.MultivaluedMap<String, String>`:
+
+| Method | Query Param | Purpose |
+|---|---|---|
+| `commandId(queryParams)` | `commandId` | Retrieve an existing `CommandSource` by ID |
+| `extractFieldsForResponseIfProvided(queryParams)` | `fields` | Comma-separated set of field names to include in response |
+| `extractAssociationsForResponseIfProvided(queryParams)` | `associations` | Comma-separated associations to embed |
+| `excludeAssociationsForResponseIfProvided(queryParams, fields)` | `exclude` | Associations to strip from embedded set |
+| `extractLocale(queryParams)` | `locale` | `Locale` for date/number parsing (e.g. `en_GB`) |
+| `parameterType(queryParams)` | `parameterType` | Boolean flag |
+| `template(queryParams)` | `template` | Returns template/metadata alongside payload when `true` |
+| `makerCheckerable(queryParams)` | `makerCheckerable` | Enables maker-checker routing |
+| `includeJson(queryParams)` | `includeJson` | Include raw JSON in audit response |
+| `genericResultSet(queryParams)` | `genericResultSet` | Return datatable query as generic row set |
+
+---
+
+## CommandWrapperBuilder Pattern
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/CommandWrapperBuilder.java`
+
+All write endpoints follow this pattern:
+
+```java
+// In LoansApiResource.java
+final CommandWrapper commandRequest = new CommandWrapperBuilder()
+        .approveLoanApplication(loanId)
+        .withJson(jsonRequestBody)
+        .build();
+final CommandProcessingResult result =
+        this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
+return this.toApiJsonSerializer.serialize(result);
+```
+
+`CommandWrapper` fields (in `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandWrapper.java`):
+
+| Field | Type | Purpose |
+|---|---|---|
+| `commandId` | `Long` | Non-null when approving an existing maker-checker entry |
+| `actionName` | `String` | e.g. `"CREATE"`, `"APPROVE"`, `"DISBURSE"` |
+| `entityName` | `String` | e.g. `"LOAN"`, `"CLIENT"` |
+| `entityId` | `Long` | Primary key of the target entity |
+| `subentityId` | `Long` | Sub-resource ID (e.g. charge ID on a loan) |
+| `href` | `String` | REST URL used for audit `api_get_url` column |
+| `json` | `String` | Raw JSON request body |
+| `loanId`, `clientId`, `savingsId` | `Long` | Context IDs for audit |
+| `idempotencyKey` | `String` | Pre-set key, or resolved by `IdempotencyKeyResolver` |
+| `sanitizeJsonKeys` | `Set<String>` | Keys whose values are masked in `m_portfolio_command_source` |
+
+---
+
+## CommandProcessingResult Fields
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/CommandProcessingResult.java`
+
+Serialized to JSON and returned as the response body for all write operations:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `commandId` | `Long` | ID of the `m_portfolio_command_source` row |
+| `officeId` | `Long` | Office the entity belongs to |
+| `groupId` | `Long` | Group context |
+| `clientId` | `Long` | Client context |
+| `loanId` | `Long` | Loan context |
+| `savingsId` | `Long` | Savings account context |
+| `resourceId` | `Long` | Primary key of the created/modified resource |
+| `subResourceId` | `Long` | Sub-resource key |
+| `transactionId` | `String` | UUID for financial transactions |
+| `resourceIdentifier` | `String` | String form of `resourceId` |
+| `resourceExternalId` | `ExternalId` | External UUID of created resource |
+| `subResourceExternalId` | `ExternalId` | External UUID of sub-resource |
+| `loanExternalId` | `ExternalId` | Loan external UUID |
+| `changes` | `Map<String,Object>` | Fields that were changed (used in update responses) |
+| `rollbackTransaction` | `Boolean` | Present when maker-checker requests rollback |
+
+---
+
+## ApiGlobalErrorResponse Structure
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/ApiGlobalErrorResponse.java`
+
+Returned with non-2xx status codes:
+
+```json
+{
+  "developerMessage": "Validation errors exist...",
+  "httpStatusCode": "400",
+  "defaultUserMessage": "Validation errors exist...",
+  "userMessageGlobalisationCode": "validation.msg.loan.principal.invalid",
+  "errors": [
+    {
+      "parameterName": "principal",
+      "defaultUserMessage": "The parameter principal cannot be blank.",
+      "userMessageGlobalisationCode": "validation.msg.blank"
+    }
+  ]
+}
+```
+
+`ApiParameterError` entries in the `errors` list come from `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/ApiParameterError.java`.
+
+---
+
+## Complete API Resource Inventory
+
+### Domain: batch (fineract-core)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `BatchApiResource` | `fineract-core/.../batch/api/BatchApiResource.java` | `/v1/batches` | `POST` handleBatchRequests |
+
+### Domain: accounting (fineract-accounting, fineract-provider)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `AccrualAccountingApiResource` | `fineract-accounting/.../accrual/api/AccrualAccountingApiResource.java` | `/v1/runaccruals` | `POST` runAccrual |
+| `GLClosuresApiResource` | `fineract-accounting/.../closure/api/GLClosuresApiResource.java` | `/v1/glclosures` | `GET` list, `POST` create, `PUT /{id}`, `DELETE /{id}` |
+| `FinancialActivityAccountsApiResource` | `fineract-accounting/.../financialactivityaccount/api/FinancialActivityAccountsApiResource.java` | `/v1/financialactivityaccounts` | `GET`, `POST`, `PUT /{id}`, `DELETE /{id}` |
+| `GLAccountsApiResource` | `fineract-accounting/.../glaccount/api/GLAccountsApiResource.java` | `/v1/glaccounts` | `GET`, `POST`, `PUT /{glAccountId}`, `DELETE /{glAccountId}` |
+| `JournalEntriesApiResource` | `fineract-provider/.../journalentry/api/JournalEntriesApiResource.java` | `/v1/journalentries` | `GET`, `POST`, `POST /{transactionId}` (reverse) |
+| `ProvisioningEntriesApiResource` | `fineract-accounting/.../provisioning/api/ProvisioningEntriesApiResource.java` | `/v1/provisioningentries` | `GET`, `POST`, `PUT /{entryId}` |
+| `AccountingRuleApiResource` | `fineract-accounting/.../rule/api/AccountingRuleApiResource.java` | `/v1/accountingrules` | `GET`, `POST`, `PUT /{accountingRuleId}`, `DELETE /{accountingRuleId}` |
+
+### Domain: adhocquery
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `AdHocApiResource` | `fineract-provider/.../adhocquery/api/AdHocApiResource.java` | `/v1/adhocquery` | `GET`, `POST`, `PUT /{adHocId}`, `DELETE /{adHocId}` |
+
+### Domain: cob (Close-of-Business)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ConfigureBusinessStepApiResource` | `fineract-provider/.../cob/api/ConfigureBusinessStepApiResource.java` | `/v1/jobs` | `GET /{jobName}/steps`, `PUT /{jobName}/steps` |
+| `InternalCOBApiResource` | `fineract-provider/.../cob/api/InternalCOBApiResource.java` | `/v1/internal/cob` | Internal COB trigger endpoints |
+| `InternalLoanAccountLockApiResource` | `fineract-provider/.../cob/api/InternalLoanAccountLockApiResource.java` | `/v1/internal/loans` | Loan lock management |
+| `LoanAccountLockApiResource` | `fineract-provider/.../cob/api/LoanAccountLockApiResource.java` | `/v1/loans` | `GET /{loanId}/delinquency-actions` |
+| `LoanCOBCatchUpApiResource` | `fineract-provider/.../cob/api/LoanCOBCatchUpApiResource.java` | `/v1/loans` | `POST /catch-up`, `DELETE /catch-up`, `GET /is-catch-up-running` |
+| `WorkingCapitalLoanCOBCatchUpApiResource` | `fineract-provider/.../cob/api/WorkingCapitalLoanCOBCatchUpApiResource.java` | `/v1/working-capital-loans` | COB catch-up for working capital |
+
+### Domain: commands
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `AuditsApiResource` | `fineract-provider/.../commands/api/AuditsApiResource.java` | `/v1/audits` | `GET`, `GET /{auditId}`, `GET /searchtemplate` |
+| `MakercheckersApiResource` | `fineract-provider/.../commands/api/MakercheckersApiResource.java` | `/v1/makercheckers` | `GET`, `GET /{auditId}`, `POST /{auditId}?command=approve\|reject` |
+
+### Domain: infrastructure.accountnumberformat
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `AccountNumberFormatsApiResource` | `fineract-provider/.../accountnumberformat/api/AccountNumberFormatsApiResource.java` | `/v1/accountnumberformats` | `GET`, `POST`, `GET /{accountNumberFormatId}`, `PUT /{id}`, `DELETE /{id}` |
+
+### Domain: infrastructure.businessdate (fineract-core)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `BusinessDateApiResource` | `fineract-core/.../businessdate/api/BusinessDateApiResource.java` | `/v1/businessdate` | `GET`, `POST` |
+
+### Domain: infrastructure.bulkimport
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `BulkImportApiResource` | `fineract-provider/.../bulkimport/api/BulkImportApiResource.java` | `/v1/imports` | `GET`, `POST` (multipart), `GET /{importDocumentId}` (download) |
+
+### Domain: infrastructure.cache (fineract-core)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `CacheApiResource` | `fineract-core/.../cache/api/CacheApiResource.java` | `/v1/caches` | `GET`, `PUT` |
+
+### Domain: infrastructure.campaigns
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `EmailApiResource` | `fineract-provider/.../campaigns/email/api/EmailApiResource.java` | `/v1/email` | `GET`, `POST`, `PUT /{resourceId}`, `DELETE /{resourceId}` |
+| `EmailCampaignApiResource` | `fineract-provider/.../campaigns/email/api/EmailCampaignApiResource.java` | `/v1/email/campaign` | `GET`, `POST`, `PUT /{resourceId}`, `DELETE /{resourceId}` |
+| `EmailConfigurationApiResource` | `fineract-provider/.../campaigns/email/api/EmailConfigurationApiResource.java` | `/v1/email/configuration` | `GET`, `PUT` |
+| `SmsCampaignApiResource` | `fineract-provider/.../campaigns/sms/api/SmsCampaignApiResource.java` | `/v1/smscampaigns` | `GET`, `POST`, `GET /{resourceId}`, `PUT /{resourceId}`, `DELETE /{resourceId}` |
+
+### Domain: infrastructure.codes
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `CodesApiResource` | `fineract-provider/.../codes/api/CodesApiResource.java` | `/v1/codes` | `GET`, `POST`, `GET /{codeId}`, `PUT /{codeId}`, `DELETE /{codeId}` |
+| `CodeValuesApiResource` | `fineract-provider/.../codes/api/CodeValuesApiResource.java` | `/v1/codes` | `GET /{codeId}/codevalues`, `POST /{codeId}/codevalues`, `PUT /{codeId}/codevalues/{codeValueId}`, `DELETE ...` |
+
+### Domain: infrastructure.configuration
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `GlobalConfigurationApiResource` | `fineract-provider/.../configuration/api/GlobalConfigurationApiResource.java` | `/v1/configurations` | `GET`, `GET /{configId}`, `PUT /{configId}` |
+| `ExternalServicesConfigurationApiResource` | `fineract-provider/.../configuration/api/ExternalServicesConfigurationApiResource.java` | `/v1/externalservice` | `GET /{serviceName}`, `PUT /{serviceName}` |
+| `InternalConfigurationsApiResource` | `fineract-provider/.../configuration/api/InternalConfigurationsApiResource.java` | `/v1/internal/configurations` | Internal configuration reads |
+
+### Domain: infrastructure.creditbureau
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `CreditBureauConfigurationApiResource` | `fineract-provider/.../creditbureau/api/CreditBureauConfigurationApiResource.java` | `/v1/CreditBureauConfiguration` | `GET`, `PUT /{creditBureauId}` |
+| `CreditBureauIntegrationApiResource` | `fineract-provider/.../creditbureau/api/CreditBureauIntegrationApiResource.java` | `/v1/creditBureauIntegration` | `GET`, `POST` |
+
+### Domain: infrastructure.dataqueries
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `DatatablesApiResource` | `fineract-provider/.../dataqueries/api/DatatablesApiResource.java` | `/v1/datatables` | `GET`, `POST`, `GET /{datatableName}`, `PUT /{datatableName}`, `DELETE /{datatableName}`, `GET /{datatableName}/{appTableId}` |
+| `EntityDatatableChecksApiResource` | `fineract-provider/.../dataqueries/api/EntityDatatableChecksApiResource.java` | `/v1/entityDatatableChecks` | `GET`, `POST`, `DELETE /{entityDatatableCheckId}` |
+| `ReportsApiResource` | `fineract-provider/.../dataqueries/api/ReportsApiResource.java` | `/v1/reports` | `GET`, `POST`, `GET /{id}`, `PUT /{id}`, `DELETE /{id}` |
+| `RunreportsApiResource` | `fineract-provider/.../dataqueries/api/RunreportsApiResource.java` | `/v1/runreports` | `GET /{reportName}` |
+
+### Domain: infrastructure.documentmanagement (fineract-document)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `DocumentApiResource` | `fineract-document/.../documentmanagement/api/DocumentApiResource.java` | `/v1/{entityType}/{entityId}/documents` | `GET`, `POST`, `GET /{documentId}`, `PUT /{documentId}`, `DELETE /{documentId}`, `GET /{documentId}/attachment` |
+| `ImagesApiResource` | `fineract-document/.../documentmanagement/api/ImagesApiResource.java` | `/v1/{entityType}/{entityId}/images` | `GET`, `POST`, `DELETE` |
+
+### Domain: infrastructure.entityaccess
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `FineractEntityApiResource` | `fineract-provider/.../entityaccess/api/FineractEntityApiResource.java` | `/v1/entitytoentitymapping` | `GET`, `POST`, `GET /{mapId}`, `PUT /{mapId}`, `DELETE /{mapId}` |
+
+### Domain: infrastructure.event.external (fineract-core)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ExternalEventConfigurationApiResource` | `fineract-core/.../event/external/api/ExternalEventConfigurationApiResource.java` | `/v1/externalevents/configuration` | `GET`, `PUT` |
+| `InternalExternalEventsApiResource` | `fineract-core/.../event/external/api/InternalExternalEventsApiResource.java` | `/v1/internal/externalevents` | Internal event retransmission |
+
+### Domain: infrastructure.hooks
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `HookApiResource` | `fineract-provider/.../hooks/api/HookApiResource.java` | `/v1/hooks` | `GET`, `POST`, `GET /{hookId}`, `PUT /{hookId}`, `DELETE /{hookId}` |
+
+### Domain: infrastructure.instancemode
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `InstanceModeApiResource` | `fineract-provider/.../instancemode/api/InstanceModeApiResource.java` | `/v1/instance-mode` | `PUT` |
+
+### Domain: infrastructure.jobs
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `SchedulerApiResource` | `fineract-provider/.../jobs/api/SchedulerApiResource.java` | `/v1/scheduler` | `GET`, `POST` |
+| `SchedulerJobApiResource` | `fineract-provider/.../jobs/api/SchedulerJobApiResource.java` | `/v1/jobs` | `GET`, `GET /{jobId}`, `PUT /{jobId}`, `POST /{jobId}?command=executeJob` |
+| `InlineJobApiResource` | `fineract-provider/.../jobs/api/InlineJobApiResource.java` | `/v1/jobs` | `POST /{jobName}/inline` |
+
+### Domain: infrastructure.reportmailingjob
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ReportMailingJobApiResource` | `fineract-provider/.../reportmailingjob/api/ReportMailingJobApiResource.java` | `/v1/reportmailingjobs` | `GET`, `POST`, `GET /{id}`, `PUT /{id}`, `DELETE /{id}` |
+| `ReportMailingJobRunHistoryApiResource` | `fineract-provider/.../reportmailingjob/api/ReportMailingJobRunHistoryApiResource.java` | `/v1/reportmailingjobrunhistory` | `GET` |
+
+### Domain: infrastructure.sms
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `SmsApiResource` | `fineract-provider/.../sms/api/SmsApiResource.java` | `/v1/sms` | `GET`, `POST`, `PUT /{resourceId}`, `DELETE /{resourceId}` |
+
+### Domain: infrastructure.survey
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `LikelihoodApiResource` | `fineract-provider/.../survey/api/LikelihoodApiResource.java` | `/v1/likelihood` | `GET /{ppiName}`, `PUT /{ppiName}/{likelihoodId}` |
+| `PovertyLineApiResource` | `fineract-provider/.../survey/api/PovertyLineApiResource.java` | `/v1/povertyLine` | `GET /{ppiName}` |
+| `SurveyApiResource` | `fineract-provider/.../survey/api/SurveyApiResource.java` | `/v1/survey` | `GET`, `GET /{surveyName}`, `PUT /{surveyName}` |
+
+### Domain: interoperation
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `InteropApiResource` | `fineract-provider/.../interoperation/api/InteropApiResource.java` | `/v1/interoperation` | Various interoperability endpoints |
+
+### Domain: investor (fineract-investor)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ExternalAssetOwnersApiResource` | `fineract-investor/.../investor/api/ExternalAssetOwnersApiResource.java` | `/v1/external-asset-owners` | `GET`, `POST`, `GET /transfers/{transferId}`, `DELETE /transfers/{transferId}` |
+| `ExternalAssetOwnerLoanProductAttributesApiResource` | `fineract-investor/.../investor/api/ExternalAssetOwnerLoanProductAttributesApiResource.java` | `/v1/external-asset-owners/loan-product` | `GET`, `POST`, `PUT`, `DELETE` |
+
+### Domain: mix
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `MixReportApiResource` | `fineract-mix/.../mix/api/MixReportApiResource.java` | `/v1/mixreport` | `GET` |
+| `MixTaxonomyApiResource` | `fineract-mix/.../mix/api/MixTaxonomyApiResource.java` | `/v1/mixtaxonomy` | `GET` |
+| `MixTaxonomyMappingApiResource` | `fineract-mix/.../mix/api/MixTaxonomyMappingApiResource.java` | `/v1/mixmapping` | `GET`, `PUT` |
+
+### Domain: notification
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `NotificationApiResource` | `fineract-provider/.../notification/api/NotificationApiResource.java` | `/v1/notifications` | `GET`, `PUT` |
+
+### Domain: organisation.* (fineract-branch, fineract-core, fineract-provider)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `HolidaysApiResource` | `fineract-provider/.../holiday/api/HolidaysApiResource.java` | `/v1/holidays` | `GET`, `POST`, `GET /{holidayId}`, `PUT /{holidayId}`, `DELETE /{holidayId}` |
+| `CurrenciesApiResource` | `fineract-core/.../monetary/api/CurrenciesApiResource.java` | `/v1/currencies` | `GET`, `POST` |
+| `OfficesApiResource` | `fineract-provider/.../office/api/OfficesApiResource.java` | `/v1/offices` | `GET`, `POST`, `GET /{officeId}`, `PUT /{officeId}`, `GET /downloadtemplate` |
+| `OfficeTransactionsApiResource` | `fineract-provider/.../office/api/OfficeTransactionsApiResource.java` | `/v1/officetransactions` | `GET`, `POST` |
+| `ProvisioningCategoryApiResource` | `fineract-provider/.../provisioning/api/ProvisioningCategoryApiResource.java` | `/v1/provisioningcategory` | `GET`, `POST`, `PUT /{categoryId}`, `DELETE /{categoryId}` |
+| `ProvisioningCriteriaApiResource` | `fineract-provider/.../provisioning/api/ProvisioningCriteriaApiResource.java` | `/v1/provisioningcriteria` | `GET`, `POST`, `GET /{criteriaId}`, `PUT /{criteriaId}`, `DELETE /{criteriaId}` |
+| `StaffApiResource` | `fineract-provider/.../staff/api/StaffApiResource.java` | `/v1/staff` | `GET`, `POST`, `GET /{staffId}`, `PUT /{staffId}` |
+| `TellerApiResource` | `fineract-branch/.../teller/api/TellerApiResource.java` | `/v1/tellers` | `GET`, `POST`, `GET /{tellerId}`, `PUT /{tellerId}`, `DELETE /{tellerId}` |
+| `CashierApiResource` | `fineract-branch/.../teller/api/CashierApiResource.java` | `/v1/cashiers` | `GET`, `POST`, `GET /{cashierId}`, `PUT /{cashierId}`, `DELETE /{cashierId}` |
+| `TellerJournalApiResource` | `fineract-branch/.../teller/api/TellerJournalApiResource.java` | `/v1/cashiersjournal` | `GET` |
+| `WorkingDaysApiResource` | `fineract-provider/.../workingdays/api/WorkingDaysApiResource.java` | `/v1/workingdays` | `GET`, `PUT` |
+
+### Domain: portfolio.account
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `AccountTransfersApiResource` | `fineract-provider/.../account/api/AccountTransfersApiResource.java` | `/v1/accounttransfers` | `GET`, `POST`, `GET /{transferId}` |
+| `StandingInstructionApiResource` | `fineract-provider/.../account/api/StandingInstructionApiResource.java` | `/v1/standinginstructions` | `GET`, `POST`, `GET /{standingInstructionId}`, `PUT /{standingInstructionId}`, `DELETE /{standingInstructionId}` |
+| `StandingInstructionHistoryApiResource` | `fineract-provider/.../account/api/StandingInstructionHistoryApiResource.java` | `/v1/standinginstructionrunhistory` | `GET` |
+| `AccountsApiResource` | `fineract-provider/.../accounts/api/AccountsApiResource.java` | `/v1/accounts/{type}` | `GET`, `GET /{accountId}` |
+
+### Domain: portfolio.address
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `EntityFieldConfigurationApiResource` | `fineract-provider/.../address/api/EntityFieldConfigurationApiResource.java` | `/v1/fieldconfiguration/{entity}` | `GET` |
+
+### Domain: portfolio.calendar
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `CalendarsApiResource` | `fineract-provider/.../calendar/api/CalendarsApiResource.java` | `/v1/{entityType}/{entityId}/calendars` | `GET`, `POST`, `GET /{calendarId}`, `PUT /{calendarId}`, `DELETE /{calendarId}` |
+
+### Domain: portfolio.charge (fineract-charge)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ChargesApiResource` | `fineract-charge/.../charge/api/ChargesApiResource.java` | `/v1/charges` | `GET`, `POST`, `GET /{chargeId}`, `PUT /{chargeId}`, `DELETE /{chargeId}` |
+
+### Domain: portfolio.client
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ClientsApiResource` | `fineract-provider/.../client/api/ClientsApiResource.java` | `/v1/clients` | `GET`, `POST`, `GET /{clientId}`, `PUT /{clientId}`, `DELETE /{clientId}`, `POST /{clientId}?command=...` |
+| `ClientAddressApiResource` | `fineract-provider/.../client/api/ClientAddressApiResource.java` | `/v1/client` | `GET /{clientId}/addresses`, `POST /{clientId}/addresses`, `PUT /{clientId}/addresses` |
+| `ClientChargesApiResource` | `fineract-provider/.../client/api/ClientChargesApiResource.java` | `/v1/clients/{clientId}/charges` | `GET`, `POST`, `GET /{chargeId}`, `DELETE /{chargeId}`, `POST /{chargeId}?command=waive` |
+| `ClientFamilyMembersApiResource` | `fineract-provider/.../client/api/ClientFamilyMembersApiResource.java` | `/v1/clients/{clientId}/familymembers` | `GET`, `POST`, `GET /{id}`, `PUT /{id}`, `DELETE /{id}` |
+| `ClientIdentifiersApiResource` | `fineract-provider/.../client/api/ClientIdentifiersApiResource.java` | `/v1/clients/{clientId}/identifiers` | `GET`, `POST`, `GET /{identifierId}`, `PUT /{identifierId}`, `DELETE /{identifierId}` |
+| `ClientTransactionsApiResource` | `fineract-provider/.../client/api/ClientTransactionsApiResource.java` | `/v1/clients` | `GET /{clientId}/transactions`, `GET /{clientId}/transactions/{transactionId}`, `POST /{clientId}/transactions/{transactionId}?command=undo` |
+| `InternalClientInformationApiResource` | `fineract-provider/.../client/api/InternalClientInformationApiResource.java` | `/v1/internal/client` | Internal client data reads |
+| `ClientSearchV2ApiResource` | `fineract-provider/.../client/api/v2/search/ClientSearchV2ApiResource.java` | `/v2/clients` | `POST /search` |
+
+### Domain: portfolio.collateral
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `CollateralsApiResource` | `fineract-provider/.../collateral/api/CollateralsApiResource.java` | `/v1/loans/{loanId}/collaterals` | `GET`, `POST`, `GET /{collateralId}`, `PUT /{collateralId}`, `DELETE /{collateralId}` |
+| `CollateralManagementApiResource` | `fineract-provider/.../collateralmanagement/api/CollateralManagementApiResource.java` | `/v1/collateral-management` | `GET`, `POST`, `GET /{productId}`, `PUT /{productId}`, `DELETE /{productId}` |
+| `ClientCollateralManagementApiResource` | `fineract-provider/.../collateralmanagement/api/ClientCollateralManagementApiResource.java` | `/v1/clients/{clientId}/collaterals` | `GET`, `POST`, `GET /{collateralId}`, `PUT /{collateralId}`, `DELETE /{collateralId}` |
+| `LoanCollateralManagementApiResource` | `fineract-provider/.../collateralmanagement/api/LoanCollateralManagementApiResource.java` | `/v1/loan-collateral-management` | `GET`, `POST`, `DELETE` |
+
+### Domain: portfolio.collectionsheet
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `CollectionSheetApiResource` | `fineract-provider/.../collectionsheet/api/CollectionSheetApiResource.java` | `/v1/collectionsheet` | `GET ?command=generateCollectionSheet`, `POST ?command=saveCollectionSheet` |
+
+### Domain: portfolio.delinquency (fineract-loan)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `DelinquencyApiResource` | `fineract-loan/.../delinquency/api/DelinquencyApiResource.java` | `/v1/delinquency` | `GET /buckets`, `POST /buckets`, `GET /buckets/{delinquencyBucketId}`, `PUT /buckets/{id}`, `DELETE /buckets/{id}`, `GET /ranges`, `POST /ranges` |
+
+### Domain: portfolio.fund
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `FundsApiResource` | `fineract-provider/.../fund/api/FundsApiResource.java` | `/v1/funds` | `GET`, `POST`, `GET /{fundId}`, `PUT /{fundId}` |
+
+### Domain: portfolio.group
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `GroupsApiResource` | `fineract-provider/.../group/api/GroupsApiResource.java` | `/v1/groups` | `GET`, `POST`, `GET /{groupId}`, `PUT /{groupId}`, `DELETE /{groupId}`, `POST /{groupId}?command=...` |
+| `CentersApiResource` | `fineract-provider/.../group/api/CentersApiResource.java` | `/v1/centers` | `GET`, `POST`, `GET /{centerId}`, `PUT /{centerId}`, `DELETE /{centerId}`, `POST /{centerId}?command=...` |
+| `GroupsLevelApiResource` | `fineract-provider/.../group/api/GroupsLevelApiResource.java` | `/v1/grouplevels` | `GET` |
+
+### Domain: portfolio.interestratechart
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `InterestRateChartsApiResource` | `fineract-provider/.../interestratechart/api/InterestRateChartsApiResource.java` | `/v1/interestratecharts` | `GET`, `POST`, `GET /{chartId}`, `PUT /{chartId}`, `DELETE /{chartId}` |
+| `InterestRateChartSlabsApiResource` | `fineract-provider/.../interestratechart/api/InterestRateChartSlabsApiResource.java` | `/v1/interestratecharts/{chartId}/chartslabs` | `GET`, `POST`, `GET /{chartSlabId}`, `PUT /{chartSlabId}`, `DELETE /{chartSlabId}` |
+
+### Domain: portfolio.loanaccount
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `LoansApiResource` | `fineract-provider/.../loanaccount/api/LoansApiResource.java` | `/v1/loans` | `GET`, `POST`, `GET /{loanId}`, `PUT /{loanId}`, `DELETE /{loanId}`, `POST /{loanId}?command=approve\|disburse\|reject\|...` |
+| `LoanTransactionsApiResource` | `fineract-provider/.../loanaccount/api/LoanTransactionsApiResource.java` | `/v1/loans` | `GET /{loanId}/transactions`, `POST /{loanId}/transactions?command=...`, `GET /{loanId}/transactions/{transactionId}` |
+| `LoanChargesApiResource` | `fineract-provider/.../loanaccount/api/LoanChargesApiResource.java` | `/v1/loans` | `GET /{loanId}/charges`, `POST /{loanId}/charges`, `PUT /{loanId}/charges/{chargeId}`, `DELETE /{loanId}/charges/{chargeId}` |
+| `LoanDisbursementDetailApiResource` | `fineract-provider/.../loanaccount/api/LoanDisbursementDetailApiResource.java` | `/v1/loans/{loanId}/disbursements` | `GET`, `POST`, `PUT /{disbursementId}`, `DELETE /{disbursementId}` |
+| `LoanScheduleApiResource` | `fineract-loan/.../loanaccount/api/LoanScheduleApiResource.java` | `/v1/loans/{loanId}/schedule` | `GET`, `POST ?command=calculateLoanSchedule`, `PUT ?command=modifyLoanSchedule` |
+| `BulkLoansApiResource` | `fineract-provider/.../loanaccount/api/BulkLoansApiResource.java` | `/v1/loans/loanreassignment` | `POST ?command=bulkReassign` |
+| `InternalLoanInformationApiResource` | `fineract-provider/.../loanaccount/api/InternalLoanInformationApiResource.java` | `/v1/internal/loan` | Internal loan data |
+| `GuarantorsApiResource` | `fineract-provider/.../loanaccount/guarantor/api/GuarantorsApiResource.java` | `/v1/loans/{loanId}/guarantors` | `GET`, `POST`, `GET /{guarantorId}`, `PUT /{guarantorId}`, `DELETE /{guarantorId}` |
+| `LoansPointInTimeApiResource` | `fineract-provider/.../loanaccount/api/pointintime/LoansPointInTimeApiResource.java` | `/v1/loans/at-date` | Point-in-time loan state |
+| `LoanInterestPauseApiResource` | `fineract-loan/.../interestpauses/api/LoanInterestPauseApiResource.java` | `/v1/loans` | `GET /{loanId}/interest-pauses`, `POST /{loanId}/interest-pauses`, `PUT /{loanId}/interest-pauses/{pauseId}` |
+| `RepaymentWithPostDatedChecksApiResource` | `fineract-provider/.../repaymentwithpostdatedchecks/api/RepaymentWithPostDatedChecksApiResource.java` | `/v1/loans/{loanId}/postdatedchecks` | `GET`, `POST`, `PUT /{postDatedCheckId}`, `DELETE /{postDatedCheckId}` |
+
+### Domain: portfolio.loanproduct
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `LoanProductsApiResource` | `fineract-provider/.../loanproduct/api/LoanProductsApiResource.java` | `/v1/loanproducts` | `GET`, `POST`, `GET /{productId}`, `PUT /{productId}` |
+| `LoanProductsDetailsApiResource` | `fineract-loan/.../loanproduct/api/LoanProductsDetailsApiResource.java` | `/v1/loanproducts` | `GET /{productId}/summary` |
+| `ProductMixApiResource` | `fineract-provider/.../loanproduct/productmix/api/ProductMixApiResource.java` | `/v1/loanproducts/{productId}/productmix` | `GET`, `POST`, `PUT`, `DELETE` |
+| `RescheduleLoansApiResource` | `fineract-loan/.../rescheduleloan/api/RescheduleLoansApiResource.java` | `/v1/rescheduleloans` | `GET`, `POST`, `GET /{scheduleId}`, `POST /{scheduleId}?command=approve\|reject` |
+
+### Domain: portfolio.loanorigination (fineract-loan-origination)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `LoanOriginatorsApiResource` | `fineract-loan-origination/.../loanorigination/api/LoanOriginatorsApiResource.java` | `/v1/loans` | `GET /{loanId}/originators` |
+| `LoanOriginatorApiResource` | `fineract-loan-origination/.../loanorigination/api/LoanOriginatorApiResource.java` | `/v1/loan-originators` | `GET`, `POST`, `GET /{originatorId}`, `PUT /{originatorId}`, `DELETE /{originatorId}` |
+
+### Domain: portfolio.meeting
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `MeetingsApiResource` | `fineract-provider/.../meeting/api/MeetingsApiResource.java` | `/v1/{entityType}/{entityId}/meetings` | `GET`, `POST`, `GET /{meetingId}`, `PUT /{meetingId}`, `DELETE /{meetingId}` |
+
+### Domain: portfolio.note
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `NotesApiResource` | `fineract-provider/.../note/api/NotesApiResource.java` | `/v1/{resourceType:.+}/{resourceId}/notes` | `GET`, `POST`, `GET /{noteId}`, `PUT /{noteId}`, `DELETE /{noteId}` |
+
+### Domain: portfolio.paymenttype (fineract-core)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `PaymentTypeApiResource` | `fineract-core/.../paymenttype/api/PaymentTypeApiResource.java` | `/v1/paymenttypes` | `GET`, `POST`, `GET /{paymentTypeId}`, `PUT /{paymentTypeId}`, `DELETE /{paymentTypeId}` |
+
+### Domain: portfolio.products
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ProductsApiResource` | `fineract-provider/.../products/api/ProductsApiResource.java` | `/v1/products/{type}` | `GET`, `GET /{productId}` |
+
+### Domain: portfolio.rate
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `RateApiResource` | `fineract-provider/.../rate/api/RateApiResource.java` | `/v1/rates` | `GET`, `POST`, `GET /{rateId}`, `PUT /{rateId}` |
+
+### Domain: portfolio.savings
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `SavingsAccountsApiResource` | `fineract-provider/.../savings/api/SavingsAccountsApiResource.java` | `/v1/savingsaccounts` | `GET`, `POST`, `GET /{accountId}`, `PUT /{accountId}`, `DELETE /{accountId}`, `POST /{accountId}?command=...` |
+| `SavingsAccountTransactionsApiResource` | `fineract-provider/.../savings/api/SavingsAccountTransactionsApiResource.java` | `/v1/savingsaccounts` | `GET /{accountId}/transactions`, `POST /{accountId}/transactions`, `POST /{accountId}/transactions/{transactionId}?command=reverse` |
+| `SavingsAccountChargesApiResource` | `fineract-provider/.../savings/api/SavingsAccountChargesApiResource.java` | `/v1/savingsaccounts/{savingsAccountId}/charges` | `GET`, `POST`, `GET /{chargeId}`, `PUT /{chargeId}`, `DELETE /{chargeId}`, `POST /{chargeId}?command=waive\|pay` |
+| `DepositAccountOnHoldFundTransactionsApiResource` | `fineract-provider/.../savings/api/DepositAccountOnHoldFundTransactionsApiResource.java` | `/v1/savingsaccounts/{savingsId}/onholdtransactions` | `GET` |
+| `SavingsProductsApiResource` | `fineract-provider/.../savings/api/SavingsProductsApiResource.java` | `/v1/savingsproducts` | `GET`, `POST`, `GET /{productId}`, `PUT /{productId}`, `DELETE /{productId}` |
+| `FixedDepositAccountsApiResource` | `fineract-provider/.../savings/api/FixedDepositAccountsApiResource.java` | `/v1/fixeddepositaccounts` | `GET`, `POST`, `GET /{accountId}`, `PUT /{accountId}`, `DELETE /{accountId}`, `POST /{accountId}?command=...` |
+| `FixedDepositAccountTransactionsApiResource` | `fineract-provider/.../savings/api/FixedDepositAccountTransactionsApiResource.java` | `/v1/fixeddepositaccounts/{fixedDepositAccountId}/transactions` | `GET`, `POST`, `GET /{transactionId}` |
+| `FixedDepositProductsApiResource` | `fineract-provider/.../savings/api/FixedDepositProductsApiResource.java` | `/v1/fixeddepositproducts` | `GET`, `POST`, `GET /{productId}`, `PUT /{productId}`, `DELETE /{productId}` |
+| `RecurringDepositAccountsApiResource` | `fineract-provider/.../savings/api/RecurringDepositAccountsApiResource.java` | `/v1/recurringdepositaccounts` | `GET`, `POST`, `GET /{accountId}`, `PUT /{accountId}`, `DELETE /{accountId}` |
+| `RecurringDepositAccountTransactionsApiResource` | `fineract-provider/.../savings/api/RecurringDepositAccountTransactionsApiResource.java` | `/v1/recurringdepositaccounts/{recurringDepositAccountId}/transactions` | `GET`, `POST` |
+| `RecurringDepositProductsApiResource` | `fineract-provider/.../savings/api/RecurringDepositProductsApiResource.java` | `/v1/recurringdepositproducts` | `GET`, `POST`, `GET /{productId}`, `PUT /{productId}`, `DELETE /{productId}` |
+| `InternalSavingsAccountInformationApiResource` | `fineract-provider/.../savings/api/InternalSavingsAccountInformationApiResource.java` | `/v1/internal/savingsaccounts` | Internal savings data |
+
+### Domain: portfolio.search
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `SearchApiResource` | `fineract-provider/.../search/api/SearchApiResource.java` | `/v1/search` | `GET`, `POST /advance` |
+
+### Domain: portfolio.shareproducts
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `ShareDividendApiResource` | `fineract-provider/.../shareproducts/api/ShareDividendApiResource.java` | `/v1/shareproduct/{productId}/dividend` | `GET`, `POST`, `GET /{dividendId}`, `PUT /{dividendId}`, `DELETE /{dividendId}` |
+
+### Domain: spm (Social Performance Management)
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `SpmApiResource` | `fineract-provider/.../spm/api/SpmApiResource.java` | `/v1/surveys` | `GET`, `POST`, `GET /{surveyId}`, `PUT /{surveyId}`, `DELETE /{surveyId}` |
+| `ScorecardApiResource` | `fineract-provider/.../spm/api/ScorecardApiResource.java` | `/v1/surveys/scorecards` | `GET /{surveyId}/scorecards`, `POST /{surveyId}/scorecards` |
+| `LookupTableApiResource` | `fineract-provider/.../spm/api/LookupTableApiResource.java` | `/v1/surveys/{surveyId}/lookuptables` | `GET`, `POST`, `GET /{tableId}`, `DELETE /{tableId}` |
+
+### Domain: template
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `TemplatesApiResource` | `fineract-provider/.../template/api/TemplatesApiResource.java` | `/v1/templates` | `GET`, `POST`, `GET /{templateId}`, `PUT /{templateId}`, `DELETE /{templateId}` |
+
+### Domain: useradministration
+
+| Class | File | `@Path` | Key Methods |
+|---|---|---|---|
+| `UsersApiResource` | `fineract-provider/.../useradministration/api/UsersApiResource.java` | `/v1/users` | `GET`, `POST`, `GET /{userId}`, `PUT /{userId}`, `DELETE /{userId}` |
+| `RolesApiResource` | `fineract-provider/.../useradministration/api/RolesApiResource.java` | `/v1/roles` | `GET`, `POST`, `GET /{roleId}`, `PUT /{roleId}`, `DELETE /{roleId}`, `GET /{roleId}/permissions`, `PUT /{roleId}/permissions` |
+| `PermissionsApiResource` | `fineract-provider/.../useradministration/api/PermissionsApiResource.java` | `/v1/permissions` | `GET`, `PUT` |
+| `PasswordPreferencesApiResource` | `fineract-provider/.../useradministration/api/PasswordPreferencesApiResource.java` | `/v1/passwordpreferences` | `GET`, `PUT` |
+| `ForgotPasswordApiResource` | `fineract-provider/.../useradministration/api/ForgotPasswordApiResource.java` | `/v1/password` | `POST /forgot` |

@@ -1,0 +1,304 @@
+---
+title: "Loan Origination Module: Originator Tracking & Events"
+sidebarTitle: "Loan Origination"
+description: "Complete reference for the fineract-loan-origination module: LoanOriginator entity, CQRS handlers, Avro enrichers, feature flag, exceptions, and all REST endpoints."
+---
+
+The `fineract-loan-origination` module is an **opt-in** extension that tracks which external party (originator) sourced a loan. Originators can be attached to loans in the submitted-and-pending-approval status for revenue-sharing, reporting, and regulatory attribution. When active, the module also enriches outbound Avro events with originator details so that downstream consumers receive a denormalised view of the loan's origination chain.
+
+All Java sources live under `org.apache.fineract.portfolio.loanorigination` inside the `fineract-loan-origination` module.
+
+---
+
+## File Inventory
+
+| File | Package segment |
+|------|----------------|
+| `LoanOriginator.java` | `domain/` |
+| `LoanOriginatorStatus.java` | `domain/` |
+| `LoanOriginatorMapping.java` | `domain/` |
+| `LoanOriginatorRepository.java` | `domain/` |
+| `LoanOriginatorMappingRepository.java` | `domain/` |
+| `LoanOriginatorApiResource.java` | `api/` |
+| `LoanOriginatorsApiResource.java` | `api/` |
+| `LoanOriginatorApiConstants.java` | `api/` |
+| `LoanOriginatorApiResourceSwagger.java` | `api/` |
+| `CreateLoanOriginatorCommandHandler.java` | `handler/` |
+| `UpdateLoanOriginatorCommandHandler.java` | `handler/` |
+| `DeleteLoanOriginatorCommandHandler.java` | `handler/` |
+| `AttachLoanOriginatorCommandHandler.java` | `handler/` |
+| `DetachLoanOriginatorCommandHandler.java` | `handler/` |
+| `LoanOriginatorWritePlatformService.java` | `service/` |
+| `LoanOriginatorWritePlatformServiceImpl.java` | `service/` |
+| `LoanOriginatorReadPlatformService.java` | `service/` |
+| `LoanOriginatorReadPlatformServiceImpl.java` | `service/` |
+| `LoanOriginatorLinkingServiceImpl.java` | `service/` |
+| `LoanOriginatorHelper.java` | `service/` |
+| `LoanOriginatorAvroMapper.java` | `enricher/` |
+| `LoanAccountDataV1OriginatorEnricher.java` | `enricher/` |
+| `LoanAccountDelinquencyRangeDataV1OriginatorEnricher.java` | `enricher/` |
+| `LoanChargeDataV1OriginatorEnricher.java` | `enricher/` |
+| `LoanRepaymentDueDataV1OriginatorEnricher.java` | `enricher/` |
+| `LoanTransactionAdjustmentDataV1OriginatorEnricher.java` | `enricher/` |
+| `LoanTransactionDataV1OriginatorEnricher.java` | `enricher/` |
+| `LoanOriginatorDetailsResolver.java` | `helper/` |
+| `LoanOriginatorMapper.java` | `mapper/` |
+| `LoanOriginatorDataValidator.java` | `serialization/` |
+| `LoanApplicationOriginatorDataValidator.java` | `serialization/` |
+| `LoanOriginationModuleIsEnabledCondition.java` | `config/` |
+| *(exception classes)* | `exception/` |
+| `LoanOriginatorData.java` | `data/` |
+| `LoanOriginatorMappingResponse.java` | `data/` |
+| `LoanOriginatorRequestData.java` | `data/` |
+| `LoanOriginatorTemplateData.java` | `data/` |
+| `LoanOriginatorsResponse.java` | `data/` |
+| `LoanApplicationOriginatorData.java` | `data/` |
+
+---
+
+## Feature Flag
+
+The entire module is gated by a Spring Boot conditional property:
+
+```yaml
+fineract:
+  module:
+    loan-origination:
+      enabled: true   # default: false
+```
+
+The condition class is `LoanOriginationModuleIsEnabledCondition`, located at `fineract-loan-origination/src/main/java/org/apache/fineract/portfolio/loanorigination/config/LoanOriginationModuleIsEnabledCondition.java`. It extends `PropertiesCondition` from `org.apache.fineract.infrastructure.core.condition` and delegates to:
+
+```java
+@Override
+protected boolean matches(FineractProperties properties) {
+    return properties.getModule().getLoanOrigination().isEnabled();
+}
+```
+
+Every `@Bean`, both API resources, all command handlers, and all enrichers carry `@ConditionalOnProperty(value = "fineract.module.loan-origination.enabled", havingValue = "true")`. When the flag is `false`, none of these beans are registered and no tables are touched.
+
+---
+
+## `LoanOriginator` JPA Entity (`m_loan_originator`)
+
+Defined in `fineract-loan-origination/src/main/java/org/apache/fineract/portfolio/loanorigination/domain/LoanOriginator.java`. Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`.
+
+| Column | Java field | Type | Constraints |
+|--------|-----------|------|-------------|
+| `id` | inherited | Long | PK |
+| `external_id` | `externalId` | `ExternalId` | NOT NULL, UNIQUE, length 100 |
+| `name` | `name` | String | length 255 |
+| `status` | `status` | `LoanOriginatorStatus` | NOT NULL, stored as STRING, length 20 |
+| `originator_type_cv_id` | `originatorType` | `CodeValue` (FK) | Nullable, LAZY |
+| `channel_type_cv_id` | `channelType` | `CodeValue` (FK) | Nullable, LAZY |
+
+Factory method: `LoanOriginator.create(externalId, name, status, originatorType, channelType)`. Mutation method: `LoanOriginator.update(name, status, originatorType, channelType)`.
+
+### `LoanOriginatorStatus` Enum
+
+Defined in `domain/LoanOriginatorStatus.java`.
+
+| Value | Meaning |
+|-------|---------|
+| `ACTIVE` | Can be attached to loans |
+| `PENDING` | Created but not yet approved for attachment |
+| `INACTIVE` | Decommissioned; cannot be attached |
+
+`fromString(String text)` is case-insensitive. `getAllValues()` returns an unmodifiable `Set<String>` used by the validator.
+
+---
+
+## `LoanOriginatorMapping` JPA Entity (`m_loan_originator_mapping`)
+
+Defined in `fineract-loan-origination/…/domain/LoanOriginatorMapping.java`. Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`. Represents the many-to-many join between a loan and an originator.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `loan_id` | `loanId` (Long) | Raw FK, not a JPA association |
+| `originator_id` | `originator` (FK → `LoanOriginator`) | LAZY |
+
+Factory method: `LoanOriginatorMapping.create(loanId, originator)`.
+
+---
+
+## REST API — `LoanOriginatorApiResource`
+
+Class at `fineract-loan-origination/…/api/LoanOriginatorApiResource.java`. Base path: `/v1/loan-originators`. Activated via `@ConditionalOnProperty`. Permissions are declared per-operation.
+
+| Method | Path | Permission | Handler entity/action |
+|--------|------|------------|----------------------|
+| POST | `/v1/loan-originators` | CREATE_LOAN_ORIGINATOR | `LOAN_ORIGINATOR / CREATE` |
+| GET | `/v1/loan-originators` | READ_LOAN_ORIGINATOR | — |
+| GET | `/v1/loan-originators/template` | READ_LOAN_ORIGINATOR | — |
+| GET | `/v1/loan-originators/{originatorId}` | READ_LOAN_ORIGINATOR | — |
+| GET | `/v1/loan-originators/external-id/{externalId}` | READ_LOAN_ORIGINATOR | — |
+| PUT | `/v1/loan-originators/{originatorId}` | UPDATE_LOAN_ORIGINATOR | `LOAN_ORIGINATOR / UPDATE` |
+| PUT | `/v1/loan-originators/external-id/{externalId}` | UPDATE_LOAN_ORIGINATOR | resolves to ID first |
+| DELETE | `/v1/loan-originators/{originatorId}` | DELETE_LOAN_ORIGINATOR | `LOAN_ORIGINATOR / DELETE` |
+| DELETE | `/v1/loan-originators/external-id/{externalId}` | DELETE_LOAN_ORIGINATOR | resolves to ID first |
+
+---
+
+## REST API — `LoanOriginatorsApiResource`
+
+Class at `fineract-loan-origination/…/api/LoanOriginatorsApiResource.java`. Base path: `/v1/loans`. Provides attach/detach and listing endpoints scoped to a specific loan.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/{loanId}/originators` | List originators for a loan |
+| GET | `/external-id/{loanExternalId}/originators` | List by loan external ID |
+| POST | `/{loanId}/originators/{originatorId}` | Attach originator (by IDs) |
+| POST | `/{loanId}/originators/external-id/{originatorExternalId}` | Attach (originator external ID) |
+| POST | `/external-id/{loanExternalId}/originators/{originatorId}` | Attach (loan external ID) |
+| POST | `/external-id/{loanExternalId}/originators/external-id/{originatorExternalId}` | Attach (both external IDs) |
+| DELETE | `/{loanId}/originators/{originatorId}` | Detach originator |
+| DELETE | `/{loanId}/originators/external-id/{originatorExternalId}` | Detach (originator external ID) |
+| DELETE | `/external-id/{loanExternalId}/originators/{originatorId}` | Detach (loan external ID) |
+| DELETE | `/external-id/{loanExternalId}/originators/external-id/{originatorExternalId}` | Detach (both external IDs) |
+
+All attach/detach operations return a `LoanOriginatorMappingResponse` containing both loan and originator IDs and external IDs.
+
+---
+
+## CQRS Command Handlers
+
+All five handlers are in package `org.apache.fineract.portfolio.loanorigination.handler`, implement `NewCommandSourceHandler`, and are guarded by `@ConditionalOnProperty`.
+
+| Class | `@CommandType` entity | action | Calls |
+|-------|-----------------------|--------|-------|
+| `CreateLoanOriginatorCommandHandler` | `LOAN_ORIGINATOR` | `CREATE` | `writePlatformService.create(command)` |
+| `UpdateLoanOriginatorCommandHandler` | `LOAN_ORIGINATOR` | `UPDATE` | `writePlatformService.update(command.entityId(), command)` |
+| `DeleteLoanOriginatorCommandHandler` | `LOAN_ORIGINATOR` | `DELETE` | `writePlatformService.delete(command.entityId())` |
+| `AttachLoanOriginatorCommandHandler` | `LOAN_ORIGINATOR` | `ATTACH` | `writePlatformService.attachOriginatorToLoan(command.getLoanId(), command.subentityId())` |
+| `DetachLoanOriginatorCommandHandler` | `LOAN_ORIGINATOR` | `DETACH` | `writePlatformService.detachOriginatorFromLoan(command.getLoanId(), command.subentityId())` |
+
+---
+
+## Service Interfaces
+
+### `LoanOriginatorWritePlatformService`
+
+Defined in `service/LoanOriginatorWritePlatformService.java`.
+
+```java
+CommandProcessingResult create(JsonCommand command);
+CommandProcessingResult update(Long id, JsonCommand command);
+CommandProcessingResult delete(Long id);
+CommandProcessingResult attachOriginatorToLoan(Long loanId, Long originatorId);
+CommandProcessingResult detachOriginatorFromLoan(Long loanId, Long originatorId);
+```
+
+Implementation: `LoanOriginatorWritePlatformServiceImpl.java`.
+
+### `LoanOriginatorReadPlatformService`
+
+Defined in `service/LoanOriginatorReadPlatformService.java`.
+
+| Method | Returns |
+|--------|---------|
+| `retrieveAll()` | `List<LoanOriginatorData>` |
+| `retrieveById(Long id)` | `LoanOriginatorData` |
+| `retrieveByExternalId(String externalId)` | `LoanOriginatorData` |
+| `resolveIdByExternalId(String externalId)` | `Long` (throws `LoanOriginatorNotFoundException` if absent) |
+| `retrieveByLoanId(Long loanId)` | `List<LoanOriginatorData>` |
+| `retrieveTemplate()` | `LoanOriginatorTemplateData` |
+
+Implementation: `LoanOriginatorReadPlatformServiceImpl.java`.
+
+---
+
+## Avro Event Enrichment Pipeline
+
+When the module is enabled, outbound Avro events are intercepted and enriched with originator details via the `DataEnricher<T>` SPI. The central resolver is `LoanOriginatorDetailsResolver` (`helper/`), which queries `LoanOriginatorMappingRepository` for a given `loanId` and converts the results using `LoanOriginatorAvroMapper`.
+
+### Enricher Classes
+
+| Class | `DataEnricher<T>` type parameter | Field set on Avro object |
+|-------|----------------------------------|--------------------------|
+| `LoanAccountDataV1OriginatorEnricher` | `LoanAccountDataV1` | `data.setOriginators(originators)` |
+| `LoanAccountDelinquencyRangeDataV1OriginatorEnricher` | `LoanAccountDelinquencyRangeDataV1` | `data.setOriginators(originators)` using `data.getLoanId()` |
+| `LoanChargeDataV1OriginatorEnricher` | `LoanChargeDataV1` | `data.setOriginators(originators)` using `data.getLoanId()` |
+| `LoanRepaymentDueDataV1OriginatorEnricher` | `LoanRepaymentDueDataV1` | `data.setOriginators(originators)` |
+| `LoanTransactionDataV1OriginatorEnricher` | `LoanTransactionDataV1` | `data.setOriginators(originators)` |
+| `LoanTransactionAdjustmentDataV1OriginatorEnricher` | `LoanTransactionAdjustmentDataV1` | Sets originators on both `transactionToAdjust` and `newTransactionDetail` |
+
+All enrichers skip silently if the input is `null` or has no `loanId`.
+
+### `LoanOriginatorAvroMapper`
+
+Class at `enricher/LoanOriginatorAvroMapper.java`. Converts a `LoanOriginator` entity to the Avro type `OriginatorDetailsV1` (from schema `org.apache.fineract.avro.loan.v1`).
+
+Mapped fields: `id`, `externalId`, `name`, `status` (string value), `originatorType` → `CodeValueDataV1`, `channelType` → `CodeValueDataV1`.
+
+`CodeValue` → `CodeValueDataV1` maps: `id`, `name` (from `getLabel()`), `position`, `description`, `active`, `mandatory`.
+
+---
+
+## Exception Reference
+
+All exceptions extend `AbstractPlatformDomainRuleException` or `AbstractPlatformResourceNotFoundException` and carry structured error codes.
+
+| Exception class | Error code | Condition |
+|----------------|-----------|-----------|
+| `LoanOriginatorNotFoundException` | `error.msg.loan.originator.id.not.found` / `…external.id.not.found` | ID or external ID not in DB |
+| `LoanOriginatorNotActiveException` | `error.msg.loan.originator.not.active` | Originator status is not `ACTIVE` at time of attach |
+| `LoanOriginatorCannotBeDeletedException` | `error.msg.loan.originator.cannot.be.deleted.mapped.to.loan` | One or more `LoanOriginatorMapping` rows exist |
+| `LoanOriginatorDuplicateExternalIdException` | `error.msg.loan.originator.duplicate.external.id` | External ID already exists |
+| `LoanOriginatorInvalidStatusException` | `error.msg.loan.originator.invalid.status` | String value not in `{ACTIVE, PENDING, INACTIVE}` |
+| `LoanOriginatorMappingAlreadyExistsException` | `error.msg.loan.originator.mapping.already.exists` | Mapping row already present |
+| `LoanOriginatorMappingNotFoundException` | `error.msg.loan.originator.mapping.not.found` | Mapping row absent at detach time |
+| `LoanNotInSubmittedStatusException` | `error.msg.loan.not.in.submitted.status` | Attach/detach attempted on non-submitted loan |
+| `LoanOriginatorCreationNotAllowedException` | `error.msg.loan.originator.creation.not.allowed` | Global config `enable-originator-creation-during-loan-application` is `false` |
+
+---
+
+## Data Flow Diagram
+
+```mermaid
+flowchart LR
+    subgraph API
+        OA[LoanOriginatorApiResource\n/v1/loan-originators]
+        LA[LoanOriginatorsApiResource\n/v1/loans/{id}/originators]
+    end
+    subgraph CQRS
+        CREATE[CreateLoanOriginatorCommandHandler]
+        UPDATE[UpdateLoanOriginatorCommandHandler]
+        DELETE[DeleteLoanOriginatorCommandHandler]
+        ATTACH[AttachLoanOriginatorCommandHandler]
+        DETACH[DetachLoanOriginatorCommandHandler]
+    end
+    subgraph Services
+        WS[LoanOriginatorWritePlatformServiceImpl]
+        RS[LoanOriginatorReadPlatformServiceImpl]
+    end
+    subgraph Storage
+        ORIG[(m_loan_originator)]
+        MAP[(m_loan_originator_mapping)]
+    end
+    subgraph Events
+        ENR[6 Avro Enrichers]
+        AVM[LoanOriginatorAvroMapper]
+        RESOLVER[LoanOriginatorDetailsResolver]
+    end
+
+    OA -->|POST/PUT/DELETE| CREATE & UPDATE & DELETE
+    LA -->|POST/DELETE| ATTACH & DETACH
+    CREATE & UPDATE & DELETE & ATTACH & DETACH --> WS
+    WS -->|persists| ORIG & MAP
+    OA & LA -->|GET| RS
+    RS -->|reads| ORIG & MAP
+    ENR --> RESOLVER -->|queries| MAP --> AVM
+```
+
+---
+
+## Gotchas & Invariants
+
+- **Loan must be in `Submitted and Pending Approval` status** for attach/detach. The check is in `LoanOriginatorWritePlatformServiceImpl` using `loan.isSubmittedAndPendingApproval()`. Attempting attach after approval throws `LoanNotInSubmittedStatusException`.
+- **Only `ACTIVE` originators can be attached.** A `PENDING` or `INACTIVE` originator throws `LoanOriginatorNotActiveException`.
+- **Deletion is blocked if any mapping exists.** Call `LoanOriginatorMappingRepository.existsByOriginator(originator)` before deleting; if true, throw `LoanOriginatorCannotBeDeletedException`.
+- The `externalId` field is of type `org.apache.fineract.infrastructure.core.domain.ExternalId`, not a plain `String`. Use `ExternalIdFactory.produce(str)` to construct it.
+- The `resolveIdByExternalId` method in `LoanOriginatorReadPlatformService` is the canonical way to translate external IDs before issuing commands — used in all `external-id`-based PUT/DELETE endpoints.
+- All enrichers use `@ConditionalOnProperty` so they are no-ops if the module is disabled; the `DataEnricher` SPI still loads cleanly with zero registered implementations.
+- `LoanOriginatorLinkingServiceImpl` handles the loan-application flow where an originator can be auto-created and linked during loan submission if the global config flag is enabled.

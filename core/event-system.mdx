@@ -1,0 +1,353 @@
+---
+title: "Fineract Business Event System: Internal and External Events"
+sidebarTitle: "Event System"
+description: "Deep reference for BusinessEvent, BusinessEventNotifierService, external event pipeline, Avro serialization, ExternalEventProducer, and the SendAsynchronousEventsTasklet."
+---
+
+Fineract's event system has two layers. The **internal layer** — `BusinessEvent` + `BusinessEventNotifierService` — is an in-process observer pattern for synchronous pre/post notifications within a JVM transaction. The **external layer** — `ExternalEvent` entity, `ExternalEventService`, `ExternalEventProducer`, and `SendAsynchronousEventsTasklet` — serializes business events to Avro binary, stores them in `m_external_event`, and dispatches them to an external message broker (Kafka, etc.). This page covers both layers exhaustively.
+
+<CardGroup cols={2}>
+  <Card title="Fineract Core" href="/core/fineract-core">Base module housing these classes</Card>
+  <Card title="Command Bus" href="/core/command-bus">Commands that trigger events</Card>
+</CardGroup>
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-core/.../event/business/domain/BusinessEvent.java` | Root interface for all domain events |
+| `fineract-core/.../event/business/domain/AbstractBusinessEvent.java` | Base implementation holding the domain object |
+| `fineract-core/.../event/business/domain/BulkBusinessEvent.java` | Wraps multiple events into one Avro envelope |
+| `fineract-core/.../event/business/domain/NoExternalEvent.java` | Marker interface: events not sent externally |
+| `fineract-core/.../event/business/domain/datatable/DatatableEntryBusinessEvent.java` | Abstract datatable event |
+| `fineract-core/.../event/business/domain/datatable/DatatableEntryCreatedBusinessEvent.java` | Datatable row created |
+| `fineract-core/.../event/business/domain/datatable/DatatableEntryUpdatedBusinessEvent.java` | Datatable row updated |
+| `fineract-core/.../event/business/domain/datatable/DatatableEntryDeletedBusinessEvent.java` | Datatable row deleted |
+| `fineract-core/.../event/business/BusinessEventListener.java` | Callback interface for event consumers |
+| `fineract-core/.../event/business/service/BusinessEventNotifierService.java` | Main notification interface |
+| `fineract-core/.../event/business/service/BusinessEventNotifierServiceImpl.java` | Full implementation with transactional awareness |
+| `fineract-core/.../event/business/service/ExternalBusinessEventConfigurationService.java` | Per-event-type enable/disable config |
+| `fineract-core/.../event/external/repository/domain/ExternalEvent.java` | JPA entity for `m_external_event` table |
+| `fineract-core/.../event/external/repository/domain/ExternalEventStatus.java` | Enum: `PENDING`, `SENT`, `ERROR` |
+| `fineract-core/.../event/external/repository/ExternalEventRepository.java` | Spring Data JPA repository |
+| `fineract-core/.../event/external/service/ExternalEventService.java` | Serializes and persists `ExternalEvent` rows |
+| `fineract-core/.../event/external/producer/ExternalEventProducer.java` | Sends serialized events to external broker |
+| `fineract-core/.../event/external/producer/NoopExternalEventProducer.java` | Default no-op producer (disabled by default) |
+| `fineract-core/.../event/external/jobs/SendAsynchronousEventsTasklet.java` | Spring Batch tasklet: reads PENDING events, sends via producer |
+| `fineract-core/.../event/external/service/serialization/serializer/BusinessEventSerializer.java` | Per-event Avro serializer interface |
+| `fineract-core/.../event/external/service/serialization/serializer/BusinessEventSerializerFactory.java` | Looks up the right serializer by event type |
+| `fineract-core/.../event/external/service/serialization/mapper/support/AvroDateTimeMapper.java` | MapStruct mapper: `LocalDate`/`OffsetDateTime` ↔ Avro |
+| `fineract-core/.../event/external/service/idempotency/ExternalEventIdempotencyKeyGenerator.java` | Generates idempotency key for `ExternalEvent` |
+| `fineract-core/.../event/external/config/ExternalBusinessEventConfiguration.java` | `@Configuration` for external events |
+| `fineract-core/.../event/external/config/EnableExternalEventQueueCondition.java` | Condition: queue-based producer enabled |
+| `fineract-core/.../event/external/config/EnableExternalEventTopicCondition.java` | Condition: topic-based producer enabled |
+
+---
+
+## BusinessEvent Interface
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/domain/BusinessEvent.java`
+
+```java
+public interface BusinessEvent<T> {
+    T get();                   // the domain object (Loan, Client, etc.)
+    String getType();          // e.g., "LoanApprovedEvent"
+    String getCategory();      // e.g., "Loan", "Savings"
+    Long getAggregateRootId(); // ID of the root entity, used for partitioning
+}
+```
+
+`T get()` returns the domain object that changed. This is used by `BusinessEventSerializer` to produce the Avro payload.
+
+### AbstractBusinessEvent
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/domain/AbstractBusinessEvent.java`
+
+```java
+@RequiredArgsConstructor
+public abstract class AbstractBusinessEvent<T> implements BusinessEvent<T> {
+    private final T value;
+
+    @Override
+    public T get() { return value; }
+    // getType(), getCategory(), getAggregateRootId() remain abstract
+}
+```
+
+All concrete domain events extend this class. For example, a loan approval event in `fineract-loan` would be:
+
+```java
+public class LoanApprovedBusinessEvent extends AbstractBusinessEvent<Loan> {
+    public LoanApprovedBusinessEvent(Loan loan) { super(loan); }
+    public String getType() { return "LoanApprovedBusinessEvent"; }
+    public String getCategory() { return "Loan"; }
+    public Long getAggregateRootId() { return get().getId(); }
+}
+```
+
+### NoExternalEvent Marker
+
+`NoExternalEvent` is a marker interface. Any `BusinessEvent` implementation that also implements `NoExternalEvent` will be fired internally (listeners notified) but will **never** be stored in `m_external_event`. Use this for read-side or transient internal events that have no external significance.
+
+### BulkBusinessEvent
+
+`BulkBusinessEvent` wraps a `List<BusinessEvent<?>>`. It is created by `BusinessEventNotifierServiceImpl.stopExternalEventRecording()` when multiple events were recorded in a batch. A `BulkBusinessEvent` is serialized to an Avro `BulkMessagePayloadV1` envelope. It cannot be fired directly via `notifyPostBusinessEvent` — doing so throws `IllegalArgumentException`.
+
+---
+
+## BusinessEventListener
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/BusinessEventListener.java`
+
+```java
+public interface BusinessEventListener<T extends BusinessEvent<?>> {
+    void onBusinessEvent(T event);
+}
+```
+
+Listeners are registered programmatically at application startup (typically in `@PostConstruct` or `ApplicationListener<ContextRefreshedEvent>` methods) by calling:
+
+```java
+businessEventNotifierService.addPostBusinessEventListener(LoanApprovedBusinessEvent.class, this::onLoanApproved);
+```
+
+The registry is keyed by exact class. `BusinessEventNotifierServiceImpl.findSuitableListeners` uses `registeredClazz.isAssignableFrom(eventClazz)`, so registering on a parent class catches all subclass events.
+
+---
+
+## BusinessEventNotifierService
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/service/BusinessEventNotifierService.java`
+
+### Interface Methods
+
+| Method | Purpose |
+|---|---|
+| `notifyPreBusinessEvent(BusinessEvent<?>)` | Fire pre-processing listeners synchronously |
+| `notifyPostBusinessEvent(BusinessEvent<?>)` | Fire post-processing listeners; also enqueue external event if enabled |
+| `addPreBusinessEventListener(Class<T>, BusinessEventListener<T>)` | Register a pre listener for a specific event type |
+| `addPostBusinessEventListener(Class<T>, BusinessEventListener<T>)` | Register a post listener for a specific event type |
+| `startExternalEventRecording()` | Enter recording mode: events accumulate in ThreadLocal instead of posting immediately |
+| `stopExternalEventRecording()` | Exit recording: posts either single event or `BulkBusinessEvent` |
+| `resetEventRecording()` | Discard all recorded events, disable recording |
+
+### BusinessEventNotifierServiceImpl Internals
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/service/BusinessEventNotifierServiceImpl.java`
+
+This is a Spring `@Service` that also implements `TransactionExecutionListener` (registered as a transaction listener via Spring's transaction infrastructure).
+
+**ThreadLocal state:**
+- `ThreadLocal<Boolean> eventRecordingEnabled` — whether recording mode is active
+- `ThreadLocal<List<BusinessEvent<?>>> recordedEvents` — accumulated events during recording
+- `ThreadLocal<Stack<List<BusinessEventWithContext>>> transactionBusinessEvents` — stack of event lists, one per nested transaction
+
+**Transactional event delivery:** When a transaction is active (detected via `transactionHelper.hasTransaction()`), `notifyPostBusinessEvent` stores the event in `transactionBusinessEvents.get().peek()` rather than calling `externalEventService.postEvent` immediately. The `beforeCommit` callback then iterates all stored events and posts them — ensuring events are only published for transactions that actually commit.
+
+**Cross-tenant context restoration:** Each `BusinessEventWithContext` stores both the event and the `FineractContext` (tenant + business dates) at the time the event was fired. `beforeCommit` restores that context before calling `postEvent`, in case the commit runs in a different context (e.g., after a context switch).
+
+**External event feature flag:** `fineractProperties.getEvents().getExternal().isEnabled()` — controlled by `fineract.events.external.enabled` in `application.properties` / `FineractProperties.FineractEventsProperties`.
+
+---
+
+## How Domain Services Fire Events
+
+Pattern used throughout the codebase (e.g., in `fineract-loan`):
+
+```java
+// In a service/handler method annotated @Transactional:
+businessEventNotifierService.notifyPreBusinessEvent(new LoanApprovedBusinessEvent(loan));
+
+// ... perform domain operation ...
+
+businessEventNotifierService.notifyPostBusinessEvent(new LoanApprovedBusinessEvent(loan));
+```
+
+Pre-events are used for validation or pre-processing (e.g., blocking guarantor funds before disbursement). Post-events are used for downstream effects (e.g., sending notifications, updating derived state).
+
+---
+
+## ExternalEvent Entity
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/repository/domain/ExternalEvent.java`
+
+Table: `m_external_event`
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `id` | (inherited) | `Long` | PK, identity |
+| `type` | `type` | `String` | Event type name, e.g., `"LoanApprovedBusinessEvent"` |
+| `category` | `category` | `String` | Category, e.g., `"Loan"` |
+| `schema` | `schema` | `String` | Avro schema name/version |
+| `data` | `data` | `byte[]` | Avro binary payload (`LAZY` fetch) |
+| `created_at` | `createdAt` | `OffsetDateTime` | Set at persist time |
+| `status` | `status` | `ExternalEventStatus` | `PENDING`, `SENT`, `ERROR` |
+| `sent_at` | `sentAt` | `OffsetDateTime` | Set when `SendAsynchronousEventsTasklet` sends |
+| `idempotency_key` | `idempotencyKey` | `String` | Prevents duplicate sends |
+| `business_date` | `businessDate` | `LocalDate` | Business date at event creation time |
+| `aggregate_root_id` | `aggregateRootId` | `Long` | ID of the aggregate root (for partitioning) |
+
+`ExternalEventStatus` enum values: `PENDING`, `SENT` (after successful delivery), `ERROR`.
+
+---
+
+## External Event Pipeline
+
+### Step 1: ExternalEventService.postEvent
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/ExternalEventService.java`
+
+Called from `BusinessEventNotifierServiceImpl` (either directly or from `beforeCommit`). It:
+1. Looks up the serializer via `BusinessEventSerializerFactory.getSerializer(event)`.
+2. Calls `serializer.toAvroDTO(event)` → returns `ByteBufferSerializable`.
+3. Calls `dataEnricherProcessor.enrich(avroDto)` for any data enrichment.
+4. Serializes to `ByteBuffer` via the Avro-generated `toByteBuffer()`.
+5. Generates `idempotencyKey` via `ExternalEventIdempotencyKeyGenerator`.
+6. Constructs and persists an `ExternalEvent` row with `status = PENDING`.
+
+### Step 2: SendAsynchronousEventsTasklet
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/jobs/SendAsynchronousEventsTasklet.java`
+
+A Spring Batch `Tasklet` run on a schedule (typically every few seconds). It:
+1. Checks `isDownstreamChannelEnabled()` — whether a non-noop producer is configured.
+2. Reads a batch of `ExternalEventView` records with `status = PENDING` (paged via `Pageable`).
+3. Groups events by `aggregateRootId` (the partition key).
+4. For each group, calls `messageFactory.buildMessageBytes(events)` to produce Avro `MessageV1` bytes.
+5. Calls `eventProducer.sendEvents(partitions)` — the map is `aggregateRootId → List<byte[]>`.
+6. Marks sent events with `status = SENT`, `sentAt = now()` in parallel via `threadPoolTaskExecutor`.
+
+### Step 3: ExternalEventProducer
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/producer/ExternalEventProducer.java`
+
+```java
+public interface ExternalEventProducer {
+    void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException;
+}
+```
+
+Default: `NoopExternalEventProducer` — does nothing. Real implementations (Kafka, etc.) live in extension modules (`fineract-provider` or dedicated event integration modules). The `EnableExternalEventQueueCondition` and `EnableExternalEventTopicCondition` conditions gate producer bean registration.
+
+---
+
+## Avro Serialization Pipeline
+
+**Serializer interface:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/serialization/serializer/BusinessEventSerializer.java`
+
+```java
+public interface BusinessEventSerializer {
+    <T> boolean canSerialize(BusinessEvent<T> event);  // type matching
+    Class<? extends GenericContainer> getSupportedSchema();
+    <T> ByteBufferSerializable toAvroDTO(BusinessEvent<T> rawEvent);
+}
+```
+
+**Factory:** `BusinessEventSerializerFactory` iterates all `BusinessEventSerializer` beans and calls `canSerialize(event)` to find the right one.
+
+Each domain module provides its own serializer implementations (e.g., `LoanBusinessEventSerializer` in `fineract-loan`). The serializer uses MapStruct mappers to convert domain objects to Avro-generated POJOs (from `fineract-avro-schemas` module), then calls `.toByteBuffer()` from the `ByteBufferSerializable` interface.
+
+MapStruct support classes in `fineract-core`:
+
+| Class | File | Purpose |
+|---|---|---|
+| `AvroDateTimeMapper` | `serialization/mapper/support/AvroDateTimeMapper.java` | `LocalDate` ↔ `Long` (epoch days), `OffsetDateTime` ↔ `Long` |
+| `AvroMonthDayMapper` | `serialization/mapper/support/AvroMonthDayMapper.java` | `MonthDay` ↔ `String` |
+| `ExternalIdMapper` | `serialization/mapper/support/ExternalIdMapper.java` | `ExternalId` ↔ `String` |
+| `AvroMapperConfig` | `serialization/mapper/support/AvroMapperConfig.java` | Shared MapStruct `@MapperConfig` |
+
+---
+
+## ExternalEventConfiguration and Feature Flag
+
+**Feature flag:** `fineract.events.external.enabled` in `application.properties`.
+
+Checked via `FineractProperties.getEvents().getExternal().isEnabled()` inside `BusinessEventNotifierServiceImpl.isExternalEventPostingEnabled()`.
+
+When `false`:
+- `notifyPostBusinessEvent` still fires all registered `BusinessEventListener` instances.
+- No `ExternalEvent` rows are written to `m_external_event`.
+- `SendAsynchronousEventsTasklet` still runs but finds no events to send.
+
+When `true`:
+- External posting is enabled.
+- `ExternalBusinessEventConfigurationService.isExternalEventConfiguredForPosting(event)` is also checked — each event type can be individually disabled via the `m_external_event_configuration` table.
+
+**Per-event enable/disable:** `ExternalEventConfiguration` entity (table `m_external_event_configuration`) stores one row per event type with an `enabled` boolean. The REST endpoint `PUT /externalevents/configuration` (handled by `ExternalEventConfigurationUpdateHandler`) toggles these rows.
+
+---
+
+## Event Listener Registration Pattern
+
+```java
+@Service
+@RequiredArgsConstructor
+public class LoanGuarantorDomainService {
+
+    private final BusinessEventNotifierService businessEventNotifierService;
+
+    @PostConstruct
+    public void addListeners() {
+        businessEventNotifierService.addPreBusinessEventListener(
+            LoanApproveBusinessEvent.class,
+            (event) -> validateGuarantorFunds(event.get())
+        );
+        businessEventNotifierService.addPostBusinessEventListener(
+            LoanApproveBusinessEvent.class,
+            (event) -> blockGuarantorFunds(event.get())
+        );
+    }
+}
+```
+
+<Warning>
+Listener registration happens at Spring startup. Listeners added after `ContextRefreshedEvent` will be ignored if the `preListeners`/`postListeners` maps are already populated. `addPreBusinessEventListener` / `addPostBusinessEventListener` are not thread-safe — they create a new `ArrayList` if the key is absent. Register all listeners during `@PostConstruct`, not during request handling.
+</Warning>
+
+---
+
+## Batch / Recording Mode
+
+`startExternalEventRecording()` + `stopExternalEventRecording()` are used by the batch processing infrastructure when a single batch job creates multiple events that should be delivered as one `BulkBusinessEvent`. This avoids sending many individual messages when one wrapped message is more efficient.
+
+```java
+businessEventNotifierService.startExternalEventRecording();
+try {
+    // ... process multiple operations, each fires notifyPostBusinessEvent
+} finally {
+    businessEventNotifierService.stopExternalEventRecording();
+}
+```
+
+`stopExternalEventRecording()` logic:
+- 0 recorded events → does nothing.
+- 1 recorded event → posts as single event (no `BulkBusinessEvent` wrapper).
+- 2+ recorded events → posts as `BulkBusinessEvent(recordedEvents)`.
+
+`resetEventRecording()` is the abort path — discards everything without posting.
+
+---
+
+## Gotchas and Invariants
+
+<Warning>
+`notifyPostBusinessEvent` is annotated `@Transactional(propagation = Propagation.SUPPORTS)`. It participates in an existing transaction but does not require one. If called outside a transaction, events go to `externalEventService.postEvent()` immediately (not deferred to `beforeCommit`).
+</Warning>
+
+<Note>
+`BusinessEventNotifierServiceImpl` implements Spring's `TransactionExecutionListener` (not `@TransactionalEventListener`). It is registered as a transaction listener via `afterPropertiesSet`. The difference: `@TransactionalEventListener` fires on Spring's `ApplicationEvent`, while `TransactionExecutionListener` fires directly from the transaction manager lifecycle callbacks.
+</Note>
+
+<Warning>
+The `transactionBusinessEvents` ThreadLocal uses a `Stack`. Nested transactions each push a new `List` onto the stack. On commit, the inner `List` is processed then popped. If a service uses `@Transactional(propagation = REQUIRES_NEW)`, events fired inside the inner transaction are sent at inner-commit time, not outer-commit time.
+</Warning>
+
+<Tip>
+To suppress external event delivery for a specific event type without disabling the global flag, implement `NoExternalEvent` marker interface on the event class. This is appropriate for read-side or internal coordination events.
+</Tip>
+
+<Note>
+`ExternalEvent.data` is annotated `@Basic(fetch = FetchType.LAZY)`. Do not eagerly access `data` in bulk queries — use `ExternalEventView` (a JPA projection) for the `SendAsynchronousEventsTasklet` instead.
+</Note>

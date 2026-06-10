@@ -1,0 +1,233 @@
+---
+title: "Fineract API Request Lifecycle: HTTP to Database"
+sidebarTitle: "Request Lifecycle"
+description: "End-to-end trace of a Fineract API request: filter chain, JAX-RS routing, CommandWrapper construction, command bus, handler resolution, and database write."
+---
+
+Every HTTP request to Apache Fineract travels through a layered stack before a single row is written to the database. Understanding this stack is essential for debugging, adding new endpoints, or modifying domain logic. The key distinction in Fineract is between **write** operations, which flow through a command bus (`PortfolioCommandSourceWritePlatformService` → `SynchronousCommandProcessingService` → `CommandHandlerProvider`), and **read** operations, which call domain read services directly without any command infrastructure.
+
+---
+
+## End-to-End Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant C as HTTP Client
+    participant Tomcat
+    participant SC as Spring Security Filter Chain
+    participant Jersey as Jersey/JAX-RS
+    participant Res as *ApiResource
+    participant PCWPS as PortfolioCommandSourceWritePlatformService
+    participant SCPS as SynchronousCommandProcessingService
+    participant CHP as CommandHandlerProvider
+    participant H as NewCommandSourceHandler (domain)
+    participant DB as Database
+
+    C->>Tomcat: HTTP POST /fineract-provider/api/v1/loans
+    Tomcat->>SC: Route through filter chain (ordered)
+    Note over SC: 1. TenantAwareBasicAuthenticationFilter<br/>2. RequestResponseFilter<br/>3. CorrelationHeaderFilter<br/>4. CallerIpTrackingFilter (conditional)<br/>5. TwoFactorAuthenticationFilter (conditional)<br/>6. FineractInstanceModeApiFilter<br/>7. LoanCOBApiFilter (conditional)<br/>8. ProgressiveLoanModelCheckerFilter<br/>9. IdempotencyStoreFilter
+    SC->>Jersey: Authenticated request
+    Jersey->>Res: Route to LoansApiResource.createLoanApplication()
+    Res->>PCWPS: logCommandSource(CommandWrapper)
+    PCWPS->>SCPS: executeCommand(wrapper, command, isApprovedByChecker)
+    SCPS->>DB: saveInitialNewTransaction() → m_portfolio_command_source (UNDER_PROCESSING)
+    SCPS->>CHP: findCommandHandler(wrapper)
+    CHP->>H: handler.execute(JsonCommand)
+    H->>DB: Domain write (e.g. INSERT into m_loan)
+    H-->>SCPS: CommandProcessingResult
+    SCPS->>DB: UPDATE m_portfolio_command_source (PROCESSED + result JSON)
+    SCPS-->>Res: CommandProcessingResult
+    Res-->>C: HTTP 200 {"resourceId": 42, ...}
+```
+
+---
+
+## Step-by-Step Walkthrough
+
+<Steps>
+
+### Step 1: Tomcat Receives the Request
+
+The embedded Tomcat servlet container receives requests on the port configured in `application.properties`. The context path `server.servlet.context-path=/fineract-provider` is prepended to all paths so requests arrive as `/fineract-provider/api/v1/loans`. Jersey is registered as a servlet under `/api/*`.
+
+### Step 2: Spring Security Filter Chain
+
+Configured in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`, the `SecurityFilterChain` bean matches `/api/**` and wires the following filters in order:
+
+| Order | Filter Class | Package | Purpose |
+|---|---|---|---|
+| 1 | `TenantAwareBasicAuthenticationFilter` | `infrastructure.security.filter` | Validates HTTP Basic credentials, sets tenant context via `ThreadLocalContextUtil`, authenticates against `m_appuser` via `TenantAwareJpaPlatformUserDetailsService` |
+| 2 | `RequestResponseFilter` | `infrastructure.core.filters` | Logs `[METHOD] URL → statusCode` at DEBUG level |
+| 3 | `CorrelationHeaderFilter` | `infrastructure.core.filters` | Reads `X-Correlation-ID` header (configurable via `fineract.correlation.header-name`), stores in MDC under key `correlationId` |
+| 4 | `CallerIpTrackingFilter` | `infrastructure.core.filters` | Optional (`fineract.ip-tracking.enabled`); extracts client IP from `X-Forwarded-For` and stores in request attribute `IP` |
+| 5 | `TwoFactorAuthenticationFilter` | `infrastructure.security` | Conditional on `fineract.security.two-factor.enabled`; validates TOTP token |
+| 6 | `FineractInstanceModeApiFilter` | `infrastructure.instancemode.filter` | Rejects requests not valid for the current instance mode (READ_ENABLED, WRITE_ENABLED, etc.) |
+| 7 | `LoanCOBApiFilter` | `infrastructure.jobs.filter` | Conditional; blocks loan-mutating requests for loans locked by COB batch processing |
+| 8 | `ProgressiveLoanModelCheckerFilter` | `infrastructure.jobs.filter` | Validates that progressive loan product endpoints are only called for compatible loan products |
+| 9 | `IdempotencyStoreFilter` | `infrastructure.core.filters` | Extracts `Idempotency-Key` header, stores in `FineractRequestContextHolder`; wraps response with `ContentCachingResponseWrapper` to capture response body for storage post-execution |
+
+The filter chain is assembled in the `filterChain(HttpSecurity http)` `@Bean` method in `SecurityConfig`:
+
+```java
+http.addFilterBefore(tenantAwareBasicAuthenticationFilter(), SecurityContextHolderFilter.class)
+    .addFilterAfter(requestResponseFilter(), ExceptionTranslationFilter.class)
+    .addFilterAfter(correlationHeaderFilter(), RequestResponseFilter.class)
+    .addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+// LoanCOBApiFilter inserted after FineractInstanceModeApiFilter when loanCOBFilterHelper != null
+// IdempotencyStoreFilter inserted after LoanCOBApiFilter (or FineractInstanceModeApiFilter)
+```
+
+### Step 3: JAX-RS Routing to `*ApiResource`
+
+After the filter chain, the request reaches Jersey (JAX-RS runtime). Jersey matches the path segment after `/api` to the `@Path` annotation on a resource class. For example, `POST /api/v1/loans` matches `@Path("/v1/loans")` on `LoansApiResource` (file: `fineract-provider/src/main/java/org/apache/fineract/portfolio/loanaccount/api/LoansApiResource.java`).
+
+Jersey then selects the method annotated `@POST` with no sub-path for the create operation, or `@POST @Path("{loanId}")` for state transitions (e.g. approve, disburse). A `@QueryParam("command")` parameter distinguishes state transitions — `LoansApiResource.stateTransitions()` uses `commandParam` to route to the correct `CommandWrapperBuilder` method.
+
+Jersey deserializes the body as a raw `String` (via `@Consumes(MediaType.APPLICATION_JSON)`) — **Fineract does not use JAXB/Jackson model binding at the JAX-RS layer**. Parsing is deferred to `FromJsonHelper` inside the command infrastructure.
+
+### Step 4: `CommandWrapperBuilder` Constructs a `CommandWrapper`
+
+Inside the resource method, a `CommandWrapperBuilder` (in `fineract-core/src/main/java/org/apache/fineract/commands/service/CommandWrapperBuilder.java`) is constructed and used to build the immutable `CommandWrapper` (in `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandWrapper.java`):
+
+```java
+final CommandWrapper commandRequest = new CommandWrapperBuilder()
+        .createLoanApplication()
+        .withJson(jsonRequestBody)  // raw JSON string
+        .build();
+```
+
+The builder fluent API sets:
+- `actionName` (e.g. `"CREATE"`, `"APPROVE"`, `"DISBURSE"`) — from `CommandWrapperConstants` in `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandWrapperConstants.java`
+- `entityName` (e.g. `"LOAN"`)
+- `entityId` / `subentityId` — the path parameters
+- `json` — the raw request body string
+- `href` — the GET URL for audit log
+- Context IDs: `loanId`, `clientId`, `savingsId`, `groupId`, `productId`
+
+The built `CommandWrapper` is passed to `PortfolioCommandSourceWritePlatformService.logCommandSource(wrapper)`.
+
+### Step 5: `PortfolioCommandSourceWritePlatformService.logCommandSource()`
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/PortfolioCommandSourceWritePlatformServiceImpl.java`
+
+This service performs several checks before dispatching:
+1. Permission validation: calls `context.authenticatedUser(wrapper).validateHasPermissionTo(wrapper.getTaskPermissionName())` — unless it is a user changing their own password.
+2. Scheduler check: `schedulerJobRunnerReadService.isUpdatesAllowed()` — blocks writes during batch job runs.
+3. JSON parsing: `fromApiJsonHelper.parse(json)` → `JsonElement`
+4. `JsonCommand` construction: `JsonCommand.from(json, parsedCommand, fromApiJsonHelper, entityName, ...)` — wraps both the raw string and parsed element.
+5. Delegates to `SynchronousCommandProcessingService.executeCommand(wrapper, command, isApprovedByChecker)`.
+
+### Step 6: `JsonCommand` Construction
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/JsonCommand.java`
+
+`JsonCommand` is an immutable wrapper around the parsed JSON with typed accessor methods:
+
+```java
+// Static factory used in PortfolioCommandSourceWritePlatformServiceImpl
+JsonCommand command = JsonCommand.from(
+    json,                  // raw JSON string
+    parsedCommand,         // JsonElement from Gson parse
+    fromApiJsonHelper,     // for nested extraction
+    entityName,            // "LOAN"
+    resourceId,            // loanId
+    subresourceId,
+    groupId, clientId, loanId, savingsId,
+    transactionId, url, productId,
+    creditBureauId, organisationCreditBureauId,
+    jobName, loanExternalId
+);
+```
+
+Domain validators call `command.stringValueOfParameterNamed("principal")`, `command.bigDecimalValueOfParameterNamed(...)`, `command.localDateValueOfParameterNamed(...)` etc. — all backed by the pre-parsed `JsonElement`.
+
+### Step 7: `SynchronousCommandProcessingService.executeCommand()`
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/SynchronousCommandProcessingService.java`
+
+This is the core command bus. It:
+
+1. Resolves the idempotency key via `IdempotencyKeyResolver.resolve(wrapper)` — checks `FineractRequestContextHolder` attribute `IDEMPOTENCY_KEY_ATTRIBUTE`, then `wrapper.getIdempotencyKey()`, then falls back to `IdempotencyKeyGenerator.create()` (UUID).
+2. Calls `exceptionWhenTheRequestAlreadyProcessed()` — looks up existing `CommandSource` by `(actionName, entityName, idempotencyKey)`. Throws `IdempotentCommandProcessSucceedException` if previously processed, `IdempotentCommandProcessUnderProcessingException` if in-flight, `IdempotentCommandProcessFailedException` if previously errored.
+3. Persists initial `CommandSource` row via `CommandSourceService.saveInitialNewTransaction()` — a new `@Transactional(REQUIRES_NEW, REPEATABLE_READ)` transaction — setting status = `UNDER_PROCESSING`.
+4. Stores the new `CommandSource.id` in `FineractRequestContextHolder` under `COMMAND_SOURCE_ID` (for `IdempotencyStoreFilter` to pick up post-response).
+5. Calls `commandSourceService.processCommand(handler, command, commandSource, user, isApprovedByChecker)`.
+
+### Step 8: `CommandHandlerProvider` Resolves the Handler
+
+`fineract-core/src/main/java/org/apache/fineract/commands/provider/CommandHandlerProvider.java`
+
+At startup, `CommandHandlerProvider.afterPropertiesSet()` scans all Spring beans annotated `@CommandType(entity = "...", action = "...")` from `fineract-core/src/main/java/org/apache/fineract/commands/annotation/CommandType.java` and registers them in `registeredHandlers: HashMap<String, String>` with key format `"ENTITY|ACTION"`.
+
+At dispatch time: `getHandler(entityName, actionName)` returns the `NewCommandSourceHandler` (interface: `fineract-core/src/main/java/org/apache/fineract/commands/handler/NewCommandSourceHandler.java`) bean for the matching entity+action pair.
+
+Example: a handler for loan creation would be annotated:
+```java
+@CommandType(entity = "LOAN", action = "CREATE")
+public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements NewCommandSourceHandler {
+    public CommandProcessingResult processCommand(JsonCommand command) { ... }
+}
+```
+
+### Step 9: Handler Executes Domain Logic → `CommandProcessingResult`
+
+The resolved `NewCommandSourceHandler.processCommand(JsonCommand)` method:
+1. Uses `FromJsonHelper` to extract typed values from `JsonCommand`
+2. Performs business validation (throws `PlatformApiDataValidationException` on failure)
+3. Writes to the database via Spring Data JPA repositories
+4. Returns a `CommandProcessingResult` with `resourceId`, `changes`, `transactionId`, etc.
+
+`CommandSourceService.processCommand()` in `fineract-core/src/main/java/org/apache/fineract/commands/service/CommandSourceService.java` wraps this in a `@Transactional(REQUIRED)` transaction. It also handles the `RollbackTransactionNotApprovedException` path for maker-checker rollback-on-submit scenarios.
+
+Back in `SynchronousCommandProcessingService`, after a successful result:
+- `commandSource.setResultStatusCode(SC_OK)`
+- `commandSource.updateForAudit(result)` — populates officeId, clientId, loanId, etc. on the `CommandSource`
+- `commandSource.setResult(toApiResultJsonSerializer.serializeResult(result))` — serializes the result JSON for idempotency replay
+- `commandSource.setStatus(PROCESSED)`
+- `commandSourceService.saveResultInTransaction(commandSource)` persists all this
+
+Spring application event `HookEvent` is also published here for webhook delivery.
+
+### Step 10: `IdempotencyStoreFilter` Post-Processing
+
+After the response is committed, `IdempotencyStoreFilter.doFilterInternal()` reads:
+- `commandId` from `FineractRequestContextHolder.getAttribute(COMMAND_SOURCE_ID)` via `IdempotencyStoreHelper.getCommandId(request)`
+- The `IDEMPOTENCY_KEY_STORE_FLAG` attribute (set to `true` during successful execution in `SynchronousCommandProcessingService`)
+
+If both conditions are met, `IdempotencyStoreHelper.storeCommandResult(response.getStatus(), responseBody, commandId)` calls `CommandSourceService.saveResultInTransaction(commandId, response, body)` to persist the HTTP response status and body JSON in `m_portfolio_command_source.result` and `result_status_code`. This enables future duplicate requests to replay the stored response.
+
+</Steps>
+
+---
+
+## Read Endpoint Differences
+
+Read-only endpoints annotated `@GET` do **not** use the command bus. They:
+1. Call domain read services directly (e.g. `LoanReadPlatformService.retrieveLoan(loanId)`)
+2. Use `DefaultToApiJsonSerializer.serialize(settings, data, RESPONSE_DATA_PARAMETERS)` to produce JSON, applying `fields` filtering from `ApiParameterHelper.extractFieldsForResponseIfProvided()`
+3. Do not write to `m_portfolio_command_source`
+4. Are not subject to idempotency checks
+
+`ApiRequestParameterHelper` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/ApiRequestJsonSerializationSettings.java`) builds `ApiRequestJsonSerializationSettings` from query params to control field inclusion, pretty-printing, and template embedding.
+
+---
+
+## Audit Logging via `CommandSource`
+
+Every write operation persists a row in `m_portfolio_command_source` (`CommandSource` entity in `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandSource.java`). The `AuditsApiResource` (`fineract-provider/src/main/java/org/apache/fineract/commands/api/AuditsApiResource.java`) at `GET /v1/audits` exposes these records. The `AuditReadPlatformService` (in `fineract-provider/src/main/java/org/apache/fineract/commands/service/`) performs JDBC queries against `m_portfolio_command_source` joined with `m_appuser` for maker/checker details.
+
+Key `m_portfolio_command_source` columns:
+- `action_name`, `entity_name` — from `CommandWrapper`
+- `command_as_json` — raw request JSON (possibly sanitized)
+- `maker_id` — FK to `m_appuser`
+- `made_on_date_utc` — `OffsetDateTime`
+- `status` — `0=INITIAL`, `1=AWAITING_APPROVAL`, `2=PROCESSED`, `3=REJECTED`, `4=ERROR`, `5=UNDER_PROCESSING`
+- `idempotency_key` — stored for duplicate detection
+- `result`, `result_status_code` — response replay for idempotent requests
+- `client_ip` — populated by `IpAddressUtils.getClientIp()`
+
+---
+
+## Maker-Checker Flow
+
+When global configuration `is-maker-checker-enabled` is `true`, `SynchronousCommandProcessingService` can return a `CommandProcessingResult` with `rollbackTransaction = true`, setting the command status to `AWAITING_APPROVAL`. The `MakercheckersApiResource` (`/v1/makercheckers`) then allows a different user (checker) to `POST /{auditId}?command=approve` or `?command=reject`. `PortfolioCommandSourceWritePlatformService.approveEntry(makerCheckerId)` re-executes the stored JSON via `JsonCommand.fromExistingCommand()`.

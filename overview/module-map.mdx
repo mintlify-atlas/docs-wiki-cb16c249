@@ -1,0 +1,623 @@
+---
+title: "Apache Fineract Gradle Module Map and Dependency Guide"
+sidebarTitle: "Module Map"
+description: "All 37+ Apache Fineract Gradle subprojects: Java file counts, key packages, AutoConfiguration classes, dependency graph, and Maven publishing status."
+---
+
+Apache Fineract is a Gradle multi-project build rooted in `settings.gradle`. The root project is named `fineract`. Subprojects are split into two configuration lists in `build.gradle`: `fineractJavaProjects` (all projects receiving Java compilation config) and `fineractPublishProjects` (projects whose artifacts are published to Maven Central via `maven-publish`). This page enumerates every module with its directory, purpose, Java file count, key packages, dependency list, and autoconfiguration entry point.
+
+---
+
+## `fineractJavaProjects` List
+
+From `build.gradle` `buildscript.ext.fineractJavaProjects`:
+
+```
+fineract-core, fineract-security, fineract-cob, fineract-validation,
+fineract-command, fineract-command-test, fineract-command-jdbc,
+fineract-command-audit, fineract-command-async, fineract-command-disruptor,
+fineract-accounting, fineract-provider, fineract-branch, fineract-document,
+fineract-investor, fineract-charge, fineract-rates, fineract-tax,
+fineract-loan-origination, fineract-loan, fineract-savings, fineract-report,
+fineract-mix, integration-tests, twofactor-tests, oauth2-tests,
+fineract-client, fineract-client-feign, fineract-avro-schemas,
+fineract-e2e-tests-core, fineract-e2e-tests-runner,
+fineract-progressive-loan, fineract-progressive-loan-embeddable-schedule-generator,
+fineract-working-capital-loan
+```
+
+## `fineractPublishProjects` List
+
+From `build.gradle` `buildscript.ext.fineractPublishProjects` — these receive `maven-publish` and optionally `signing`:
+
+```
+fineract-avro-schemas, fineract-client, fineract-client-feign,
+fineract-core, fineract-security, fineract-cob, fineract-validation,
+fineract-command, fineract-command-jdbc, fineract-command-audit,
+fineract-accounting, fineract-provider, fineract-investor, fineract-charge,
+fineract-rates, fineract-tax, fineract-loan-origination, fineract-loan,
+fineract-savings, fineract-report, fineract-mix, fineract-branch,
+fineract-document, fineract-progressive-loan,
+fineract-progressive-loan-embeddable-schedule-generator,
+fineract-working-capital-loan
+```
+
+<Note>
+`fineract-command-async`, `fineract-command-disruptor`, and `fineract-command-test` are in `fineractJavaProjects` but **not** in `fineractPublishProjects` — they are built but not published to Maven Central.
+</Note>
+
+---
+
+## Module Categorization
+
+| Category | Modules |
+|---|---|
+| **Core** | `fineract-core`, `fineract-security`, `fineract-validation` |
+| **Command Bus** | `fineract-command`, `fineract-command-audit`, `fineract-command-async`, `fineract-command-jdbc`, `fineract-command-disruptor`, `fineract-command-test` |
+| **COB Engine** | `fineract-cob` |
+| **Domain** | `fineract-accounting`, `fineract-charge`, `fineract-tax`, `fineract-rates`, `fineract-loan`, `fineract-savings`, `fineract-investor`, `fineract-loan-origination`, `fineract-progressive-loan`, `fineract-working-capital-loan`, `fineract-branch`, `fineract-document`, `fineract-report`, `fineract-mix` |
+| **Runtime / Provider** | `fineract-provider`, `fineract-war` |
+| **Schemas / Events** | `fineract-avro-schemas` |
+| **Client Libraries** | `fineract-client`, `fineract-client-feign` |
+| **Test** | `integration-tests`, `twofactor-tests`, `oauth2-tests`, `fineract-e2e-tests-core`, `fineract-e2e-tests-runner`, `fineract-command-test` |
+| **Documentation** | `fineract-doc` |
+| **Progressive Loan Standalone** | `fineract-progressive-loan-embeddable-schedule-generator` |
+
+---
+
+## Exhaustive Module Table
+
+### Core Modules
+
+| Module | Directory | `.java` files | Purpose | Key Packages |
+|---|---|---|---|---|
+| `fineract-core` | `fineract-core/` | 813 | Shared domain abstractions, infrastructure plumbing, command bus interfaces, JPA base classes, tenant routing, event SPI, serialization | `o.a.f.infrastructure.core`, `o.a.f.commands`, `o.a.f.infrastructure.event`, `o.a.f.infrastructure.security`, `o.a.f.infrastructure.jobs`, `o.a.f.portfolio.*` (shared domain enums/data) |
+| `fineract-security` | `fineract-security/` | 71 | Spring Security filter (`TenantAwareBasicAuthenticationFilter`), OAuth2 resource server, OIDC federation | `o.a.f.infrastructure.security.filter`, `o.a.f.infrastructure.security.service`, `o.a.f.infrastructure.security.domain` |
+| `fineract-validation` | `fineract-validation/` | 11 | Jakarta Bean Validation constraint annotations: `@DateFormat`, `@EnumValue`, `@LocalDate` | `o.a.f.validation.constraints` |
+
+**`fineract-core` sub-packages of note (under `o.a.f.infrastructure.core`):**
+
+| Sub-package | Contents |
+|---|---|
+| `api` | `JsonCommand` (immutable write command DTO), `FromJsonHelper` |
+| `boot` | `FineractWebApplicationConfiguration`, `FineractLiquibaseOnlyApplicationConfiguration` |
+| `config` | `FineractProperties`, `HikariCpConfig`, `JdbcConfig`, `SecurityConfig`, `SpringConfig`, `JdbcTransactionConfig` |
+| `domain` | `AbstractPersistableCustom`, `FineractPlatformTenant`, `ExternalId` |
+| `exception` | `PlatformApiDataValidationException`, `ErrorHandler` |
+| `filters` | `CorrelationHeaderFilter`, `IdempotencyStoreFilter`, `CallerIpTrackingFilter` |
+| `jersey` | Jersey serializer support |
+| `service` | `ThreadLocalContextUtil`, `JdbcTemplateFactory`, `DateUtils`, `MathUtil`, `PaginationHelper` |
+| `service.database` | Database dialect detection, routing |
+| `service.migration` | Per-tenant Liquibase migration runner |
+| `service.tenant` | `TenantDataSourceFactory`, tenant JDBC URL resolution |
+| `serialization` | `FromJsonHelper`, `GoogleGsonSerializerHelper`, `ToApiJsonSerializer` |
+
+---
+
+### Command Bus Modules
+
+All command bus modules (except `fineract-command-test`) are in `fineractPublishProjects` except `fineract-command-async` and `fineract-command-disruptor`.
+
+| Module | Directory | `.java` files | Purpose | AutoConfiguration Class |
+|---|---|---|---|---|
+| `fineract-command` | `fineract-command/` | 26 | Core command bus interfaces and default synchronous dispatcher | `CommandAutoConfiguration` |
+| `fineract-command-audit` | `fineract-command-audit/` | 7 | Adds audit hooks to the command bus pipeline | `AuditCommandAutoConfiguration` |
+| `fineract-command-async` | `fineract-command-async/` | 4 | Replaces synchronous dispatcher with async `CommandDispatcher` | `AsyncCommandAutoConfiguration` |
+| `fineract-command-jdbc` | `fineract-command-jdbc/` | 11 | JDBC-backed `CommandStore` implementation for persistence | `JdbcCommandAutoConfiguration` |
+| `fineract-command-disruptor` | `fineract-command-disruptor/` | 5 | LMAX Disruptor-backed high-throughput dispatcher | `DisruptorCommandAutoConfiguration` |
+| `fineract-command-test` | `fineract-command-test/` | 15 | Test stubs and helpers for command bus testing | None |
+
+**AutoConfiguration entry points** (via `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`):
+
+| Module | AutoConfiguration FQCN |
+|---|---|
+| `fineract-command` | `org.apache.fineract.command.starter.CommandAutoConfiguration` |
+| `fineract-command-audit` | `org.apache.fineract.command.audit.starter.AuditCommandAutoConfiguration` |
+| `fineract-command-async` | `org.apache.fineract.command.async.starter.AsyncCommandAutoConfiguration` |
+| `fineract-command-jdbc` | `org.apache.fineract.command.jdbc.starter.JdbcCommandAutoConfiguration` |
+| `fineract-command-disruptor` | `org.apache.fineract.command.disruptor.starter.DisruptorCommandAutoConfiguration` |
+
+**Key classes in `fineract-command`:**
+
+| Class | File | Role |
+|---|---|---|
+| `Command<T>` | `command/core/Command.java` | Generic typed command DTO; fields: `commandId`, `idempotencyKey`, `ipAddress`, `createdAt`, `executedAt`, `initiatedByUsername`, `payload` |
+| `CommandDispatcher` | `command/core/CommandDispatcher.java` | `<REQ,RES> Supplier<RES> dispatch(Command<REQ>)` |
+| `CommandHandler<REQ,RES>` | `command/core/CommandHandler.java` | `RES handle(Command<REQ>)`; default `fallback()`; `matches()` via `TypeToken` |
+| `CommandHandlerManager` | `command/core/CommandHandlerManager.java` | Resolves handler by payload type |
+| `CommandHookBefore/After/Error` | `command/core/Command*.java` | Hook interfaces for pipeline interception |
+| `SynchronousCommandDispatcher` | `command/implementation/SynchronousCommandDispatcher.java` | Default `@ConditionalOnMissingBean` dispatcher |
+| `CommandProperties` | `command/core/CommandProperties.java` | `@ConfigurationProperties` for command bus settings |
+| `CommandStore` | `command/core/CommandStore.java` | SPI for persisting command state |
+| `CommandState` | `command/core/CommandState.java` | Enum: states of a command lifecycle |
+
+**Dependencies:**
+
+| Module | Depends On |
+|---|---|
+| `fineract-command` | `fineract-validation` |
+| `fineract-command-audit` | `fineract-command` |
+| `fineract-command-async` | `fineract-command` |
+| `fineract-command-jdbc` | `fineract-command` |
+| `fineract-command-disruptor` | `fineract-command` |
+
+---
+
+### COB Engine Module
+
+| Module | Directory | `.java` files | Purpose | Dependencies |
+|---|---|---|---|---|
+| `fineract-cob` | `fineract-cob/` | 66 | Spring Batch COB job infrastructure: partitioning, account locking, business step SPI, batch manager/worker conditions | `fineract-core`, `fineract-command`, `fineract-validation`, `fineract-avro-schemas` |
+
+**Key classes in `fineract-cob`:**
+
+| Class | File | Role |
+|---|---|---|
+| `COBBusinessStep<T>` | `cob/COBBusinessStep.java` | SPI interface — `T execute(T input)`, `getEnumStyledName()`, `getHumanReadableName()` |
+| `COBBusinessStepService` | `cob/COBBusinessStepService.java` | Service for managing business step ordering |
+| `CommonPartitioner` | `cob/common/CommonPartitioner.java` | Abstract Spring Batch `Partitioner`; splits IDs into `COBPartition` chunks for remote workers |
+| `InitialisationTasklet` | `cob/common/InitialisationTasklet.java` | Spring Batch tasklet for job pre-initialization |
+| `BatchManagerCondition` | `cob/conditions/BatchManagerCondition.java` | `@Conditional` — true when `fineract.mode.batch-manager-enabled=true` |
+| `BatchWorkerCondition` | `cob/conditions/BatchWorkerCondition.java` | `@Conditional` — true when `fineract.mode.batch-worker-enabled=true` |
+| `AccountLock` | `cob/domain/AccountLock.java` | JPA entity — pessimistic loan lock for COB processing |
+| `AccountLockRepository` | `cob/domain/AccountLockRepository.java` | Spring Data repo for `AccountLock` |
+| `BatchBusinessStep` | `cob/domain/BatchBusinessStep.java` | JPA entity representing ordered steps in `m_batch_business_step` table |
+| `LockOwner` | `cob/domain/LockOwner.java` | Enum: `COB_CHUNK_PROCESSING`, `LOAN_INLINE_COB_PROCESSING` |
+| `COBParameter` | `cob/data/COBParameter.java` | Spring Batch job parameter DTO |
+| `COBPartition` | `cob/data/COBPartition.java` | Partition descriptor: start ID, end ID, business date |
+
+---
+
+### Domain Modules
+
+#### `fineract-accounting`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-accounting/` |
+| `.java` files | 147 |
+| Purpose | General ledger, journal entries, GL accounts, financial activity mappings, account closure, accruals, provisioning |
+| Key packages | `o.a.f.accounting.journalentry`, `o.a.f.accounting.glaccount`, `o.a.f.accounting.financialactivityaccount`, `o.a.f.accounting.accrual` |
+| Dependencies | `fineract-core`, `fineract-charge`, `fineract-avro-schemas` |
+| AutoConfiguration | None — loaded via `@ComponentScan("org.apache.fineract.**")` in `fineract-provider` |
+
+#### `fineract-charge`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-charge/` |
+| `.java` files | 37 |
+| Purpose | Charge definition domain: flat, percentage, slab-based charge types and penalties |
+| Key packages | `o.a.f.portfolio.charge` |
+| Dependencies | `fineract-core`, `fineract-tax` |
+| AutoConfiguration | None |
+
+#### `fineract-tax`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-tax/` |
+| `.java` files | 30 |
+| Purpose | Tax group definitions, tax components, withholding tax |
+| Key packages | `o.a.f.portfolio.tax` |
+| Dependencies | `fineract-core` |
+| AutoConfiguration | None |
+
+#### `fineract-rates`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-rates/` |
+| `.java` files | 21 |
+| Purpose | Floating interest rate definitions and rate charts |
+| Key packages | `o.a.f.portfolio.rate` |
+| Dependencies | `fineract-core` |
+| AutoConfiguration | None |
+
+#### `fineract-loan`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-loan/` |
+| `.java` files | 690 |
+| Purpose | Core loan domain: loan products, loan accounts, repayment schedule generation, transaction processors, disbursements, charges, COB loan step SPI implementation |
+| Key packages | `o.a.f.portfolio.loanaccount`, `o.a.f.portfolio.loanaccount.loanschedule.domain`, `o.a.f.portfolio.loanaccount.domain.transactionprocessor`, `o.a.f.cob.loan` |
+| Dependencies | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-rates`, `fineract-tax` |
+| AutoConfiguration | None |
+
+**Key classes in `fineract-loan`:**
+
+| Class | File | Role |
+|---|---|---|
+| `LoanScheduleGenerator` | `portfolio/loanaccount/loanschedule/domain/LoanScheduleGenerator.java` | Strategy interface for loan schedule computation |
+| `AbstractCumulativeLoanScheduleGenerator` | same package | Template Method base for cumulative schedule generators |
+| `CumulativeDecliningBalanceInterestLoanScheduleGenerator` | same package | Declining balance strategy |
+| `CumulativeFlatInterestLoanScheduleGenerator` | same package | Flat interest strategy |
+| `LoanScheduleGeneratorFactory` | same package | Factory selecting generator by `InterestMethod` |
+| `LoanRepaymentScheduleTransactionProcessor` | `.../transactionprocessor/` | Strategy interface for applying payments to schedule |
+| `LoanCOBBusinessStep` | `cob/loan/LoanCOBBusinessStep.java` | Marker interface for loan-specific COB steps |
+
+#### `fineract-savings`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-savings/` |
+| `.java` files | 174 |
+| Purpose | Savings accounts, fixed deposits, recurring deposits, share accounts, interop savings |
+| Key packages | `o.a.f.portfolio.savings`, `o.a.f.interoperation`, `o.a.f.cob.savings` |
+| Dependencies | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-rates`, `fineract-tax` |
+| AutoConfiguration | None |
+
+#### `fineract-investor`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-investor/` |
+| `.java` files | 109 |
+| Purpose | External loan transfer to third-party investors; investor journal entries |
+| Key packages | `o.a.f.investor` |
+| Dependencies | `fineract-core`, `fineract-cob`, `fineract-accounting`, `fineract-charge`, `fineract-loan`, `fineract-avro-schemas` |
+| AutoConfiguration | None |
+
+#### `fineract-progressive-loan`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-progressive-loan/` |
+| `.java` files | 94 |
+| Purpose | Progressive loan product with advanced amortization schedule; loan API extensions |
+| Key packages | `o.a.f.portfolio.loanaccount.loanschedule.domain` (adds `ProgressiveLoanScheduleGenerator`), `o.a.f.portfolio.configuration`, `o.a.f.portfolio.delinquency.service` |
+| Dependencies | `fineract-core`, `fineract-accounting`, `fineract-charge`, `fineract-loan`, `fineract-avro-schemas` |
+| AutoConfiguration | None |
+
+#### `fineract-progressive-loan-embeddable-schedule-generator`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-progressive-loan-embeddable-schedule-generator/` |
+| `.java` files | 3 |
+| Purpose | Standalone embeddable progressive loan schedule generator (no Spring dependency) for use in external systems |
+| Key classes | `EmbeddableProgressiveLoanScheduleGenerator` |
+| Dependencies | Minimal — no Spring |
+| AutoConfiguration | None |
+
+#### `fineract-loan-origination`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-loan-origination/` |
+| `.java` files | 54 |
+| Purpose | Loan origination workflow domain |
+| Key packages | `o.a.f.portfolio.loanorigination` |
+| Dependencies | `fineract-core`, `fineract-loan`, `fineract-avro-schemas` |
+| AutoConfiguration | None |
+
+#### `fineract-working-capital-loan`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-working-capital-loan/` |
+| `.java` files | 275 |
+| Purpose | Working capital loan product with its own COB business steps and accounting |
+| Key packages | `o.a.f.portfolio.loanaccount` (extended) |
+| Dependencies | `fineract-core`, `fineract-charge`, `fineract-loan`, `fineract-accounting`, `fineract-cob`, `fineract-avro-schemas` |
+| AutoConfiguration | None |
+
+#### `fineract-branch`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-branch/` |
+| `.java` files | 53 |
+| Purpose | Branch teller management, cash transactions at teller |
+| Key packages | `o.a.f.organisation.teller` |
+| Dependencies | `fineract-core`, `fineract-accounting` |
+| AutoConfiguration | None |
+
+#### `fineract-document`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-document/` |
+| `.java` files | 94 |
+| Purpose | Document and image management for clients, loans, groups |
+| Key packages | `o.a.f.infrastructure.documentmanagement` |
+| Dependencies | `fineract-core`, `fineract-command` |
+| AutoConfiguration | None |
+
+#### `fineract-report`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-report/` |
+| `.java` files | 4 |
+| Purpose | Report SPI: `ReportingProcessService` interface + `ReportingProcessServiceProvider` registry + `@ReportService` annotation |
+| Key classes | `ReportingProcessService`, `ReportingProcessServiceProvider`, `AbstractReportingProcessService`, `@ReportService` |
+| Dependencies | `fineract-core` |
+| AutoConfiguration | None |
+
+#### `fineract-mix`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-mix/` |
+| `.java` files | 34 |
+| Purpose | MIX Market XBRL reporting (microfinance transparency reporting) |
+| Key packages | `o.a.f.mix.api`, `o.a.f.mix.data`, `o.a.f.mix.domain` |
+| Dependencies | `fineract-core`, `fineract-command` |
+| AutoConfiguration | None |
+
+---
+
+### Runtime / Provider Modules
+
+#### `fineract-provider`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-provider/` |
+| `.java` files | 2,677 |
+| Purpose | The runnable Spring Boot application. Wires all domain modules together. Contains all JAX-RS `*ApiResource` classes (111 total), starter configurations for each domain area, COB business step implementations, Jersey config, and `ServerApplication` |
+| Key packages | All `o.a.f.**` packages (via component scan) |
+| Dependencies | `fineract-core` (explicitly); all other modules via component scan |
+| AutoConfiguration | `DataQueriesAutoConfiguration` (`infrastructure/dataqueries/starter/DataQueriesAutoConfiguration.java`) |
+| Boot artifact | `fineract-provider/build/libs/fineract-provider.jar` (via `./gradlew bootJar`) |
+
+`fineract-provider` top-level package hierarchy under `org.apache.fineract`:
+
+| Package | Contents |
+|---|---|
+| `accounting` | `journalentry`, `provisioning`, `accrual`, `productaccountmapping` API/service/handler/starter classes |
+| `adhocquery` | Ad-hoc query management |
+| `batch` | `BatchApiResource`, `command/internal/` |
+| `cob` | COB API resources, loan/savings business steps, partitioner, filters |
+| `commands` | `AuditsApiResource`, `MakercheckersApiResource`, `SynchronousCommandProcessingService` starter |
+| `infrastructure` | All cross-cutting concerns: `accountnumberformat`, `bulkimport`, `businessdate`, `cache`, `codes`, `configuration`, `core`, `dataqueries`, `documentmanagement`, `event`, `hooks`, `instancemode`, `jobs`, `security`, `springbatch` |
+| `interoperation` | Interop API |
+| `notification` | User notification API |
+| `organisation` | Office, staff, holiday, working days, provisioning, monetary |
+| `portfolio` | Client, loan, savings, shares, tax, transfer, group, etc. |
+| `spm` | Survey/SPM |
+| `template` | Mustache template engine |
+| `useradministration` | Users, roles, permissions API |
+
+#### `fineract-war`
+
+| Attribute | Value |
+|---|---|
+| Directory | `fineract-war/` |
+| `.java` files | 0 |
+| Purpose | WAR packaging wrapper — references `fineract-provider` as a dependency and applies the `war` Gradle plugin |
+| Boot artifact | `fineract-war/build/libs/fineract-war.war` (via `./gradlew :fineract-war:war`) |
+| Notes | Not in `fineractPublishProjects`; runtime-only |
+
+---
+
+### Avro Schemas Module
+
+| Module | Directory | `.avsc` schemas | Purpose | AutoConfiguration |
+|---|---|---|---|---|
+| `fineract-avro-schemas` | `fineract-avro-schemas/` | 84 | Apache Avro schema definitions for all external business events (client, loan, savings, etc.) and COB messages; generates Java SDK via `./gradlew :fineract-avro-schemas:buildJavaSdk` | None |
+
+Avro schemas live in `fineract-avro-schemas/src/main/avro/`. Examples:
+- `BulkMessageItemV1.avsc`, `BulkMessagePayloadV1.avsc`, `MessageV1.avsc`
+- `client/v1/ClientDataV1.avsc`, `ClientCollateralManagementV1.avsc`
+
+<Note>
+Several domain modules depend on `fineract-avro-schemas` and declare `compileJava { dependsOn ':fineract-avro-schemas:buildJavaSdk' }` in their `build.gradle`. If you add a new event type, you must add an `.avsc` schema file and regenerate the Java SDK before building dependent modules.
+</Note>
+
+---
+
+### Client Library Modules
+
+| Module | Directory | `.java` files | Purpose | AutoConfiguration |
+|---|---|---|---|---|
+| `fineract-client` | `fineract-client/` | 12 | Retrofit2+OkHttp3 generated REST client; generated from the OpenAPI spec; key utility classes: `Calls`, `CallFailedRuntimeException` | None |
+| `fineract-client-feign` | `fineract-client-feign/` | 29 | OpenFeign-based generated REST client for Spring Cloud consumers | None |
+
+Both clients are generated by the `openApiGenerate` Gradle task from `fineract-provider`'s Swagger YAML. The `fineract-client` `build.gradle` applies `org.openapi.generator` plugin with `generatorName = 'Fineract'`.
+
+---
+
+### Test Modules
+
+| Module | Directory | `.java` files | Purpose |
+|---|---|---|---|
+| `integration-tests` | `integration-tests/` | 487 | Full integration tests using REST client against a running Fineract instance; contains `*IntegrationTest.java` classes and `support/` helpers |
+| `twofactor-tests` | `twofactor-tests/` | 1 | Integration tests for 2FA flows |
+| `oauth2-tests` | `oauth2-tests/` | 1 | Integration tests for OAuth2 flows |
+| `fineract-command-test` | `fineract-command-test/` | 15 | Test stubs/mocks for command bus unit testing |
+| `fineract-e2e-tests-core` | `fineract-e2e-tests-core/` | 251 | Cucumber-based E2E test step definitions and context |
+| `fineract-e2e-tests-runner` | `fineract-e2e-tests-runner/` | 23 | Cucumber runner configuration for E2E test suite |
+
+---
+
+### Documentation Module
+
+| Module | Directory | Purpose |
+|---|---|---|
+| `fineract-doc` | `fineract-doc/` | AsciiDoc/Antora documentation source; published to `fineract.apache.org/docs/current` via `asciidoctor` Gradle plugin |
+
+---
+
+## Module Dependency Graph
+
+```mermaid
+graph TD
+    AVRO[fineract-avro-schemas]
+    VAL[fineract-validation]
+    CORE[fineract-core]
+    SEC[fineract-security]
+    CMD[fineract-command]
+    CMD_AUDIT[fineract-command-audit]
+    CMD_ASYNC[fineract-command-async]
+    CMD_JDBC[fineract-command-jdbc]
+    CMD_DISRUPTOR[fineract-command-disruptor]
+    COB[fineract-cob]
+    TAX[fineract-tax]
+    RATES[fineract-rates]
+    CHARGE[fineract-charge]
+    ACCT[fineract-accounting]
+    LOAN[fineract-loan]
+    SAVINGS[fineract-savings]
+    INVESTOR[fineract-investor]
+    PROG_LOAN[fineract-progressive-loan]
+    LOAN_ORIG[fineract-loan-origination]
+    WC_LOAN[fineract-working-capital-loan]
+    BRANCH[fineract-branch]
+    DOC[fineract-document]
+    REPORT[fineract-report]
+    MIX[fineract-mix]
+    PROG_EMB[fineract-progressive-loan-embeddable-schedule-generator]
+    PROVIDER[fineract-provider]
+
+    VAL --> CORE
+    SEC --> CORE
+    CMD --> VAL
+    CMD_AUDIT --> CMD
+    CMD_ASYNC --> CMD
+    CMD_JDBC --> CMD
+    CMD_DISRUPTOR --> CMD
+    COB --> CORE
+    COB --> CMD
+    COB --> VAL
+    COB --> AVRO
+    TAX --> CORE
+    RATES --> CORE
+    CHARGE --> CORE
+    CHARGE --> TAX
+    ACCT --> CORE
+    ACCT --> CHARGE
+    ACCT --> AVRO
+    LOAN --> CORE
+    LOAN --> COB
+    LOAN --> ACCT
+    LOAN --> CHARGE
+    LOAN --> RATES
+    LOAN --> TAX
+    SAVINGS --> CORE
+    SAVINGS --> COB
+    SAVINGS --> ACCT
+    SAVINGS --> CHARGE
+    SAVINGS --> RATES
+    SAVINGS --> TAX
+    INVESTOR --> CORE
+    INVESTOR --> COB
+    INVESTOR --> ACCT
+    INVESTOR --> CHARGE
+    INVESTOR --> LOAN
+    INVESTOR --> AVRO
+    PROG_LOAN --> CORE
+    PROG_LOAN --> ACCT
+    PROG_LOAN --> CHARGE
+    PROG_LOAN --> LOAN
+    PROG_LOAN --> AVRO
+    LOAN_ORIG --> CORE
+    LOAN_ORIG --> LOAN
+    LOAN_ORIG --> AVRO
+    WC_LOAN --> CORE
+    WC_LOAN --> CHARGE
+    WC_LOAN --> LOAN
+    WC_LOAN --> ACCT
+    WC_LOAN --> COB
+    WC_LOAN --> AVRO
+    BRANCH --> CORE
+    BRANCH --> ACCT
+    DOC --> CORE
+    DOC --> CMD
+    REPORT --> CORE
+    MIX --> CORE
+    MIX --> CMD
+    PROVIDER --> CORE
+```
+
+---
+
+## Maven Artifact Publishing
+
+All modules in `fineractPublishProjects` apply `maven-publish` and (unless `noSign` property is set) `signing`. The publish configuration is centralized in `build.gradle`:
+
+```groovy
+configure(project.fineractPublishProjects) {
+    apply plugin: 'maven-publish'
+    if (!project.hasProperty('noSign')) {
+        apply plugin: 'signing'
+    }
+}
+```
+
+Group ID: `org.apache.fineract`
+Version: determined by `me.qoomon.git-versioning` plugin (`gitVersioning`) from Git tags/branches. SNAPSHOT versions are produced from `develop` branch.
+
+| Module | Artifact ID (inferred from project name) | Published |
+|---|---|---|
+| `fineract-avro-schemas` | `fineract-avro-schemas` | ✅ |
+| `fineract-client` | `fineract-client` | ✅ |
+| `fineract-client-feign` | `fineract-client-feign` | ✅ |
+| `fineract-core` | `fineract-core` | ✅ |
+| `fineract-security` | `fineract-security` | ✅ |
+| `fineract-cob` | `fineract-cob` | ✅ |
+| `fineract-validation` | `fineract-validation` | ✅ |
+| `fineract-command` | `fineract-command` | ✅ |
+| `fineract-command-jdbc` | `fineract-command-jdbc` | ✅ |
+| `fineract-command-audit` | `fineract-command-audit` | ✅ |
+| `fineract-accounting` | `fineract-accounting` | ✅ |
+| `fineract-provider` | `fineract-provider` | ✅ |
+| `fineract-investor` | `fineract-investor` | ✅ |
+| `fineract-charge` | `fineract-charge` | ✅ |
+| `fineract-rates` | `fineract-rates` | ✅ |
+| `fineract-tax` | `fineract-tax` | ✅ |
+| `fineract-loan-origination` | `fineract-loan-origination` | ✅ |
+| `fineract-loan` | `fineract-loan` | ✅ |
+| `fineract-savings` | `fineract-savings` | ✅ |
+| `fineract-report` | `fineract-report` | ✅ |
+| `fineract-mix` | `fineract-mix` | ✅ |
+| `fineract-branch` | `fineract-branch` | ✅ |
+| `fineract-document` | `fineract-document` | ✅ |
+| `fineract-progressive-loan` | `fineract-progressive-loan` | ✅ |
+| `fineract-progressive-loan-embeddable-schedule-generator` | `fineract-progressive-loan-embeddable-schedule-generator` | ✅ |
+| `fineract-working-capital-loan` | `fineract-working-capital-loan` | ✅ |
+| `fineract-command-async` | `fineract-command-async` | ❌ (not in publish list) |
+| `fineract-command-disruptor` | `fineract-command-disruptor` | ❌ (not in publish list) |
+| `fineract-command-test` | `fineract-command-test` | ❌ (not in publish list) |
+| `fineract-war` | `fineract-war` | ❌ (not in publish list) |
+| `integration-tests` | `integration-tests` | ❌ (test only) |
+| `twofactor-tests` | `twofactor-tests` | ❌ (test only) |
+| `oauth2-tests` | `oauth2-tests` | ❌ (test only) |
+| `fineract-e2e-tests-core` | `fineract-e2e-tests-core` | ❌ (test only) |
+| `fineract-e2e-tests-runner` | `fineract-e2e-tests-runner` | ❌ (test only) |
+| `fineract-doc` | `fineract-doc` | ❌ (docs only) |
+
+---
+
+## Gotchas & Invariants
+
+<Warning>
+**`fineract-command-async` and `fineract-command-disruptor` are NOT in `fineractPublishProjects`.** They are compiled as part of `fineractJavaProjects` but their artifacts are not published. If you use them in a custom module that you want to publish, you must vendor the logic or contribute them to the publish list.
+</Warning>
+
+<Warning>
+**`fineract-provider` depends explicitly only on `fineract-core`** in its `build.gradle`. All other module beans are discovered at runtime via `@ComponentScan("org.apache.fineract.**")`. If you add a new domain module, its beans will NOT be picked up unless: (a) the module JAR is on the classpath, and (b) its packages fall under `org.apache.fineract.**`. Custom company packages (e.g., `com.acme.*`) require adding explicit `@ComponentScan` entries or a Spring Boot AutoConfiguration import.
+</Warning>
+
+<Note>
+**Custom modules** follow the pattern `custom/{company}/{category}/{module}`. They are dynamically detected by `settings.gradle`'s `file("${rootDir}/custom").eachDir` block. The `custom/docker` module builds a Docker image bundling all custom modules. Custom starter modules (see `custom/acme/*/starter/`) must provide their own `AutoConfiguration.imports` file to be auto-loaded.
+</Note>
+
+<Note>
+**`fineract-avro-schemas` must be built before any module that imports Avro-generated classes.** The `compileJava { dependsOn ':fineract-avro-schemas:buildJavaSdk' }` declaration in `fineract-cob/build.gradle`, `fineract-loan/build.gradle`, etc. enforces this. Running `./gradlew compileJava` on a submodule without first building `fineract-avro-schemas` will fail.
+</Note>
+
+<Tip>
+**To add a new domain module:** (1) Create directory `fineract-yourmodule/` with `build.gradle` and `dependencies.gradle`. (2) Add `include ':fineract-yourmodule'` to `settings.gradle`. (3) Add the module name to both `fineractJavaProjects` and `fineractPublishProjects` lists in `build.gradle`. (4) Implement your domain classes under `org.apache.fineract.*`. (5) They will be auto-discovered by `@ComponentScan` when the JAR is on the classpath.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="Introduction" href="/overview/introduction">
+    Entry point, Spring profiles, server configuration
+  </Card>
+  <Card title="Architecture" href="/overview/architecture">
+    Component diagram, request flow, design patterns, deployment topology
+  </Card>
+</CardGroup>

@@ -1,0 +1,448 @@
+---
+title: "Fineract Kubernetes Manifests and Deployment Guide"
+sidebarTitle: "Kubernetes"
+description: "All Kubernetes manifest files in the fineract/kubernetes/ directory, full specs for Fineract server and MariaDB deployments, startup/shutdown scripts, and production adaptation guidance."
+---
+
+The `kubernetes/` directory contains six files that together deploy a minimal Fineract stack on any Kubernetes cluster (tested with Minikube). The stack consists of a MariaDB database, the Fineract API server, and the Mifos Community web UI fronted by Nginx. All manifests use `strategy: type: Recreate`, meaning a rolling update is not configured—pods are killed before new ones start. These manifests are community-contributed reference artifacts, not production-grade Helm charts.
+
+---
+
+## File Inventory
+
+| File | Kind(s) | Purpose |
+|---|---|---|
+| `kubectl-startup.sh` | Shell script | Creates secret, applies all manifests in dependency order, waits for readiness |
+| `kubectl-shutdown.sh` | Shell script | Deletes all resources in reverse order, removes secret |
+| `fineractmysql-configmap.yml` | `ConfigMap` | Init SQL that creates `fineract_tenants` and `fineract_default` databases and grants |
+| `fineractmysql-deployment.yml` | `PersistentVolume`, `PersistentVolumeClaim`, `Service`, `Deployment` | MariaDB 12.2 with persistent storage at `/mnt/data` |
+| `fineract-server-deployment.yml` | `Service`, `Deployment` | Fineract API server `apache/fineract:latest` with MariaDB driver |
+| `fineract-mifoscommunity-deployment.yml` | `ConfigMap`, `Service`, `Deployment` | Mifos Community UI (`openmf/web-app:master`) with Nginx reverse proxy |
+
+---
+
+## `kubectl-startup.sh`
+
+The startup script orchestrates the deployment sequence:
+
+```bash
+#!/bin/bash
+set -e
+
+# 1. Create the database credentials secret (random 16-char password)
+kubectl create secret generic fineract-tenants-db-secret \
+  --from-literal=username=root \
+  --from-literal=password=$(head /dev/urandom | LC_CTYPE=C tr -dc A-Za-z0-9 | head -c 16) \
+  2>/dev/null || echo "Secret already exists, skipping..."
+
+# 2. Apply ConfigMap (init SQL)
+kubectl apply -f fineractmysql-configmap.yml
+
+# 3. Deploy MariaDB and wait for it to be Ready
+kubectl apply -f fineractmysql-deployment.yml
+kubectl wait --for=condition=ready pod -l tier=fineractmysql --timeout=300s
+
+# 4. Deploy Fineract server and wait
+kubectl apply -f fineract-server-deployment.yml
+kubectl wait --for=condition=ready pod -l app=fineract-server --timeout=300s
+
+# 5. Deploy Mifos Community UI and wait
+kubectl apply -f fineract-mifoscommunity-deployment.yml
+kubectl wait --for=condition=ready pod -l app=mifos-community --timeout=300s
+```
+
+After successful startup, access instructions are printed:
+- **Web UI**: `minikube service mifos-community`
+- **API URL**: `minikube service fineract-server --url --https`
+- **Default credentials**: username `mifos`, password `password`
+
+Run from inside the `kubernetes/` directory:
+```bash
+cd kubernetes/
+bash kubectl-startup.sh
+```
+
+---
+
+## `kubectl-shutdown.sh`
+
+Deletes resources in reverse order (UI → server → DB → secret), using `--ignore-not-found=true` so partial cleanups are idempotent:
+
+```bash
+kubectl delete -f fineract-mifoscommunity-deployment.yml --ignore-not-found=true
+kubectl delete -f fineract-server-deployment.yml       --ignore-not-found=true
+kubectl delete -f fineractmysql-deployment.yml          --ignore-not-found=true
+kubectl delete -f fineractmysql-configmap.yml           --ignore-not-found=true
+kubectl delete secret fineract-tenants-db-secret        --ignore-not-found=true
+```
+
+---
+
+## `fineractmysql-configmap.yml` — Database Init SQL
+
+Creates a `ConfigMap` named `fineractmysql-initdb` in the `fineract-server` app label group. The `init.sql` key is mounted into the MariaDB container at `/docker-entrypoint-initdb.d/`:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fineractmysql-initdb
+  labels:
+    app: fineract-server
+data:
+  init.sql: |
+    CREATE DATABASE IF NOT EXISTS `fineract_tenants`;
+    CREATE DATABASE IF NOT EXISTS `fineract_default`;
+    GRANT ALL ON *.* TO 'root'@'%';
+```
+
+---
+
+## `fineractmysql-deployment.yml` — MariaDB
+
+The MariaDB manifest defines four Kubernetes objects.
+
+### PersistentVolume
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fineractmysql-pv-volume
+spec:
+  storageClassName: manual
+  capacity:
+    storage: 10Gi
+  accessModes: [ReadWriteMany]
+  hostPath:
+    path: "/mnt/data"
+```
+
+Uses `hostPath: /mnt/data` — only suitable for single-node Minikube.
+
+### PersistentVolumeClaim
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fineractmysql-pv-claim
+spec:
+  storageClassName: manual
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 5Gi
+```
+
+### Service
+
+A headless (`clusterIP: None`) `ClusterIP` service named `fineractmysql` on port 3306. The Fineract server connects to it via the service name `fineractmysql`.
+
+### Deployment
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fineractmysql
+spec:
+  selector:
+    matchLabels:
+      app: fineract-server
+      tier: fineractmysql
+  strategy:
+    type: Recreate
+  template:
+    spec:
+      containers:
+      - image: mariadb:12.2
+        name: mysql
+        args: ["--innodb-snapshot-isolation=OFF"]
+        resources:
+          requests: { memory: "1Gi", cpu: "1000m" }
+          limits:   { memory: "5Gi", cpu: "2000m" }
+        env:
+        - name: MARIADB_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: fineract-tenants-db-secret
+              key: password
+        livenessProbe:
+          exec:
+            command: ["sh", "-c", "mariadb -uroot -p${MARIADB_ROOT_PASSWORD} -e 'SELECT 1'"]
+          failureThreshold: 10
+          timeoutSeconds: 10
+        readinessProbe:
+          exec:
+            command: ["sh", "-c", "mariadb -uroot -p${MARIADB_ROOT_PASSWORD} -e 'SELECT 1'"]
+          failureThreshold: 10
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: fineractmysql-initdb
+          mountPath: /docker-entrypoint-initdb.d/
+        - name: fineractmysql-persistent-storage
+          mountPath: /var/lib/mysql/
+      volumes:
+      - name: fineractmysql-initdb
+        configMap:
+          name: fineractmysql-initdb
+      - name: fineractmysql-persistent-storage
+        persistentVolumeClaim:
+          claimName: fineractmysql-pv-claim
+```
+
+- **`--innodb-snapshot-isolation=OFF`**: Required for Fineract's transaction isolation assumptions on MariaDB 12.x.
+- The root password is read from the `fineract-tenants-db-secret` Kubernetes Secret created by `kubectl-startup.sh`.
+
+---
+
+## `fineract-server-deployment.yml` — Fineract API Server
+
+### Service
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: fineract-server
+spec:
+  ports:
+  - protocol: TCP
+    port: 8443
+    targetPort: 8443
+  selector:
+    app: fineract-server
+    tier: backend
+  type: LoadBalancer
+```
+
+`type: LoadBalancer` — on Minikube, use `minikube tunnel` or `minikube service fineract-server --url --https` to get a routable address.
+
+### Deployment
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fineract-server
+spec:
+  selector:
+    matchLabels:
+      app: fineract-server
+      tier: backend
+  strategy:
+    type: Recreate
+  template:
+    spec:
+      initContainers:
+      - name: init-mydb
+        image: busybox:1.28
+        command: ['sh', '-c',
+          'while ! nc -z "fineractmysql" 3306; do sleep 1; done']
+      containers:
+      - name: fineract-server
+        image: apache/fineract:latest
+        resources:
+          limits:   { cpu: "1000m", memory: "2Gi" }
+          requests: { cpu: "200m",  memory: "1Gi" }
+        livenessProbe:
+          httpGet:
+            path: /fineract-provider/actuator/health/liveness
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 90
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /fineract-provider/actuator/health/readiness
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 60
+          periodSeconds: 10
+          failureThreshold: 3
+        env:
+        - { name: FINERACT_NODE_ID, value: '1' }
+        - { name: FINERACT_HIKARI_DRIVER_CLASS_NAME,
+            value: org.mariadb.jdbc.Driver }
+        - { name: FINERACT_HIKARI_JDBC_URL,
+            value: "jdbc:mariadb://fineractmysql:3306/fineract_tenants" }
+        - name: FINERACT_HIKARI_USERNAME
+          valueFrom: { secretKeyRef: { name: fineract-tenants-db-secret, key: username } }
+        - name: FINERACT_HIKARI_PASSWORD
+          valueFrom: { secretKeyRef: { name: fineract-tenants-db-secret, key: password } }
+        - { name: FINERACT_DEFAULT_TENANTDB_HOSTNAME, value: fineractmysql }
+        - { name: FINERACT_DEFAULT_TENANTDB_PORT,     value: '3306' }
+        - name: FINERACT_DEFAULT_TENANTDB_UID
+          valueFrom: { secretKeyRef: { name: fineract-tenants-db-secret, key: username } }
+        - name: FINERACT_DEFAULT_TENANTDB_PWD
+          valueFrom: { secretKeyRef: { name: fineract-tenants-db-secret, key: password } }
+        - { name: FINERACT_DEFAULT_TENANTDB_CONN_PARAMS, value: '' }
+        - { name: FINERACT_SERVER_PORT, value: "8443" }
+        - { name: JAVA_TOOL_OPTIONS,    value: '-Xmx1G -XX:MaxMetaspaceSize=256m' }
+        ports:
+        - containerPort: 8443
+          name: fineract-server
+```
+
+Key points:
+- **Image**: `apache/fineract:latest` (replace with a versioned tag in production)
+- **Init container**: `busybox:1.28` polls `nc -z fineractmysql 3306` until MariaDB accepts connections
+- **Liveness probe**: `GET /fineract-provider/actuator/health/liveness` over HTTPS, starts at 90 s
+- **Readiness probe**: `GET /fineract-provider/actuator/health/readiness` over HTTPS, starts at 60 s
+- **Credentials**: username and password sourced from `fineract-tenants-db-secret` Kubernetes Secret
+- **JVM**: `-Xmx1G -XX:MaxMetaspaceSize=256m` (no JDWP debug in K8s manifest)
+- **Driver**: `org.mariadb.jdbc.Driver` (MariaDB, unlike the Docker Compose default which uses PostgreSQL)
+
+---
+
+## `fineract-mifoscommunity-deployment.yml` — Mifos Community UI
+
+### ConfigMap (`web-app-config`)
+
+Contains two keys:
+
+**`environment.json`** — Angular app configuration:
+```json
+{
+  "fineractApiUrls": ["/fineract-provider"],
+  "oauth": { "enabled": false },
+  "defaultLanguage": "en-US",
+  "supportedLanguages": ["en-US", "es-MX"],
+  "preloadClients": true
+}
+```
+Mounted at `/usr/share/nginx/html/assets/configuration`.
+
+**`nginx.conf`** — Nginx reverse proxy configuration:
+```nginx
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /fineract-provider/ {
+        proxy_pass https://fineract-server:8443/fineract-provider/;
+        proxy_ssl_verify off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_redirect https:// http://;
+    }
+}
+```
+Mounted at `/etc/nginx/conf.d/default.conf`. `proxy_ssl_verify off` is required because Fineract uses a self-signed certificate by default.
+
+### Service
+
+```yaml
+kind: Service
+metadata:
+  name: mifos-community
+spec:
+  ports:
+  - port: 9090
+    targetPort: 80
+  type: LoadBalancer
+```
+
+Exposed on port 9090 externally, routing to Nginx on port 80 inside the pod.
+
+### Deployment
+
+```yaml
+containers:
+- name: mifos-community
+  image: openmf/web-app:master
+  resources:
+    limits:   { cpu: "1000m", memory: "1Gi" }
+    requests: { cpu: "200m",  memory: "0.5Gi" }
+  livenessProbe:
+    httpGet: { path: /, port: 80 }
+    initialDelaySeconds: 10
+    periodSeconds: 10
+  readinessProbe:
+    httpGet: { path: /, port: 80 }
+    initialDelaySeconds: 5
+    periodSeconds: 10
+```
+
+Init container waits for `nc -z fineract-server 8443` before starting Nginx.
+
+---
+
+## Useful `kubectl` Commands
+
+```bash
+# Check pod status
+kubectl get pods
+
+# View Fineract server logs
+kubectl logs deployment/fineract-server
+
+# View MariaDB logs
+kubectl logs deployment/fineractmysql
+
+# View Mifos UI logs
+kubectl logs deployment/mifos-community
+
+# Describe a pod for events/errors
+kubectl describe pod -l app=fineract-server
+
+# Port-forward the API locally
+kubectl port-forward svc/fineract-server 8443:8443
+
+# Get LoadBalancer URLs on Minikube
+minikube service fineract-server --url --https
+minikube service mifos-community
+```
+
+---
+
+## Current Limitations
+
+| Limitation | Detail |
+|---|---|
+| No Helm chart | Manifests are raw YAML; no templating, versioning, or `values.yaml` |
+| `hostPath` storage | `fineractmysql-deployment.yml` uses `/mnt/data` — single-node Minikube only |
+| `strategy: Recreate` | No rolling updates; causes downtime during redeployment |
+| Self-signed TLS | Fineract uses a bundled keystore (`fineract-provider/src/main/resources/keystore.jks`); K8s ingress is not configured |
+| Plain `Secret` | `fineract-tenants-db-secret` is base64-encoded, not encrypted; use Sealed Secrets or a KMS-backed solution in production |
+| MariaDB only | K8s manifests target MariaDB 12.2; switching to PostgreSQL requires driver changes in `fineract-server-deployment.yml` |
+| Single replica | `fineract-server-deployment.yml` does not set `replicas`; defaults to 1 |
+| No resource quotas | No `LimitRange` or `ResourceQuota` namespaced |
+| Community UI pinned to `master` | `openmf/web-app:master` is a floating tag |
+
+---
+
+## Adapting for Production
+
+<Steps>
+  <Step title="Replace raw manifests with a Helm chart">
+    Create a `charts/fineract/` directory. Move all manifests into `templates/`. Extract all configurable values (image tags, resource limits, JDBC URLs, replica counts) into `values.yaml`. Use `helm upgrade --install` for lifecycle management.
+  </Step>
+
+  <Step title="Use a managed database">
+    Replace `fineractmysql-deployment.yml` with a connection to Amazon RDS, Google Cloud SQL, or Azure Database for MariaDB/PostgreSQL. Update `FINERACT_HIKARI_JDBC_URL`, `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME`, and `FINERACT_DEFAULT_TENANTDB_*` env vars accordingly. Remove the `hostPath` PersistentVolume entirely.
+  </Step>
+
+  <Step title="Use proper Secrets management">
+    Replace the raw `kubectl create secret` call with a Kubernetes `ExternalSecret` backed by AWS Secrets Manager, HashiCorp Vault, or GCP Secret Manager. Reference the secret keys from `fineract-tenants-db-secret` using the same `secretKeyRef` references already present in `fineract-server-deployment.yml`.
+  </Step>
+
+  <Step title="Add TLS ingress">
+    Deploy an Ingress controller (e.g., nginx-ingress, Traefik). Create an `Ingress` resource terminating TLS at the edge with a cert-manager `Certificate`. Point `/fineract-provider/` to `fineract-server:8443`. Remove `type: LoadBalancer` from `fineract-server` Service and use `ClusterIP` instead.
+  </Step>
+
+  <Step title="Add horizontal scaling">
+    Set `spec.replicas: 3` in `fineract-server-deployment.yml`. Change `strategy.type` to `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`. Ensure `FINERACT_NODE_ID` is unique per pod (use a `StatefulSet` or a downward-API-driven init container).
+  </Step>
+
+  <Step title="Enable worker/manager split">
+    Create separate Deployments for manager (1 replica, `FINERACT_MODE_BATCH_MANAGER_ENABLED=true`) and worker (N replicas, `FINERACT_MODE_BATCH_WORKER_ENABLED=true`, `FINERACT_LIQUIBASE_ENABLED=false`). Add a Kafka `StatefulSet` or connect to a managed MSK/Confluent cluster using `kafka-client-msk.env` variables.
+  </Step>
+</Steps>

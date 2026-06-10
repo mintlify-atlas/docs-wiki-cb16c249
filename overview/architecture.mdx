@@ -1,0 +1,483 @@
+---
+title: "Apache Fineract System Architecture and Design Patterns"
+sidebarTitle: "Architecture"
+description: "Apache Fineract component diagram, HTTP-to-database request flow, layer breakdown, COB engine, event bus, deployment topology, and key design patterns."
+---
+
+Apache Fineract is structured as a layered Spring Boot application in which every write operation travels through a CQRS-style command bus before reaching domain services and JPA repositories. The entry point `ServerApplication.java` bootstraps `FineractWebApplicationConfiguration`, which component-scans `org.apache.fineract.**` and activates a Jersey `ResourceConfig` (`JerseyConfig.java`) at path `/api` — meaning all REST resources are registered at `/fineract-provider/api/v1/...`. This page documents the complete request path, component layout, key design patterns, and deployment modes.
+
+---
+
+## Full Component Diagram
+
+```mermaid
+graph TD
+    subgraph Client
+        HTTP[HTTPS Client]
+    end
+
+    subgraph Embedded Tomcat
+        TLS[TLS Termination port 8443]
+        SEC[Spring Security Filter Chain]
+        INST[FineractInstanceModeApiFilter]
+        COB_FILT[LoanCOBApiFilter]
+        JERSEY[Jersey ResourceConfig /api]
+    end
+
+    subgraph API Layer fineract-provider
+        RES[*ApiResource JAX-RS @Path]
+        BATCH_RES[BatchApiResource]
+    end
+
+    subgraph Command Bus fineract-core + fineract-command
+        PORT[PortfolioCommandSourceWritePlatformService]
+        CMD_PROC[SynchronousCommandProcessingService]
+        CMD_HANDLER[CommandHandlerProvider]
+        NEW_CMD[NewCommandSourceHandler impl]
+        CMD_SRC[CommandSource JPA entity]
+    end
+
+    subgraph Modern Command Bus fineract-command
+        DISP[CommandDispatcher]
+        HMGR[CommandHandlerManager]
+        HOOKMGR[CommandHookManager]
+        HANDLER[CommandHandler<REQ,RES>]
+    end
+
+    subgraph Domain Services fineract-provider fineract-loan fineract-savings
+        SVC[*WriteService / *ReadService]
+        LOAN_SVC[LoanApplicationWritePlatformService]
+        SAVINGS_SVC[SavingsApplicationWritePlatformService]
+    end
+
+    subgraph COB Engine fineract-cob
+        COB_JOB[Spring Batch Job LoanCOBJob]
+        PARTITIONER[LoanCOBPartitioner extends CommonPartitioner]
+        STEP_PROC[AbstractLoanItemProcessor]
+        BIZ_STEP[COBBusinessStep impls]
+    end
+
+    subgraph Event Bus fineract-core
+        NOTIFIER[BusinessEventNotifierService]
+        EXT_EVENTS[ExternalEventService]
+        JMS_KAFKA[JMS / Kafka broker optional]
+    end
+
+    subgraph Data Layer
+        REPO[Spring Data JPA Repositories]
+        JDBC[JdbcTemplate via JdbcTemplateFactory]
+        DB[(PostgreSQL per tenant)]
+        TENANTS_DB[(fineract_tenants DB)]
+    end
+
+    HTTP --> TLS
+    TLS --> SEC
+    SEC --> INST
+    INST --> COB_FILT
+    COB_FILT --> JERSEY
+    JERSEY --> RES
+    JERSEY --> BATCH_RES
+    RES --> PORT
+    PORT --> CMD_PROC
+    CMD_PROC --> CMD_HANDLER
+    CMD_HANDLER --> NEW_CMD
+    NEW_CMD --> SVC
+    SVC --> REPO
+    SVC --> NOTIFIER
+    NOTIFIER --> EXT_EVENTS
+    EXT_EVENTS --> JMS_KAFKA
+    REPO --> DB
+    JDBC --> DB
+    TENANTS_DB --> SEC
+    COB_JOB --> PARTITIONER
+    PARTITIONER --> STEP_PROC
+    STEP_PROC --> BIZ_STEP
+    BIZ_STEP --> REPO
+```
+
+---
+
+## Request Flow: HTTP → Database (Detailed)
+
+This is the canonical path for every write request (e.g., `POST /fineract-provider/api/v1/loans`).
+
+### Step 1 — TLS + Tomcat
+
+Embedded Tomcat accepts the connection on port `8443` (env: `FINERACT_SERVER_PORT`). SSL is handled before any servlet filter runs. `server.forward-headers-strategy=framework` is set in `application.properties`, so `X-Forwarded-*` headers are handled by Spring.
+
+### Step 2 — Spring Security Filter Chain (`SecurityConfig.java`)
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`
+
+The `SecurityFilterChain` bean is built with `HttpSecurity`. Filters in order:
+
+| Filter Class | Package | Purpose |
+|---|---|---|
+| `TenantAwareBasicAuthenticationFilter` | `fineract-security/.../security/filter/` | Extracts `Authorization: Basic` + `Fineract-Platform-TenantId` header; resolves `FineractPlatformTenant`; stores in `ThreadLocalContextUtil` |
+| `TwoFactorAuthenticationFilter` | `fineract-provider/.../security/filter/` | Checks TOTP token when `fineract.security.2fa.enabled=true` |
+| `CorrelationHeaderFilter` | `fineract-core/.../core/filters/` | Populates MDC with `X-Correlation-ID` |
+| `CallerIpTrackingFilter` | `fineract-core/.../core/filters/` | Tracks client IP for audit (when `fineract.ip-tracking.enabled=true`) |
+| `FineractInstanceModeApiFilter` | `fineract-core/.../instancemode/filter/` | Rejects requests incompatible with current instance mode (read/write/batch flags) |
+| `LoanCOBApiFilter` | `fineract-core/.../jobs/filter/` | Blocks loan write ops when account is locked by COB; redirects to inline COB if needed |
+| `IdempotencyStoreFilter` | `fineract-core/.../core/filters/` | Looks up idempotency key; returns cached result if command already processed |
+| `RequestResponseFilter` | `fineract-core/.../core/filters/` | Logs request/response |
+
+Session policy is `STATELESS` (JWT / Basic only). Method security is enabled via `@EnableMethodSecurity` on `SecurityConfig`.
+
+**TenantAwareBasicAuthenticationFilter** resolves the tenant from `Fineract-Platform-TenantId` header, calls `AuthTenantDetailsService.loadTenantById()` (`fineract-security/.../service/AuthTenantDetailsService.java`), and stores the tenant in `ThreadLocal` via `ThreadLocalContextUtil.setTenant()`. All downstream JPA/JDBC calls use this thread-local to route to the correct per-tenant datasource via `JdbcTemplateFactory` (`fineract-core/.../service/JdbcTemplateFactory.java`).
+
+### Step 3 — Jersey Dispatch (`JerseyConfig.java`)
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/jersey/JerseyConfig.java`
+
+`JerseyConfig extends ResourceConfig` registers at `@ApplicationPath("/api")`. In `@PostConstruct setup()`, it scans the Spring `ApplicationContext` for all beans annotated `@Path` and `@Provider` and registers them dynamically:
+
+```java
+appCtx.getBeansWithAnnotation(Path.class).values().forEach(this::register);
+appCtx.getBeansWithAnnotation(Provider.class).values().forEach(this::register);
+```
+
+This means every `*ApiResource.java` class annotated `@Path` is automatically registered without explicit listing.
+
+**JAX-RS resources** live in `fineract-provider/src/main/java/org/apache/fineract/*/` in subpackages named `api/`. There are **111** such `*ApiResource.java` files in `fineract-provider` alone.
+
+### Step 4 — `*ApiResource` → `PortfolioCommandSourceWritePlatformService`
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/commands/service/PortfolioCommandSourceWritePlatformService.java`
+
+API resources call `PortfolioCommandSourceWritePlatformServiceImpl.logCommandSource(CommandWrapper)`:
+
+1. `PlatformSecurityContext.authenticatedUser(wrapper)` verifies permission.
+2. JSON body is parsed into `JsonCommand` via `FromJsonHelper` (`fineract-core/.../core/serialization/FromJsonHelper.java`).
+3. `JsonCommand.from(...)` constructs the immutable `JsonCommand` object carrying the raw JSON, parsed `JsonElement`, entity name, resource IDs, and authenticated user context.
+4. `processAndLogCommandService.executeCommand(wrapper, command, isApprovedByChecker)` is called.
+
+### Step 5 — `SynchronousCommandProcessingService.executeCommand()`
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/commands/service/SynchronousCommandProcessingService.java`
+
+1. Resolves or creates a `CommandSource` JPA entity (audit trail record in `m_portfolio_command_source`).
+2. Checks idempotency key via `IdempotencyKeyResolver`.
+3. Resolves the handler from `CommandHandlerProvider.getHandler(entity, action)`.
+4. Calls `handler.processCommand(command)` → returns `CommandProcessingResult`.
+5. On success, marks `CommandSource` as `PROCESSED`.
+6. Emits a `HookEvent` via `ApplicationEventPublisher` for webhook delivery.
+7. Returns `CommandProcessingResult` which is serialized to JSON by the JAX-RS `@Provider`.
+
+Resilience4j `Retry` is applied around the handler invocation; configuration is assembled by `RetryConfigurationAssembler` (`fineract-core/.../commands/configuration/RetryConfigurationAssembler.java`).
+
+### Step 6 — `CommandHandlerProvider.getHandler(entity, action)`
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/commands/provider/CommandHandlerProvider.java`
+
+At startup, `initializeHandlerRegistry()` scans all Spring beans with the `@CommandType(entity=..., action=...)` annotation and registers them in a `HashMap<String, String>` keyed by `"ENTITY_ACTION"`. At runtime, it calls `applicationContext.getBean(beanName)` to retrieve the `NewCommandSourceHandler` implementation.
+
+### Step 7 — `NewCommandSourceHandler.processCommand(JsonCommand)`
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/commands/handler/NewCommandSourceHandler.java`
+
+Domain-specific handler (e.g., `LoanApplicationApprovalCommandHandler`) calls the relevant write service, which calls JPA repositories via `EntityManager` or `Spring Data` repositories.
+
+### Step 8 — JPA Repository → Database
+
+All JPA entities extend `AbstractPersistableCustom<Long>` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/AbstractPersistableCustom.java`). The `EntityManagerFactory` is tenant-aware via a custom `DataSource` proxy that reads the current tenant from `ThreadLocalContextUtil` and switches the HikariCP pool accordingly.
+
+---
+
+## Modern Command Bus (`fineract-command` module)
+
+In parallel with the legacy `org.apache.fineract.commands.*` path, the `fineract-command` module provides a new, type-safe command bus:
+
+| Class | File | Role |
+|---|---|---|
+| `Command<T>` | `fineract-command/.../core/Command.java` | Generic typed command DTO carrying `payload`, `commandId`, `idempotencyKey`, timestamps, usernames |
+| `CommandHandler<REQ,RES>` | `fineract-command/.../core/CommandHandler.java` | Interface; `handle(Command<REQ>)` returns `RES`; `matches()` uses `TypeToken` reflection |
+| `CommandDispatcher` | `fineract-command/.../core/CommandDispatcher.java` | `dispatch(Command<REQ>)` returns `Supplier<RES>` |
+| `SynchronousCommandDispatcher` | `fineract-command/.../implementation/SynchronousCommandDispatcher.java` | Default impl; runs `hookManager.before → handlerManager.handle → hookManager.after` |
+| `CommandHandlerManager` | `fineract-command/.../core/CommandHandlerManager.java` | Resolves handler by command payload type |
+| `CommandHookManager` | `fineract-command/.../core/CommandHookManager.java` | Manages pre/post/error hooks |
+| `CommandAutoConfiguration` | `fineract-command/.../starter/CommandAutoConfiguration.java` | `@AutoConfiguration` entry point via `AutoConfiguration.imports` |
+| `AsyncCommandAutoConfiguration` | `fineract-command-async/.../AsyncCommandAutoConfiguration.java` | Replaces dispatcher with async impl |
+| `AuditCommandAutoConfiguration` | `fineract-command-audit/.../AuditCommandAutoConfiguration.java` | Adds audit hooks |
+| `JdbcCommandAutoConfiguration` | `fineract-command-jdbc/.../JdbcCommandAutoConfiguration.java` | JDBC-backed `CommandStore` |
+| `DisruptorCommandAutoConfiguration` | `fineract-command-disruptor/.../DisruptorCommandAutoConfiguration.java` | LMAX Disruptor-backed async dispatcher |
+
+---
+
+## Layer Breakdown
+
+### 1. API Layer
+
+All JAX-RS resources annotated `@Path`, `@Produces(MediaType.APPLICATION_JSON)` in `fineract-provider` packages ending in `/api/`. They accept request JSON, build a `CommandWrapper` via `CommandWrapperBuilder` (`fineract-core/.../commands/service/CommandWrapperBuilder.java`), and call `PortfolioCommandSourceWritePlatformService.logCommandSource()` for writes, or a `*ReadPlatformService` for reads (reads bypass the command bus entirely).
+
+### 2. Command Bus (Legacy)
+
+`PortfolioCommandSourceWritePlatformService` → `SynchronousCommandProcessingService` → `CommandHandlerProvider` → `NewCommandSourceHandler`.
+
+Commands are tagged with `@CommandType(entity="CLIENT", action="CREATE")` on the handler class. The `CommandSource` JPA entity persists every command to `m_portfolio_command_source` for audit and maker-checker workflows.
+
+### 3. Domain Services
+
+`@Service` classes with method-level `@Transactional`. The naming convention is `*WritePlatformServiceImpl` for commands and `*ReadPlatformServiceImpl` (or `*ReadService`) for queries. Domain services in `fineract-loan`, `fineract-savings`, `fineract-accounting`, etc. are Spring beans loaded via `@ComponentScan("org.apache.fineract.**")` in `FineractWebApplicationConfiguration`.
+
+### 4. Repositories
+
+Two patterns coexist:
+
+- **Spring Data JPA:** interfaces extending `JpaRepository<T, Long>` for entity-centric CRUD (e.g., `CommandSourceRepository`, `AccountLockRepository`).
+- **`JdbcTemplate`/`NamedParameterJdbcTemplate`:** used in `*ReadPlatformServiceImpl` for complex read queries. Obtained via `JdbcTemplateFactory` (`fineract-core/.../service/JdbcTemplateFactory.java`) which creates a `JdbcTemplate` bound to the current tenant's datasource.
+
+### 5. COB Engine (`fineract-cob`)
+
+The Close of Business engine is a **Spring Batch** partitioned job:
+
+| Class | Role |
+|---|---|
+| `COBBusinessStep<T>` | SPI interface — all loan business steps implement this |
+| `CommonPartitioner` | Abstract Spring Batch `Partitioner`; splits loan IDs into `COBPartition` chunks |
+| `LoanCOBPartitioner` | Concrete partitioner for loans; extends `CommonPartitioner` |
+| `AbstractLoanItemProcessor` | Spring Batch `ItemProcessor`; iterates `COBBusinessStep` impls in configured order |
+| `AbstractLoanItemReader` | Reads locked loan IDs from DB for a given partition |
+| `AbstractLoanItemWriter` | Writes processed loan state back |
+| `AccountLock` / `AccountLockRepository` | JPA entity/repo for pessimistic COB locking per account |
+| `LoanCOBManagerConfiguration` | Spring `@Configuration` for manager node only (`@Conditional(BatchManagerCondition.class)`) |
+| `BatchManagerCondition` | Evaluates `fineract.mode.batch-manager-enabled` |
+| `BatchWorkerCondition` | Evaluates `fineract.mode.batch-worker-enabled` |
+
+**COB Business Steps in `fineract-provider`** (all implement `COBBusinessStep<Loan>`):
+
+| Step Class | Package |
+|---|---|
+| `AccrualActivityPostingBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `AddPeriodicAccrualEntriesBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `ApplyChargeToOverdueLoansBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `BuyDownFeeAmortizationBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `CapitalizedIncomeAmortizationBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `CheckDueInstallmentsBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `CheckLoanRepaymentDueBusinessStep` | `fineract-provider/.../cob/loan/` |
+| `CheckLoanRepaymentOverdueBusinessStep` | `fineract-provider/.../cob/loan/` |
+
+### 6. Event Bus
+
+**Internal events** use Spring's `ApplicationEventPublisher` / `@EventListener` via `SimpleApplicationEventMulticaster` backed by `fineractEventExecutor` thread pool (defined in `SpringConfig.java`).
+
+**Domain events** use `BusinessEventNotifierService` (`fineract-core/.../event/business/service/BusinessEventNotifierService.java`):
+- `notifyPreBusinessEvent(BusinessEvent<?>)` — fires before transaction commits
+- `notifyPostBusinessEvent(BusinessEvent<?>)` — fires after transaction commits
+- `addPreBusinessEventListener()` / `addPostBusinessEventListener()` — register typed listeners
+
+**External events** are emitted to JMS or Kafka when `fineract.remote-job-message-handler.jms.enabled=true` or Kafka is configured. `BusinessEvent` subclasses are serialized to **Apache Avro** schemas defined in `fineract-avro-schemas`. The condition classes `EnableExternalEventQueueCondition` and `EnableExternalEventTopicCondition` (`fineract-core/.../event/external/config/`) guard the external event beans.
+
+### 7. Data Layer
+
+| Component | File | Role |
+|---|---|---|
+| `HikariCpConfig` | `fineract-provider/.../config/HikariCpConfig.java` | Creates `fineract_tenants` master HikariCP pool |
+| `JdbcConfig` | `fineract-provider/.../config/JdbcConfig.java` | Registers `JdbcTemplate` bean |
+| `JdbcTemplateFactory` | `fineract-core/.../service/JdbcTemplateFactory.java` | Returns per-tenant `NamedParameterJdbcTemplate` |
+| `ThreadLocalContextUtil` | `fineract-core/.../service/ThreadLocalContextUtil.java` | Stores `FineractPlatformTenant` per-thread |
+| `FineractPlatformTenant` | `fineract-core/.../domain/FineractPlatformTenant.java` | Tenant metadata including JDBC URL, schema |
+| Liquibase migration | `fineract-core/.../service/migration/` | Applies changesets per tenant via `TenantDataSourceFactory` |
+
+---
+
+## Key Design Patterns
+
+### CQRS (Command Query Responsibility Segregation)
+
+Write operations go through `PortfolioCommandSourceWritePlatformService` → `CommandHandlerProvider` → `NewCommandSourceHandler`. Read operations call `*ReadPlatformService` directly from the API resource, using `JdbcTemplate` SQL queries (not JPA). This is explicit — there is no shared repository interface for reads and writes.
+
+### Strategy — Transaction Processors
+
+`LoanRepaymentScheduleTransactionProcessor` (`fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/transactionprocessor/LoanRepaymentScheduleTransactionProcessor.java`) defines the strategy interface for how loan repayments are applied to schedules. Multiple implementations (e.g., `EarlyRepaymentStrategy`, `CumulativeStrategy`) are registered and selected per loan product configuration.
+
+### Template Method — Schedule Generators
+
+`AbstractCumulativeLoanScheduleGenerator` (`fineract-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/loanschedule/domain/AbstractCumulativeLoanScheduleGenerator.java`) defines the template for computing loan schedules. Concrete subclasses:
+- `CumulativeDecliningBalanceInterestLoanScheduleGenerator`
+- `CumulativeFlatInterestLoanScheduleGenerator`
+- `ProgressiveLoanScheduleGenerator` (in `fineract-progressive-loan`)
+
+### SPI — Report Services
+
+`ReportingProcessService` (`fineract-report/src/main/java/org/apache/fineract/infrastructure/report/service/ReportingProcessService.java`) is an SPI interface with `processRequest(reportName, queryParams)`. Implementations (e.g., Pentaho) are loaded as Spring beans and selected by report type.
+
+### Spring Batch Partitioning (Scatter-Gather)
+
+`CommonPartitioner` (`fineract-cob/src/main/java/org/apache/fineract/cob/common/CommonPartitioner.java`) is an abstract class that splits the full set of loan IDs into `COBPartition` chunks (step execution contexts). In a multi-node deployment, the Manager node runs the partitioner and publishes partition step executions to the message broker (JMS/Kafka). Worker nodes receive partitions and execute `AbstractLoanItemProcessor` independently.
+
+### Command Registry (Registry Pattern)
+
+`CommandHandlerProvider` (`fineract-core/.../commands/provider/CommandHandlerProvider.java`) builds a `HashMap<String, String>` of `"ENTITY_ACTION" → beanName` at startup by scanning all beans annotated `@CommandType`. This decouples handler registration from lookup — adding a new command handler requires only adding the `@CommandType` annotation and implementing `NewCommandSourceHandler`.
+
+---
+
+## Deployment Topology
+
+### Standalone JAR (Recommended)
+
+```
+./gradlew clean bootJar
+java -jar fineract-provider/build/libs/fineract-provider.jar
+```
+
+Embedded Tomcat starts on port `8443`. All four mode flags are enabled by default:
+
+```
+fineract.mode.read-enabled=true
+fineract.mode.write-enabled=true
+fineract.mode.batch-worker-enabled=true
+fineract.mode.batch-manager-enabled=true
+```
+
+### WAR Deployment
+
+```
+./gradlew :fineract-war:war
+```
+
+Deploy `fineract-war/build/libs/fineract-war.war` to Tomcat 10+. `ServerApplication extends SpringBootServletInitializer` provides the `configure(SpringApplicationBuilder)` hook for WAR mode.
+
+### Multi-Node Manager/Worker Separation
+
+For large deployments with millions of accounts, the COB job can be remote-partitioned:
+
+| Node Role | Flags | Description |
+|---|---|---|
+| **API + Manager** | `read-enabled=true`, `write-enabled=true`, `batch-manager-enabled=true`, `batch-worker-enabled=false` | Handles HTTP requests; partitions COB job and publishes partition messages |
+| **Worker** | `read-enabled=false`, `write-enabled=false`, `batch-manager-enabled=false`, `batch-worker-enabled=true` | Receives partition messages from broker; processes loan subsets |
+
+`FineractInstanceModeApiFilter` enforces mode flags at the HTTP level — a Worker node will return `HTTP 503` for any non-batch API endpoint. The filter exception list (from `FineractInstanceModeApiFilter.java`) allows `/v1/jobs`, `/v1/scheduler`, `/v1/loans/catch-up`, `/v1/instance-mode`, and `/v1/batches` regardless of mode.
+
+### Message Broker (ActiveMQ or Kafka)
+
+| Env Var | Default | Purpose |
+|---|---|---|
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED` | `false` | Enable JMS-based COB partitioning |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED` | `true` | Use in-process Spring events (single node) |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_URL` | — | e.g., `tcp://activemq:61616` |
+
+---
+
+## Module Dependency Graph
+
+```mermaid
+graph LR
+    CORE[fineract-core]
+    SEC[fineract-security]
+    VAL[fineract-validation]
+    CMD[fineract-command]
+    CMD_AUDIT[fineract-command-audit]
+    CMD_ASYNC[fineract-command-async]
+    CMD_JDBC[fineract-command-jdbc]
+    CMD_DISRUPTOR[fineract-command-disruptor]
+    COB[fineract-cob]
+    AVRO[fineract-avro-schemas]
+    TAX[fineract-tax]
+    RATES[fineract-rates]
+    CHARGE[fineract-charge]
+    ACCT[fineract-accounting]
+    LOAN[fineract-loan]
+    SAVINGS[fineract-savings]
+    INVESTOR[fineract-investor]
+    PROG_LOAN[fineract-progressive-loan]
+    LOAN_ORIG[fineract-loan-origination]
+    WC_LOAN[fineract-working-capital-loan]
+    BRANCH[fineract-branch]
+    PROVIDER[fineract-provider]
+
+    SEC --> CORE
+    VAL --> CORE
+    CMD --> VAL
+    CMD_AUDIT --> CMD
+    CMD_ASYNC --> CMD
+    CMD_JDBC --> CMD
+    CMD_DISRUPTOR --> CMD
+    COB --> CORE
+    COB --> CMD
+    COB --> VAL
+    COB --> AVRO
+    TAX --> CORE
+    RATES --> CORE
+    CHARGE --> CORE
+    CHARGE --> TAX
+    ACCT --> CORE
+    ACCT --> CHARGE
+    ACCT --> AVRO
+    LOAN --> CORE
+    LOAN --> COB
+    LOAN --> ACCT
+    LOAN --> CHARGE
+    LOAN --> RATES
+    LOAN --> TAX
+    SAVINGS --> CORE
+    SAVINGS --> COB
+    SAVINGS --> ACCT
+    SAVINGS --> CHARGE
+    SAVINGS --> RATES
+    SAVINGS --> TAX
+    INVESTOR --> CORE
+    INVESTOR --> COB
+    INVESTOR --> ACCT
+    INVESTOR --> CHARGE
+    INVESTOR --> LOAN
+    INVESTOR --> AVRO
+    PROG_LOAN --> CORE
+    PROG_LOAN --> ACCT
+    PROG_LOAN --> CHARGE
+    PROG_LOAN --> LOAN
+    PROG_LOAN --> AVRO
+    LOAN_ORIG --> CORE
+    LOAN_ORIG --> LOAN
+    LOAN_ORIG --> AVRO
+    WC_LOAN --> CORE
+    WC_LOAN --> CHARGE
+    WC_LOAN --> LOAN
+    WC_LOAN --> ACCT
+    WC_LOAN --> COB
+    WC_LOAN --> AVRO
+    BRANCH --> CORE
+    BRANCH --> ACCT
+    PROVIDER --> CORE
+```
+
+---
+
+## Gotchas & Invariants
+
+<Warning>
+**`FineractWebApplicationConfiguration` must remain abstract.** Making it concrete causes test context failures. The comment in the source says "The class needs to be abstract for some reason, otherwise the tests start to fail."
+</Warning>
+
+<Warning>
+**`test` Spring profile must not be used in production.** It sets `spring.main.web-application-type=none` (from `application-test.properties`), which disables the web server. It also enables relaxed security defaults. The `docker-compose.yml` explicitly enables `test` profile — this is development-only.
+</Warning>
+
+<Note>
+**Tenant routing is thread-local.** `ThreadLocalContextUtil.setTenant()` sets the tenant for the current thread. Async operations (`@Async`, Spring Integration, Spring Batch) must explicitly propagate the tenant context. The `DelegatingSecurityContextAsyncTaskExecutor` in `SpringConfig.java` handles `SecurityContext` propagation but not tenant propagation — custom async code must call `ThreadLocalContextUtil.setTenant()` manually.
+</Note>
+
+<Note>
+**JPA autoconfiguration is fully excluded.** `HibernateJpaAutoConfiguration`, `DataSourceAutoConfiguration`, and `DataSourceTransactionManagerAutoConfiguration` are all excluded in `FineractWebApplicationConfiguration`. The JPA stack is manually configured in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/jpa/`. Modifying persistence configuration requires changing files in that package, not Boot autoconfiguration.
+</Note>
+
+<Note>
+**`CommandSource` is always persisted.** Every write operation creates a `CommandSource` row in `m_portfolio_command_source`, even when maker-checker is not enabled. This table grows unboundedly; the `PurgeProcessedCommandsTasklet` (`fineract-core/.../commands/jobs/PurgeProcessedCommandsTasklet.java`) is a scheduled job that purges old records.
+</Note>
+
+<Tip>
+**Adding a new command handler:** Create a class implementing `NewCommandSourceHandler`, annotate it `@Component @CommandType(entity="YOURENTITY", action="YOURACTION")`, implement `processCommand(JsonCommand)`. `CommandHandlerProvider` will auto-register it at startup. No XML or factory wiring is needed.
+</Tip>
+
+<Tip>
+**Adding a new COB business step:** Implement `COBBusinessStep<Loan>` (in `fineract-cob`), add it as a `@Component`, then register the step order in the `m_batch_business_step` table (via Liquibase or API `PUT /v1/jobs/{jobName}/steps`).
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="Introduction" href="/overview/introduction">
+    Entry point, Spring profiles, server configuration, FineractProperties
+  </Card>
+  <Card title="Module Map" href="/overview/module-map">
+    All Gradle subprojects with file counts, purposes, and dependency graph
+  </Card>
+</CardGroup>

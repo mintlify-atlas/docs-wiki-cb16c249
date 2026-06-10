@@ -1,20 +1,178 @@
 ---
-title: "Introduction"
-description: "Welcome to your project"
+title: "Apache Fineract: Core Banking Platform — Engineering Wiki"
+sidebarTitle: "Home"
+description: "Internal engineering reference for Apache Fineract — a multi-tenant, REST API-driven core banking platform for loans, savings, accounting, and microfinance."
 ---
 
-Write a short description of your product here. What it does, who it's for, and what they can accomplish with it.
+Apache Fineract is an open-source, multi-tenant core banking engine deployed as a Spring Boot application exposing a JAX-RS/OpenAPI REST API. It manages the full financial product lifecycle — loan origination through Close of Business (COB) batch processing, savings and deposit accounts, double-entry accounting, and external event streaming — across isolated per-tenant database schemas. This wiki is an internal engineering reference: every page maps to real source code under `/home/daytona/repos/apache/fineract/`.
 
-<Tip>
-  Ready to make this your own? Start by editing this page. Update your `docs.json` file to customize your site. Then fill out the [Quickstart](/quickstart) page.
-</Tip>
+## Architecture Overview
 
-<Card title="Quickstart" icon="rocket" href="/quickstart">
-  This card links to the quickstart page in your project.
-</Card>
-<Card title="Components" icon="puzzle-piece" href="https://mintlify.com/docs/components">
-  Add cards, callouts, steps, tabs, and more to design and structure your pages.
-</Card>
-<Card title="Settings" icon="gear" href="https://mintlify.com/docs/organize/settings">
-  Set your site name, branding, and navigation in the `docs.json` file.
-</Card>
+```mermaid
+graph TB
+    subgraph Clients["Client Layer"]
+        RC[REST Clients / UI]
+        SDK[Java SDK / Feign Client]
+    end
+
+    subgraph API["REST API Layer (fineract-provider)"]
+        JAX[JAX-RS ApiResource classes<br/>111 controllers]
+        BATCH[Batch API Resource]
+        SEC[Security Filter Chain<br/>TenantAwareBasicAuthFilter]
+    end
+
+    subgraph CMD["Command Bus (fineract-command)"]
+        DISP[CommandDispatcher]
+        HDLR[CommandHandlerManager]
+        HOOK[CommandHookManager]
+    end
+
+    subgraph DOMAIN["Domain Modules"]
+        LOAN[fineract-loan<br/>679 files]
+        SAV[fineract-savings<br/>168 files]
+        ACC[fineract-accounting<br/>147 files]
+        PROG[fineract-progressive-loan<br/>81 files]
+        WCL[fineract-working-capital-loan<br/>270 files]
+        INV[fineract-investor<br/>99 files]
+    end
+
+    subgraph CORE["Core Infrastructure (fineract-core)"]
+        SERIAL[Serialization / JsonCommand]
+        EVENTS[Business Event Bus]
+        TENANT[ThreadLocalContextUtil / Tenant]
+        DB[RoutingDataSource]
+    end
+
+    subgraph COB["COB Pipeline (fineract-cob)"]
+        PART[LoanCOBPartitioner]
+        STEPS[COBBusinessStep implementations]
+        LOCK[AccountLockService]
+    end
+
+    subgraph JOBS["Background Jobs"]
+        SCHED[Spring Batch Scheduler]
+        MSG[JMS / Kafka / Spring Events]
+    end
+
+    subgraph EVTBUS["External Events"]
+        AVRO[Avro Schemas<br/>84 .avsc files]
+        PROD[ExternalEventProducer]
+    end
+
+    subgraph DATA["Data Layer"]
+        PG[(PostgreSQL)]
+        MY[(MySQL / MariaDB)]
+        LIQ[Liquibase Migrations<br/>236 changesets]
+    end
+
+    RC --> SEC
+    SDK --> SEC
+    SEC --> JAX
+    SEC --> BATCH
+    JAX --> CMD
+    CMD --> DISP
+    DISP --> HOOK
+    HOOK --> HDLR
+    HDLR --> DOMAIN
+    DOMAIN --> CORE
+    CORE --> EVENTS
+    EVENTS --> EVTBUS
+    EVTBUS --> PROD
+    PROD --> MSG
+    CORE --> DB
+    DB --> DATA
+    LIQ --> DATA
+    COB --> DOMAIN
+    SCHED --> COB
+    LOCK --> COB
+```
+
+## Repository Map
+
+| Directory | Contents | Wiki Page |
+|-----------|----------|-----------|
+| `fineract-provider/` | Main runtime assembly — 2,448 Java files: all concrete `@Service`, `@Repository`, API resource classes, security config, COB engine | [REST API Layer](/api/api-overview) |
+| `fineract-core/` | Shared kernel — 788 files: `JsonCommand`, `CommandWrapper`, `FromJsonHelper`, `FineractProperties`, `ThreadLocalContextUtil`, exception hierarchy, business event bus, DB routing | [Core Infrastructure](/core/fineract-core) |
+| `fineract-command/` | Generic CQRS command bus — `CommandDispatcher`, `CommandHandler`, `CommandHookManager`, sync/async/disruptor implementations | [Command Bus](/core/command-bus) |
+| `fineract-security/` | Auth module — Basic Auth, 2FA OTP, OAuth2/OIDC, `TenantAwareBasicAuthenticationFilter`, JWT converters | [Authentication](/security/authentication) |
+| `fineract-loan/` | Loan domain — 679 files: `Loan`, `LoanTransaction`, `LoanProduct`, schedule generators, repayment processors, delinquency | [Loan Domain](/loans/loan-domain) |
+| `fineract-progressive-loan/` | Progressive (EMI) loan variant — `ProgressiveEMICalculator`, `AdvancedPaymentScheduleTransactionProcessor`, buy-down fees, capitalized income | [Progressive Loan](/loans/progressive-loan) |
+| `fineract-savings/` | Savings and deposit accounts — 168 files: `SavingsAccount`, `SavingsProduct`, `FixedDepositProduct`, `RecurringDepositProduct`, interest rate charts | [Savings Accounts](/savings/savings-accounts) |
+| `fineract-accounting/` | Double-entry accounting — 147 files: Chart of Accounts, `JournalEntry`, `GLClosure`, `TrialBalance`, provisioning, accruals | [Journal Entries](/accounting/journal-entries) |
+| `fineract-cob/` | Close of Business Spring Batch engine — 66 files: `COBBusinessStep`, `LoanCOBPartitioner`, account locking | [COB Overview](/cob/cob-overview) |
+| `fineract-investor/` | External asset owner / loan transfers — 99 files: `ExternalAssetOwnerTransfer`, `LoanAccountOwnerTransferBusinessStep` | [Investor Transfers](/domains/investor-transfers) |
+| `fineract-working-capital-loan/` | Working Capital Loan module — 270 files: full COB pipeline, breach/near-breach detection, product rules | [Working Capital Loan](/domains/working-capital-loan) |
+| `fineract-charge/` | Charge definitions — `Charge`, `ChargeAppliesTo`, `ChargeCalculationType`, CRUD handlers | [Charges & Tax](/domains/charges-and-tax) |
+| `fineract-tax/` | Tax components and groups — `TaxComponent`, `TaxGroup`, `ChargeTaxApplicationService` | [Charges & Tax](/domains/charges-and-tax) |
+| `fineract-rates/` | Floating interest rates — `FloatingRate`, `FloatingRatePeriod`, period-based rate resolution | [Charges & Tax](/domains/charges-and-tax) |
+| `fineract-branch/` | Branch teller cash management — 52 files: `Teller`, `Cashier`, `CashierTransaction` | [Branch Teller](/domains/branch-teller) |
+| `fineract-document/` | Document & image management + content store pipeline — 85 files: S3/filesystem backends, MIME policies | [Document Management](/documents/document-management) |
+| `fineract-validation/` | Bean Validation constraints — `@DateFormat`, `@EnumValue`, `@LocalDate`, `@Locale` | [Core Infrastructure](/core/fineract-core) |
+| `fineract-avro-schemas/` | Avro event schema definitions — 84 `.avsc` files across 14 domain groups | [Avro Schemas](/events/avro-schemas) |
+| `fineract-report/` | Reporting SPI — `ReportingProcessService`, `ReportingProcessServiceProvider`, `@ReportService` annotation | [Reporting](/domains/reporting) |
+| `fineract-mix/` | MIX Market XBRL reporting — `MixReportXBRLBuilder`, taxonomy mapping, GL→XBRL bridge | [Reporting](/domains/reporting) |
+| `fineract-client/` | OpenAPI-generated Java client (OkHttp/Retrofit) — `FineractClient` builder | [Java Client](/clients/java-client) |
+| `fineract-client-feign/` | OpenAPI-generated Feign client — `FineractFeignClient`, connection pooling | [Feign Client](/clients/feign-client) |
+| `fineract-loan-origination/` | Loan originator tracking + event enrichment — 45 files | [Loan Origination](/loans/loan-origination) |
+| `fineract-db/` | Seed SQL scripts, demo DB backups, multi-tenant tenant-store migrations | [Multi-Tenant Schema](/database/multi-tenant-schema) |
+| `fineract-provider/src/main/resources/db/changelog/` | Liquibase changelogs — 236 tenant changesets + tenant-store changesets | [Liquibase Migrations](/database/liquibase-migrations) |
+| `integration-tests/` | 487-file full-stack integration test suite covering all domain areas | [Build System](/deployment/build-system) |
+| `custom/` | Reference custom extension (Acme) — COB steps, Spring Boot autoconfiguration, Liquibase changelogs | [Custom Extensions](/deployment/custom-extensions) |
+| `docker/` | Tomcat `server.xml` for WAR deployment | [Docker Compose](/deployment/docker-compose) |
+| `config/docker/` | Composable `.env` files (20 files) + `compose/*.yml` service definitions | [Docker Compose](/deployment/docker-compose) |
+| `kubernetes/` | K8s Deployment YAMLs, ConfigMaps, startup/shutdown scripts | [Kubernetes](/deployment/kubernetes) |
+
+## Subsystem Map
+
+<CardGroup cols={2}>
+  <Card title="Core Infrastructure" icon="microchip" href="/core/fineract-core">
+    Shared kernel: JSON serialization, exception hierarchy, business event bus, DB routing, thread-local tenant context.
+  </Card>
+  <Card title="Command Bus" icon="arrows-split-up-and-left" href="/core/command-bus">
+    CQRS command dispatcher with synchronous, async, and LMAX Disruptor implementations plus before/after/error hook chains.
+  </Card>
+  <Card title="Security" icon="shield-halved" href="/security/authentication">
+    Multi-tenant Basic Auth filter, 2FA OTP, OAuth2/OIDC federation, and Spring Security method-level authorization.
+  </Card>
+  <Card title="REST API Layer" icon="code" href="/api/api-overview">
+    111 JAX-RS `ApiResource` controllers, OpenAPI annotations, filter chain, idempotency key handling, and batch API.
+  </Card>
+  <Card title="Loan Engine" icon="money-bill-wave" href="/loans/loan-domain">
+    Full loan lifecycle: origination, disbursement, repayment schedule, transaction processing strategies, delinquency tagging.
+  </Card>
+  <Card title="Progressive Loan" icon="chart-line" href="/loans/progressive-loan">
+    EMI-based loan variant with `ProgressiveEMICalculator`, `AdvancedPaymentScheduleTransactionProcessor`, buy-down fees.
+  </Card>
+  <Card title="Savings & Deposits" icon="piggy-bank" href="/savings/savings-accounts">
+    Savings accounts, fixed deposits, recurring deposits, on-hold transactions, interest calculation, and GSIM group monitoring.
+  </Card>
+  <Card title="Accounting" icon="book" href="/accounting/journal-entries">
+    Double-entry GL: Chart of Accounts, journal entries, period closures, trial balance, accruals, and provisioning entries.
+  </Card>
+  <Card title="Close of Business" icon="clock" href="/cob/cob-overview">
+    Spring Batch COB pipeline: partitioned item processing, account locking, inline and async execution modes.
+  </Card>
+  <Card title="External Events" icon="satellite-dish" href="/events/external-events">
+    Business event → Avro serialization → JMS/Kafka external event stream; 84 versioned Avro schemas.
+  </Card>
+  <Card title="Investor Transfers" icon="handshake" href="/domains/investor-transfers">
+    External asset owner module: loan sale/transfer marketplace, accounting entries, COB integration.
+  </Card>
+  <Card title="Configuration" icon="gear" href="/config/fineract-properties">
+    150+ `FINERACT_*` environment variables bound to `FineractProperties` typed configuration object.
+  </Card>
+</CardGroup>
+
+## Where to Start
+
+**Entry point:** `fineract-provider/src/main/java/org/apache/fineract/ServerApplication.java` — Spring Boot main class and root configuration.
+
+**Architecture page:** [System Architecture](/overview/architecture) — component diagram, module dependency graph, and request flow trace.
+
+**Most important files to understand first:**
+- `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java` — all 150+ configuration properties
+- `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/JsonCommand.java` — the universal command envelope passed through the entire write path
+- `fineract-command/src/main/java/org/apache/fineract/command/core/CommandDispatcher.java` — CQRS dispatch interface
+- `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/ThreadLocalContextUtil.java` — multi-tenant context carrier
+- `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` — full security filter chain definition
+- `fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStep.java` — COB pipeline plug-in interface

@@ -1,0 +1,320 @@
+---
+title: "Chart of Accounts: GL Accounts, Closures & Rules"
+sidebarTitle: "Chart of Accounts"
+description: "Deep reference for GLAccount entity, GLAccountType/GLAccountUsage enums, hierarchy, closures, financial activity accounts, accounting rules, and trial balance mechanics in Apache Fineract."
+---
+
+The Chart of Accounts (COA) is the backbone of every double-entry operation in Fineract. Every automated journal entry, every provisioning debit/credit, and every product-to-GL mapping resolves down to a row in `acc_gl_account`. This page covers the full lifecycle — creating accounts, grouping them into a hierarchy, locking periods via closures, mapping platform-level financial activities to specific GL heads, and defining accounting rules for simplified manual entry.
+
+---
+
+## Responsibility
+
+The `fineract-accounting` module owns the COA subsystem entirely. The `fineract-core` module hosts the shared `GLAccount` JPA entity and its supporting enums so that non-accounting modules (e.g. loan, savings) can reference GL accounts without pulling in the full accounting module.
+
+---
+
+## File Inventory
+
+| File | Module | Purpose |
+|---|---|---|
+| `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccount.java` | fineract-core | JPA entity; `acc_gl_account` table |
+| `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccountType.java` | fineract-core | Enum: ASSET/LIABILITY/EQUITY/INCOME/EXPENSE |
+| `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccountUsage.java` | fineract-core | Enum: DETAIL/HEADER |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/api/GLAccountsApiResource.java` | fineract-accounting | JAX-RS resource: `/v1/glaccounts` |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/service/GLAccountReadPlatformService.java` | fineract-accounting | Read service interface |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/service/GLAccountReadPlatformServiceImpl.java` | fineract-accounting | JDBC read implementation |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/service/GLAccountWritePlatformService.java` | fineract-accounting | Write service interface |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/service/GLAccountWritePlatformServiceJpaRepositoryImpl.java` | fineract-accounting | JPA write implementation |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/domain/TrialBalance.java` | fineract-accounting | `m_trial_balance` entity |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/domain/TrialBalanceRepository.java` | fineract-accounting | Spring Data repository for trial balance |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/jobs/updatetrialbalancedetails/UpdateTrialBalanceDetailsTasklet.java` | fineract-accounting | Batch job tasklet that backfills `m_trial_balance` |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/financialactivityaccount/domain/FinancialActivityAccount.java` | fineract-accounting | `acc_gl_financial_activity_account` entity |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/financialactivityaccount/api/FinancialActivityAccountsApiResource.java` | fineract-accounting | `/v1/financialactivityaccounts` endpoints |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/common/AccountingDropdownReadPlatformService.java` | fineract-accounting | Dropdown list service interface |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/closure/domain/GLClosure.java` | fineract-accounting | `acc_gl_closure` entity |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/closure/api/GLClosuresApiResource.java` | fineract-accounting | `/v1/glclosures` endpoints |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/rule/domain/AccountingRule.java` | fineract-accounting | `acc_accounting_rule` entity |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/rule/api/AccountingRuleApiResource.java` | fineract-accounting | `/v1/accountingrules` endpoints |
+
+---
+
+## Key Abstraction: `GLAccount` Entity
+
+**Table:** `acc_gl_account`  
+**File:** `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccount.java`  
+**Unique constraint:** `gl_code` (column `acc_gl_code`)
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `id` | (inherited) | `Long` | PK, from `AbstractPersistableCustom` |
+| `parent_id` | `parent` | `GLAccount` (FK) | `null` for root accounts |
+| `hierarchy` | `hierarchy` | `String` | Dot-notation path, e.g. `.1.3.7.` |
+| `name` | `name` | `String` | Max 45 chars |
+| `gl_code` | `glCode` | `String` | Max 100 chars; globally unique |
+| `disabled` | `disabled` | `boolean` | Soft-disable; prevents new journal entries |
+| `manual_journal_entries_allowed` | `manualEntriesAllowed` | `boolean` | Default `true` |
+| `classification_enum` | `type` | `Integer` | FK into `GLAccountType` ordinals |
+| `account_usage` | `usage` | `Integer` | FK into `GLAccountUsage` ordinals |
+| `description` | `description` | `String` | Max 500 chars |
+| `tag_id` | `tagId` | `CodeValue` (FK) | Optional; references `m_code_value` |
+
+`GLAccount` also carries a bidirectional `@OneToMany(fetch = LAZY)` on `children` (all immediate children sharing the same `parent_id`). The hierarchy string is auto-computed via `generateHierarchy()` by concatenating the parent hierarchy with the new account's ID.
+
+```java
+// GLAccount.generateHierarchy()
+if (this.parent != null) {
+    this.hierarchy = this.parent.hierarchyOf(getId());
+} else {
+    this.hierarchy = ".";
+}
+```
+
+---
+
+## `GLAccountType` Enum
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccountType.java`
+
+| Enum Constant | `value` | i18n Code |
+|---|---|---|
+| `ASSET` | 1 | `accountType.asset` |
+| `LIABILITY` | 2 | `accountType.liability` |
+| `EQUITY` | 3 | `accountType.equity` |
+| `INCOME` | 4 | `accountType.income` |
+| `EXPENSE` | 5 | `accountType.expense` |
+
+Key methods: `fromInt(Integer)`, `fromString(String)`, `isAssetType()`, `isLiabilityType()`, `isExpenseType()`, etc. These are used throughout the write path to validate that a GL account linked to a product mapping or provisioning rule has the correct classification (e.g., provisioning liability accounts must be `LIABILITY`, expense accounts must be `EXPENSE`).
+
+---
+
+## `GLAccountUsage` Enum
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/accounting/glaccount/domain/GLAccountUsage.java`
+
+| Enum Constant | `value` | Code |
+|---|---|---|
+| `DETAIL` | 1 | `accountUsage.detail` |
+| `HEADER` | 2 | `accountUsage.header` |
+
+Only `DETAIL` accounts accept journal entries. `HEADER` accounts aggregate children for display purposes; writing a journal entry to a `HEADER` account throws `GLAccountInvalidUsageException`.
+
+---
+
+## Account Hierarchy
+
+Parent-child relationships are stored via `parent_id` on `acc_gl_account`. The `hierarchy` column stores the full materialized path (e.g., `.` for a root, `.1.` for a child of root account 1). This allows efficient subtree queries without recursive CTEs.
+
+`GLAccountWritePlatformServiceJpaRepositoryImpl` enforces:
+- A parent must itself be a `HEADER` account.
+- A parent must be of the same `type` as the child. Mismatches throw `GLAccountInvalidParentException`.
+- Changing the `type` of an account that has children is blocked by `GLAccountInvalidUpdateException`.
+
+---
+
+## `GLAccountsApiResource` — `/v1/glaccounts`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/api/GLAccountsApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/glaccounts/template` | Retrieves template with dropdown options (type, usage, header options per type, tag options). Optional `type` query param (1–5) filters header options. |
+| `GET` | `/v1/glaccounts` | Lists all GL accounts. Query params: `type`, `searchParam`, `usage`, `manualEntriesAllowed`, `disabled`, `fetchRunningBalance`. |
+| `GET` | `/v1/glaccounts/{glAccountId}` | Retrieves a single account. Query params: `template=true`, `fetchRunningBalance=true`. |
+| `POST` | `/v1/glaccounts` | Creates a new GL account. Mandatory fields: `name`, `glCode`, `type`, `usage`, `manualEntriesAllowed`. Optional: `parentId`, `description`, `tagId`. |
+| `PUT` | `/v1/glaccounts/{glAccountId}` | Updates a GL account. Same fields as POST. |
+| `DELETE` | `/v1/glaccounts/{glAccountId}` | Deletes a GL account. Blocked if journal entries exist against the account. |
+| `GET` | `/v1/glaccounts/downloadtemplate` | Downloads Excel bulk-import template for chart of accounts. |
+| `POST` | `/v1/glaccounts/uploadtemplate` | Uploads filled Excel template for bulk account creation. |
+
+---
+
+## `GLAccountReadPlatformService` — Key Methods
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/service/GLAccountReadPlatformService.java`
+
+| Method | Description |
+|---|---|
+| `retrieveAllGLAccounts(Integer, String, Integer, Boolean, Boolean, JournalEntryAssociationParametersData)` | Paginated/filtered list. `JournalEntryAssociationParametersData` controls whether running balance is embedded. |
+| `retrieveGLAccountById(long, JournalEntryAssociationParametersData)` | Single account fetch; optionally includes running balance. |
+| `retrieveAllEnabledDetailGLAccounts()` | All non-disabled `DETAIL` accounts — used in template dropdowns. |
+| `retrieveAllEnabledDetailGLAccounts(GLAccountType)` | Same, filtered by account type. |
+| `retrieveAllEnabledHeaderGLAccounts(GLAccountType)` | All non-disabled `HEADER` accounts of a given type — used to populate parent dropdowns in the account creation UI. |
+| `retrieveNewGLAccountDetails(Integer)` | Template data for new account form, pre-filtered by type. |
+| `retrieveAccountsByTagId(Long, Integer)` | Returns accounts associated with a code-value tag — used in `AccountingRuleApiResource` for tag-based rules. |
+
+---
+
+## `GLAccountWritePlatformService` — Key Methods
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/service/GLAccountWritePlatformService.java`
+
+| Method | Description |
+|---|---|
+| `createGLAccount(JsonCommand)` | Parses JSON, validates unique `glCode`, validates parent type compatibility, persists and generates hierarchy. |
+| `updateGLAccount(Long, JsonCommand)` | Applies partial update; re-generates hierarchy if parent changes. |
+| `deleteGLAccount(Long)` | Throws `GLAccountInvalidDeleteException` if the account has journal entries or child accounts. |
+
+---
+
+## `TrialBalance` Entity
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/domain/TrialBalance.java`  
+**Table:** `m_trial_balance`
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `office_id` | `officeId` | FK to `m_office.id` |
+| `account_id` | `glAccountId` | FK to `acc_gl_account.id` |
+| `amount` | `amount` | Net movement for the entry date (BigDecimal) |
+| `entry_date` | `entryDate` | Calendar date of the journal entry batch |
+| `created_date` | `transactionDate` | The transaction date (nullable) |
+| `closing_balance` | `closingBalance` | Running closing balance on that date |
+
+`TrialBalance` is a denormalized aggregate — it is not updated on every journal entry write. Instead it is maintained by `UpdateTrialBalanceDetailsTasklet`.
+
+### `UpdateTrialBalanceDetailsTasklet`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/glaccount/jobs/updatetrialbalancedetails/UpdateTrialBalanceDetailsTasklet.java`
+
+This Spring Batch tasklet runs as part of the scheduled "Update Trial Balance Details" job. Its logic:
+
+1. **Gap detection:** Queries `TrialBalanceRepository.findMaxCreatedDate()` to find the last date processed. Any transaction dates in `acc_gl_journal_entry` after that date (excluding today) are "gaps" that need trial balance rows.
+2. **Row insertion:** For each gap date, calls `journalEntryRepository.findTrialBalanceLinesForDate(date)` which aggregates journal entry amounts by `(office_id, account_id)`. The results are persisted as new `TrialBalance` rows.
+3. **Closing balance update:** After gaps are filled, iterates over distinct `office_id` / `account_id` pairs with null `closing_balance` and computes a running sum using the previous closing balance.
+
+Key repositories:
+- `TrialBalanceRepository` (`fineract-accounting/.../domain/TrialBalanceRepository.java`) — `findMaxCreatedDate()`, `findDistinctOfficeIdsWithNullClosingBalance()`, `findDistinctAccountIdsWithNullClosingBalanceByOfficeId()`, `findLastClosingBalance()`
+- `TrialBalanceRepositoryWrapper` (`fineract-accounting/.../domain/TrialBalanceRepositoryWrapper.java`) — `save(List)`, `findNewByOfficeAndAccount(officeId, accountId)`
+- `JournalEntryRepository` — `findTransactionDatesAfter(date)`, `findTrialBalanceLinesForDate(date)`
+
+---
+
+## `FinancialActivityAccount` Entity
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/financialactivityaccount/domain/FinancialActivityAccount.java`  
+**Table:** `acc_gl_financial_activity_account`
+
+Financial Activity Accounts map platform-level transfer activities (e.g., "Asset Transfer", "Liability Transfer") to specific GL accounts. Integrated accounting uses these mappings when processing account-to-account transfers (savings-to-loan, savings-to-savings, etc.).
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `id` | (inherited) | PK |
+| `gl_account_id` | `glAccount` | `GLAccount` FK; eagerly fetched |
+| `financial_activity_type` | `financialActivityType` | Integer; maps to `FINANCIAL_ACTIVITY` enum constants |
+
+The integer codes for `financialActivityType` are defined in the `FINANCIAL_ACTIVITY` enum (in `AccountingConstants`). Examples: `100` = Asset Transfer, `200` = Liability Transfer.
+
+### `FinancialActivityAccountsApiResource` — `/v1/financialactivityaccounts`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/financialactivityaccount/api/FinancialActivityAccountsApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/financialactivityaccounts/template` | Returns template with available financial activity options and GL account options. |
+| `GET` | `/v1/financialactivityaccounts` | Lists all financial activity–to–GL account mappings. |
+| `GET` | `/v1/financialactivityaccounts/{mappingId}` | Retrieves a single mapping. Appends template data if `?template=true`. |
+| `POST` | `/v1/financialactivityaccounts` | Creates a new mapping. Mandatory: `financialActivityId`, `glAccountId`. |
+| `PUT` | `/v1/financialactivityaccounts/{mappingId}` | Updates the GL account linked to the financial activity. |
+| `DELETE` | `/v1/financialactivityaccounts/{mappingId}` | Deletes a mapping. |
+
+---
+
+## `AccountingDropdownReadPlatformService`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/common/AccountingDropdownReadPlatformService.java`  
+**Implementation:** `fineract-provider/src/main/java/org/apache/fineract/accounting/common/AccountingDropdownReadPlatformServiceImpl.java`
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `retrieveGLAccountTypeOptions()` | `List<EnumOptionData>` | ASSET/LIABILITY/EQUITY/INCOME/EXPENSE labels |
+| `retrieveGLAccountUsageOptions()` | `List<EnumOptionData>` | DETAIL/HEADER labels |
+| `retrieveJournalEntryTypeOptions()` | `List<EnumOptionData>` | CREDIT/DEBIT labels |
+| `retrieveAccountingRuleTypeOptions()` | `List<EnumOptionData>` | None/Cash/Accrual |
+| `retrieveAccountMappingOptionsForLoanProducts()` | `Map<String, List<GLAccountData>>` | Segregated lists (asset, income, expense, liability) for loan product setup UI |
+| `retrieveAccountMappingOptionsForSavingsProducts()` | `Map<String, List<GLAccountData>>` | Same for savings |
+| `retrieveAccountMappingOptionsForCharges()` | `Map<String, List<GLAccountData>>` | Income accounts for charge mappings |
+| `retrieveAccountMappingOptions()` | `Map<String, List<GLAccountData>>` | Generic — all account types |
+| `retrieveAccountMappingOptionsForShareProducts()` | `Map<String, List<GLAccountData>>` | For share product accounting setup |
+| `retrieveExpenseAccountOptions()` | `List<GLAccountData>` | All enabled expense detail accounts |
+| `retrieveAssetAccountOptions()` | `List<GLAccountData>` | All enabled asset detail accounts |
+
+---
+
+## `GLClosure` Entity
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/closure/domain/GLClosure.java`  
+**Table:** `acc_gl_closure`  
+**Unique constraint:** `(office_id, closing_date)` — only one closure per office per date.
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `id` | (inherited from `AbstractAuditableCustom`) | PK; also carries created/modified audit columns |
+| `office_id` | `office` | FK to `m_office.id`; `@ManyToOne` |
+| `is_deleted` | `deleted` | Soft-delete flag; `false` = active |
+| `closing_date` | `closingDate` | `LocalDate`; the last locked date |
+| `comments` | `comments` | Optional; max 500 chars |
+
+A closure prevents any journal entry (manual or automated) with `entry_date <= closing_date` from being posted for the given office. The write service enforces this invariant by checking for the latest closure before allowing journal entry creation.
+
+**Only the most recent closure for a branch may be deleted** (enforced by `GLClosureInvalidDeleteException`).
+
+### `GLClosuresApiResource` — `/v1/glclosures`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/closure/api/GLClosuresApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/glclosures` | Lists all closures. Optional `?officeId=` filter. |
+| `GET` | `/v1/glclosures/{glClosureId}` | Retrieves a single closure. `?template=true` embeds allowed offices. |
+| `POST` | `/v1/glclosures` | Creates a closure. Mandatory: `officeId`, `closingDate`. Optional: `comments`. |
+| `PUT` | `/v1/glclosures/{glClosureId}` | Only `comments` may be updated after creation. |
+| `DELETE` | `/v1/glclosures/{glClosureId}` | Deletes the closure. Only the latest closure per office may be deleted. |
+
+---
+
+## `AccountingRule` Entity
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/rule/domain/AccountingRule.java`  
+**Table:** `acc_accounting_rule`  
+**Unique constraint:** `name` column (`accounting_rule_name_unique`)
+
+Accounting rules are templates that simplify manual journal entry creation for non-accountant branch staff.
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `name` | `name` | Max 500 chars; unique |
+| `office_id` | `office` | Optional FK to `m_office`; scopes rule to a branch |
+| `debit_account_id` | `accountToDebit` | Optional; pre-selects the debit GL account |
+| `credit_account_id` | `accountToCredit` | Optional; pre-selects the credit GL account |
+| `description` | `description` | Optional; max 500 chars |
+| `system_defined` | `systemDefined` | `true` = system-generated; cannot be manually deleted |
+| `allow_multiple_credits` | `allowMultipleCreditEntries` | Enables compound entries with multiple credit lines |
+| `allow_multiple_debits` | `allowMultipleDebitEntries` | Enables compound entries with multiple debit lines |
+
+`AccountingRule` has a `@OneToMany(cascade = ALL, fetch = EAGER)` to `AccountingTagRule` (`fineract-accounting/.../rule/domain/AccountingTagRule.java`). Tag rules allow specifying a set of valid accounts for a debit or credit leg rather than a single fixed account.
+
+### `AccountingRuleApiResource` — `/v1/accountingrules`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/rule/api/AccountingRuleApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/accountingrules/template` | Returns template with allowed accounts, offices, and tag code-value options. |
+| `GET` | `/v1/accountingrules` | Lists rules scoped by the authenticated user's office hierarchy. Optional `?associations=all` includes tag rules. |
+| `GET` | `/v1/accountingrules/{accountingRuleId}` | Returns a single rule. `?template=true` merges allowed accounts/offices. |
+| `POST` | `/v1/accountingrules` | Creates a rule. Mandatory: `name`, one of `accountToDebit`/`debitTags`, one of `accountToCredit`/`creditTags`. |
+| `PUT` | `/v1/accountingrules/{accountingRuleId}` | Updates a rule. |
+| `DELETE` | `/v1/accountingrules/{accountingRuleId}` | Deletes a rule. Blocked if `systemDefined = true`. |
+
+---
+
+## Gotchas & Invariants
+
+1. **Header vs Detail enforcement.** `GLAccountWritePlatformServiceJpaRepositoryImpl` refuses to write a journal entry to a `HEADER` account. The check happens in both the manual journal entry path and the automated product accounting path.
+2. **Account type must match parent type.** Setting a child account's type to differ from its parent will throw `GLAccountInvalidClassificationException`.
+3. **Closure blocks back-dated entries.** The journal entry write service queries `GLClosureRepository` for the latest closure for the transacting office before persisting. Any entry date ≤ the closure date raises `GLClosureInvalidException`.
+4. **Trial balance lag.** `m_trial_balance` is not updated in real time. It is populated by the `UpdateTrialBalanceDetailsTasklet` batch job. Querying trial balance data immediately after a journal entry post may return stale data.
+5. **Hierarchy regeneration.** When a `GLAccount`'s parent is changed via `updateGLAccount`, `generateHierarchy()` must be called again and the hierarchy string saved. Forgetting this can corrupt subtree queries.
+6. **`FinancialActivityAccount` uniqueness.** Only one mapping per `financial_activity_type` is permitted. Attempting to create a duplicate throws `DuplicateFinancialActivityAccountFoundException`.
+7. **Tag code values.** Tag options on accounts are stored as `CodeValue` references from named code lists: `AccountingConstants.ASSESTS_TAG_OPTION_CODE_NAME`, `LIABILITIES_TAG_OPTION_CODE_NAME`, `EQUITY_TAG_OPTION_CODE_NAME`, `INCOME_TAG_OPTION_CODE_NAME`, `EXPENSES_TAG_OPTION_CODE_NAME`.

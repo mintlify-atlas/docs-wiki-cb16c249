@@ -1,0 +1,433 @@
+---
+title: "Fineract Command Bus: Architecture and Dispatch Flow"
+sidebarTitle: "Command Bus"
+description: "Complete reference for fineract-command modules: Command<T>, CommandDispatcher, CommandHandler, hooks, async/disruptor dispatchers, auto-configuration, and legacy CommandWrapper integration."
+---
+
+Apache Fineract ships two distinct command-processing systems. The **legacy system** lives in `fineract-core` under `org.apache.fineract.commands` and handles all existing entity operations via `CommandWrapper` + `NewCommandSourceHandler`. The **new command bus** lives in the `fineract-command`, `fineract-command-async`, and `fineract-command-disruptor` modules under `org.apache.fineract.command` and provides a generic, hook-extensible, pluggable dispatch pipeline. This page covers both with full symbol-level depth.
+
+<CardGroup cols={2}>
+  <Card title="Fineract Core" href="/core/fineract-core">JsonCommand, CommandWrapper, legacy handler pipeline</Card>
+  <Card title="Event System" href="/core/event-system">BusinessEvent fired from command handlers</Card>
+</CardGroup>
+
+---
+
+## Module Overview
+
+| Maven Module | Root Package | Purpose |
+|---|---|---|
+| `fineract-command` | `org.apache.fineract.command` | Core interfaces + synchronous dispatcher (default) |
+| `fineract-command-async` | `org.apache.fineract.command.async` | `CompletableFuture`-based async dispatcher |
+| `fineract-command-disruptor` | `org.apache.fineract.command.disruptor` | LMAX Disruptor ring-buffer dispatcher |
+
+---
+
+## File Inventory
+
+| File | Purpose |
+|---|---|
+| `fineract-command/src/main/java/org/apache/fineract/command/core/Command.java` | Generic `Command<T>` payload carrier — all fields |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandDispatcher.java` | Central dispatch interface |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHandler.java` | Per-type handler interface |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHandlerManager.java` | Functional interface: look up handler and invoke it |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHookManager.java` | Orchestrates before/after/error hook lists |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHookBefore.java` | Functional interface for pre-execution hooks |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHookAfter.java` | Functional interface for post-execution hooks |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHookError.java` | Functional interface for error hooks |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandState.java` | Enum: lifecycle states of a command |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandStore.java` | Persistence abstraction for command audit trail |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandProperties.java` | `@ConfigurationProperties(prefix = "fineract.command")` |
+| `fineract-command/src/main/java/org/apache/fineract/command/core/CommandConstants.java` | Header name constants |
+| `fineract-command/src/main/java/org/apache/fineract/command/implementation/SynchronousCommandDispatcher.java` | Default synchronous dispatcher |
+| `fineract-command/src/main/java/org/apache/fineract/command/implementation/DefaultCommandHandlerManager.java` | Iterates Spring-injected `CommandHandler` list |
+| `fineract-command/src/main/java/org/apache/fineract/command/implementation/DefaultCommandHookManager.java` | Iterates Spring-injected hook lists |
+| `fineract-command/src/main/java/org/apache/fineract/command/hook/TimestampCommandHook.java` | Sets `command.createdAt` if null |
+| `fineract-command/src/main/java/org/apache/fineract/command/hook/UsernameCommandHook.java` | Sets `command.initiatedByUsername` from `SecurityContext` |
+| `fineract-command/src/main/java/org/apache/fineract/command/hook/ServletHeadersCommandHook.java` | Sets `ipAddress` and `idempotencyKey` from HTTP headers |
+| `fineract-command/src/main/java/org/apache/fineract/command/starter/CommandAutoConfiguration.java` | Spring Boot `@AutoConfiguration` entry point |
+| `fineract-command/src/main/java/org/apache/fineract/command/starter/CommandConfiguration.java` | Enables properties, component-scans `core`, `hook`, `implementation` |
+| `fineract-command-async/src/main/java/org/apache/fineract/command/async/implementation/AsyncCommandDispatcher.java` | `CompletableFuture`-based dispatcher (WIP) |
+| `fineract-command-async/src/main/java/org/apache/fineract/command/async/AsyncCommandProperties.java` | `@ConfigurationProperties(prefix = "fineract.command.async")` |
+| `fineract-command-async/src/main/java/org/apache/fineract/command/async/starter/AsyncCommandAutoConfiguration.java` | Activated by `fineract.command.async.enabled=true` |
+| `fineract-command-disruptor/src/main/java/org/apache/fineract/command/disruptor/implementation/DisruptorCommandDispatcher.java` | LMAX Disruptor ring-buffer dispatcher (WIP) |
+| `fineract-command-disruptor/src/main/java/org/apache/fineract/command/disruptor/DisruptorCommandProperties.java` | `@ConfigurationProperties(prefix = "fineract.command.disruptor")` |
+| `fineract-command-disruptor/src/main/java/org/apache/fineract/command/disruptor/starter/DisruptorCommandAutoConfiguration.java` | Activated by `fineract.command.disruptor.enabled=true` |
+
+---
+
+## Command&lt;T&gt; — All Fields
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/Command.java`
+
+```java
+@Data
+@FieldNameConstants
+public class Command<T> implements Serializable {
+    private Long commandId;
+    private String idempotencyKey;
+    private String ipAddress;
+    private Instant createdAt;
+    private Instant updatedAt;
+    private Instant executedAt;
+    private Instant approvedAt;
+    private Instant rejectedAt;
+    private String initiatedByUsername;
+    private String executedByUsername;
+    private String approvedByUsername;
+    private String rejectedByUsername;
+    private String error;
+    private T payload;           // the strongly-typed request object
+}
+```
+
+`@FieldNameConstants` generates `Command.Fields.commandId`, `Command.Fields.payload`, etc. for type-safe field references. The `payload` field carries the specific request type `REQ`; `CommandHandler<REQ, RES>` is parameterized on it.
+
+---
+
+## CommandDispatcher Interface
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandDispatcher.java`
+
+```java
+public interface CommandDispatcher {
+    <REQ, RES> Supplier<RES> dispatch(Command<REQ> command);
+}
+```
+
+The single method returns a `Supplier<RES>` rather than `RES` directly. This allows lazy/deferred execution — the async and disruptor implementations return a supplier that blocks until the future completes. Callers invoke `dispatcher.dispatch(command).get()` to obtain the result.
+
+---
+
+## CommandHandler Interface
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHandler.java`
+
+```java
+public interface CommandHandler<REQ, RES> {
+    RES handle(Command<REQ> command);
+
+    default RES fallback(Command<REQ> command, Throwable t) {
+        throw t; // re-throw by default
+    }
+
+    default boolean matches(Command<REQ> command) {
+        TypeToken<REQ> handlerType = new TypeToken<>(getClass()) {};
+        return handlerType.getRawType().isAssignableFrom(command.getPayload().getClass());
+    }
+}
+```
+
+The `matches` method uses Guava's `TypeToken` to inspect the generic parameter `REQ` at runtime. A handler for `CreateLoanCommand` will only match commands whose payload is a `CreateLoanCommand` (or subtype). The `fallback` method is a circuit-breaker hook — override it to return a cached/default result instead of propagating the exception.
+
+---
+
+## CommandHandlerManager
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHandlerManager.java`
+
+```java
+@FunctionalInterface
+public interface CommandHandlerManager {
+    <REQ, RES> RES handle(Command<REQ> command);
+}
+```
+
+### DefaultCommandHandlerManager
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/implementation/DefaultCommandHandlerManager.java`
+
+Injects all `CommandHandler` beans as `List<CommandHandler>` (auto-collected by Spring). On `handle()`, it calls `handlers.stream().filter(h -> h.matches(command)).findFirst()` and throws `CommandHandlerNotFoundException` if no match.
+
+<Warning>
+There is no duplicate-handler detection yet (marked TODO in source). If two handlers match the same payload type, only the first one found in the Spring bean list will be used.
+</Warning>
+
+---
+
+## Hook System
+
+### Interfaces
+
+| Interface | File | Signature |
+|---|---|---|
+| `CommandHookBefore<REQ>` | `core/CommandHookBefore.java` | `void onBefore(Command<REQ> command)` |
+| `CommandHookAfter<REQ, RES>` | `core/CommandHookAfter.java` | `void onAfter(Command<REQ> command, RES response)` |
+| `CommandHookError<REQ>` | `core/CommandHookError.java` | `void onError(Command<REQ> command, Throwable error)` |
+
+All three are `@FunctionalInterface`.
+
+### CommandHookManager
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandHookManager.java`
+
+```java
+public interface CommandHookManager {
+    void before(Command command);
+    void after(Command command, Object response);
+    void error(Command command, Throwable error);
+}
+```
+
+### DefaultCommandHookManager
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/implementation/DefaultCommandHookManager.java`
+
+Injects `List<CommandHookBefore>`, `List<CommandHookAfter>`, `List<CommandHookError>` from Spring context and fans out to all of them in order. Order is controlled by Spring's `@Order` annotation on each hook bean.
+
+### Built-in Hook Implementations
+
+| Class | File | Type | `@Order` | Property Guard | What It Does |
+|---|---|---|---|---|---|
+| `TimestampCommandHook` | `hook/TimestampCommandHook.java` | `CommandHookBefore` | `COMMAND_HOOK_ORDER_TIMESTAMP = 11` | `fineract.command.hooks.timestamp-pre=true` | Sets `command.createdAt = Instant.now()` if null |
+| `UsernameCommandHook` | `hook/UsernameCommandHook.java` | `CommandHookBefore` | `COMMAND_HOOK_ORDER_USERNAME = 12` | `fineract.command.hooks.username-pre=true` | Sets `command.initiatedByUsername` from `SecurityContextHolder` |
+| `ServletHeadersCommandHook` | `hook/ServletHeadersCommandHook.java` | `CommandHookBefore` | `COMMAND_HOOK_ORDER_HEADERS = 10` | `fineract.command.hooks.servlet-header-pre=true` | Sets `command.ipAddress` from `IP` header; sets `command.idempotencyKey` from idempotency key header |
+
+Header name for idempotency key is read from `CommandProperties.idemPotencyKeyHeaderName` (default `"Idempotency-Key"`).
+
+`CommandConstants` defines:
+```java
+COMMAND_HTTP_HEADER_REQUEST_ID = "x-fineract-request-id"
+COMMAND_HTTP_HEADER_TENANT_ID  = "Fineract-Platform-TenantId"
+COMMAND_HTTP_HEADER_IP         = "IP"
+COMMAND_HOOK_ORDER_HEADERS     = 10
+COMMAND_HOOK_ORDER_TIMESTAMP   = 11
+COMMAND_HOOK_ORDER_USERNAME    = 12
+```
+
+---
+
+## SynchronousCommandDispatcher
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/implementation/SynchronousCommandDispatcher.java`
+
+The default implementation, activated when no other `CommandDispatcher` bean is present:
+
+```java
+@ConditionalOnMissingBean(value = CommandDispatcher.class, ignored = SynchronousCommandDispatcher.class)
+public class SynchronousCommandDispatcher implements CommandDispatcher {
+
+    public <REQ, RES> Supplier<RES> dispatch(final Command<REQ> command) {
+        requireNonNull(command, "Command must not be null");
+        return () -> {
+            try {
+                hookManager.before(command);
+                RES response = handlerManager.handle(command);
+                hookManager.after(command, response);
+                return response;
+            } catch (Exception e) {
+                hookManager.error(command, e);
+                throw e;
+            }
+        };
+    }
+}
+```
+
+The returned `Supplier<RES>` executes synchronously when `.get()` is called — no threading involved.
+
+---
+
+## AsyncCommandDispatcher
+
+**File:** `fineract-command-async/src/main/java/org/apache/fineract/command/async/implementation/AsyncCommandDispatcher.java`
+
+<Warning>
+Marked `// TODO: WIP - not ready yet for prime time` in source. Do not use in production.
+</Warning>
+
+Activated by `fineract.command.async.enabled=true`. Uses `CompletableFuture.supplyAsync()` to run the hook/handle/hook pipeline on the common fork-join pool. The returned `Supplier` calls `future.get(timeout, SECONDS)` where `timeout` defaults to 3 seconds (hardcoded, not yet wired to `AsyncCommandProperties.timeout`).
+
+`AsyncCommandProperties` fields:
+
+| Property | Default | Description |
+|---|---|---|
+| `fineract.command.async.enabled` | `false` | Activates the async auto-config |
+| `fineract.command.async.timeout` | `Duration.ofSeconds(3)` | Currently unused by dispatcher |
+
+---
+
+## DisruptorCommandDispatcher
+
+**File:** `fineract-command-disruptor/src/main/java/org/apache/fineract/command/disruptor/implementation/DisruptorCommandDispatcher.java`
+
+<Warning>
+Also marked `// TODO: WIP - not ready yet for prime time` in source. Do not use in production.
+</Warning>
+
+Activated by `fineract.command.disruptor.enabled=true`. Uses the LMAX Disruptor ring buffer for lock-free, low-latency dispatch.
+
+Architecture:
+1. On `ApplicationStartedEvent`, `disruptor.start()` is called.
+2. `dispatch()` acquires the next ring buffer sequence, sets `CommandEvent.command`, publishes.
+3. `CompleteableCommandEventHandler.onEvent()` runs on the disruptor thread: calls `hookManager.before`, `handlerManager.handle`, `hookManager.after`, then `event.getFuture().complete(result)`.
+4. The returned `Supplier` calls `future::join` (blocks until Disruptor thread completes).
+5. On close, `disruptor.shutdown()`.
+
+`DisruptorCommandProperties` fields:
+
+| Property | Default | Description |
+|---|---|---|
+| `fineract.command.disruptor.enabled` | `false` | Activates the disruptor auto-config |
+| `fineract.command.disruptor.ringBufferSize` | `1024` | Must be a power of 2 |
+| `fineract.command.disruptor.producerType` | `ProducerType.SINGLE` | `SINGLE` or `MULTI` (thread safety mode) |
+
+---
+
+## CommandStore — Persistence Abstraction
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandStore.java`
+
+```java
+public interface CommandStore {
+    <T> T getRequestById(Long id);
+    <T> T getResponseById(Long id);
+    CommandState getStateById(Long id);
+    <T> T getRequestByKey(String key);
+    <T> T getResponseByKey(String key);
+    CommandState getStateByKey(String key);
+    void store(Command<?> command, Object response, CommandState state);
+}
+```
+
+No default implementation is provided in `fineract-command`. Modules that need persistence must provide a `@Bean CommandStore`. If no bean is registered, idempotency replay and audit logging via this interface are not available.
+
+---
+
+## CommandState Enum
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandState.java`
+
+| Value | Meaning |
+|---|---|
+| `INVALID` | Command failed validation before processing |
+| `PROCESSED` | Successfully executed |
+| `AWAITING_APPROVAL` | Requires maker-checker approval |
+| `REJECTED` | Rejected by checker |
+| `UNDER_PROCESSING` | Currently executing (for idempotency: in-flight guard) |
+| `ERROR` | Executed but threw an exception |
+| `UNKNOWN` | Default / unresolved |
+
+---
+
+## Auto-Configuration
+
+### CommandAutoConfiguration
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/starter/CommandAutoConfiguration.java`
+
+```java
+@AutoConfiguration
+@Import({ CommandConfiguration.class })
+public class CommandAutoConfiguration {}
+```
+
+`CommandConfiguration` enables `CommandProperties`, and component-scans:
+- `org.apache.fineract.command.core` — exception classes, interfaces
+- `org.apache.fineract.command.hook` — built-in hook implementations
+- `org.apache.fineract.command.implementation` — `SynchronousCommandDispatcher`, `DefaultCommandHandlerManager`, `DefaultCommandHookManager`
+
+### AsyncCommandAutoConfiguration
+
+**File:** `fineract-command-async/src/main/java/org/apache/fineract/command/async/starter/AsyncCommandAutoConfiguration.java`
+
+Requires `fineract.command.async.enabled=true`. Scans `org.apache.fineract.command.async.implementation`.
+
+### DisruptorCommandAutoConfiguration
+
+**File:** `fineract-command-disruptor/src/main/java/org/apache/fineract/command/disruptor/starter/DisruptorCommandAutoConfiguration.java`
+
+Requires `fineract.command.disruptor.enabled=true`. Provides a `Disruptor<CommandEvent>` bean configured from `DisruptorCommandProperties`.
+
+---
+
+## CommandProperties
+
+**File:** `fineract-command/src/main/java/org/apache/fineract/command/core/CommandProperties.java`
+
+`@ConfigurationProperties(prefix = "fineract.command")`:
+
+| Field | Default | Description |
+|---|---|---|
+| `enabled` | `true` | Master command bus enable flag |
+| `hooks` | `HashMap<String, Boolean>` | Per-hook enable flags (e.g., `timestamp-pre`, `username-pre`, `servlet-header-pre`) |
+| `idemPotencyKeyHeaderName` | `"Idempotency-Key"` | HTTP header name for idempotency key extraction |
+
+---
+
+## Legacy Command System Integration
+
+The new `fineract-command` bus operates **independently** of the legacy system in `fineract-core`. The two are not wired together. The legacy system uses:
+
+- `CommandWrapper` (`fineract-core/.../commands/domain/CommandWrapper.java`) — routing key `(actionName, entityName)`
+- `NewCommandSourceHandler` (`fineract-core/.../commands/handler/NewCommandSourceHandler.java`) — handler interface with `processWithClosureTransaction(JsonCommand)` and `processWithoutClosureTransaction(JsonCommand)`
+- `CommandHandlerProvider` (`fineract-core/.../commands/provider/CommandHandlerProvider.java`) — looks up handlers by `@CommandType` annotation
+- `SynchronousCommandProcessingService` (`fineract-core/.../commands/service/SynchronousCommandProcessingService.java`) — the legacy dispatcher
+- `PortfolioCommandSourceWritePlatformService` — the entry point called from REST resources
+
+`JsonCommand` from `fineract-core` is the payload for legacy handlers. The new `Command<T>` in `fineract-command` is a different class.
+
+To use the new bus: inject `CommandDispatcher`, build a `Command<YourRequestType>`, call `dispatcher.dispatch(command).get()`.
+
+---
+
+## Dispatch Flow Sequence
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant CommandDispatcher
+    participant CommandHookManager
+    participant CommandHookBefore
+    participant CommandHandlerManager
+    participant CommandHandler
+    participant CommandHookAfter
+    participant CommandHookError
+
+    Caller->>CommandDispatcher: dispatch(command)
+    CommandDispatcher-->>Caller: Supplier<RES>
+    Caller->>Caller: supplier.get()
+
+    Note over CommandDispatcher: Supplier body executes
+
+    CommandDispatcher->>CommandHookManager: before(command)
+    CommandHookManager->>CommandHookBefore: onBefore(command) [all hooks, ordered]
+    Note right of CommandHookBefore: TimestampCommandHook sets createdAt<br/>UsernameCommandHook sets initiatedByUsername<br/>ServletHeadersCommandHook sets ipAddress/idempotencyKey
+
+    CommandDispatcher->>CommandHandlerManager: handle(command)
+    CommandHandlerManager->>CommandHandler: matches(command)?
+    CommandHandler-->>CommandHandlerManager: true
+    CommandHandlerManager->>CommandHandler: handle(command)
+    CommandHandler-->>CommandHandlerManager: RES
+
+    CommandDispatcher->>CommandHookManager: after(command, response)
+    CommandHookManager->>CommandHookAfter: onAfter(command, response) [all hooks]
+
+    CommandDispatcher-->>Caller: RES
+
+    alt Exception thrown
+        CommandDispatcher->>CommandHookManager: error(command, exception)
+        CommandHookManager->>CommandHookError: onError(command, exception) [all hooks]
+        CommandDispatcher-->>Caller: throws exception
+    end
+```
+
+---
+
+## Gotchas and Invariants
+
+<Warning>
+`SynchronousCommandDispatcher` is annotated `@ConditionalOnMissingBean(value = CommandDispatcher.class, ignored = SynchronousCommandDispatcher.class)`. This means if both `AsyncCommandDispatcher` and `DisruptorCommandDispatcher` are on the classpath and enabled, whichever one is registered first wins. Only one `CommandDispatcher` can be active at a time.
+</Warning>
+
+<Note>
+Hook beans are enabled/disabled individually via `@ConditionalOnProperty`. The property pattern is `fineract.command.hooks.<hook-name>=true`. For example: `fineract.command.hooks.servlet-header-pre=true`. This also requires `fineract.command.enabled=true` (controlled separately by `CommandProperties.enabled`).
+</Note>
+
+<Tip>
+To add a custom hook: implement `CommandHookBefore<Object>`, `CommandHookAfter<Object, Object>`, or `CommandHookError<Object>`, annotate with `@Component`, and optionally `@Order` (lower = earlier). Spring auto-discovers it and `DefaultCommandHookManager` will invoke it.
+</Tip>
+
+<Warning>
+`CommandHandler.matches()` uses `TypeToken.getRawType()` which resolves to the raw class. If your handler is `CommandHandler&lt;CreateLoanRequest, Long&gt;`, it matches any command whose payload `isAssignableFrom(CreateLoanRequest.class)`. Generic type erasure means you cannot match on `List&lt;X&gt;` payloads without custom `matches()` override.
+</Warning>

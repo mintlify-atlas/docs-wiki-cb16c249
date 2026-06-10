@@ -1,0 +1,342 @@
+---
+title: "Apache Fineract HTTP Basic Authentication Internals"
+sidebarTitle: "Authentication"
+description: "Deep dive into Fineract's Basic Auth filter chain, TenantAwareBasicAuthenticationFilter, AuthenticationApiResource, user-details loading, and all related env vars."
+---
+
+Apache Fineract's HTTP Basic Authentication subsystem is responsible for identifying callers on every API request, resolving which database tenant they belong to, and wiring Spring Security's `SecurityContext` with an `AppUser` principal that downstream authorization code can interrogate. The entire subsystem is conditional on `fineract.security.basicauth.enabled=true` and is defined primarily inside two modules: `fineract-security` (filters, services, data classes) and `fineract-provider` (the Spring Security configuration bean).
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` | `@Configuration` that builds the `SecurityFilterChain`, registers all filters, declares `AuthenticationManager`, `PasswordEncoder`, and `DaoAuthenticationProvider` |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/filter/TenantAwareBasicAuthenticationFilter.java` | Core filter: tenant resolution + basic-auth credential handoff to Spring's `BasicAuthenticationFilter` |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/filter/TwoFactorAuthenticationFilter.java` | Optional post-auth filter that enforces `TWOFACTOR_AUTHENTICATED` authority |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/AuthenticationApiResource.java` | JAX-RS resource at `POST /api/v1/authentication`; returns `AuthenticatedUserData` JSON |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/LoginController.java` | Spring MVC controller counterpart for `/login` endpoint |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/AuthenticatedUserData.java` | Response DTO for the authentication endpoint |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/TenantAwareJpaPlatformUserDetailsService.java` | `UserDetailsService` implementation; loads `AppUser` from the per-tenant DB via JPA |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/AuthTenantDetailsServiceJdbc.java` | Loads `FineractPlatformTenant` from the master DB by tenant identifier |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/AuthTenantDetailsService.java` | Interface for `AuthTenantDetailsServiceJdbc` |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/PlatformRequestLog.java` | Timing/logging DTO serialised to the DEBUG log per request |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/InvalidTenantIdentifierException.java` | Thrown when `Fineract-Platform-TenantId` header is missing or unknown; mapped to HTTP 400 |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/ThreadLocalContextUtil.java` | Thread-local store for the resolved `FineractPlatformTenant` and business dates |
+| `fineract-provider/src/main/resources/application.properties` | Source of all `FINERACT_SECURITY_*` env-var defaults |
+
+---
+
+## SecurityConfig — Complete Filter Chain
+
+`SecurityConfig` in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` is annotated `@Configuration @ConditionalOnProperty("fineract.security.basicauth.enabled") @EnableMethodSecurity`. Its `filterChain(HttpSecurity http)` bean assembles the following filters in order:
+
+| # | Filter class | Insertion point | Source file |
+|---|---|---|---|
+| 1 | `TenantAwareBasicAuthenticationFilter` | `addFilterBefore(…, SecurityContextHolderFilter.class)` | `fineract-security/.../filter/TenantAwareBasicAuthenticationFilter.java` |
+| 2 | `RequestResponseFilter` | `addFilterAfter(…, ExceptionTranslationFilter.class)` | `fineract-core/.../filters/RequestResponseFilter.java` |
+| 3 | `CallerIpTrackingFilter` *(optional)* | `addFilterAfter(…, RequestResponseFilter.class)` | `fineract-core/.../filters/CallerIpTrackingFilter.java` |
+| 4 | `CorrelationHeaderFilter` | `addFilterAfter(…, RequestResponseFilter.class)` | `fineract-core/.../filters/CorrelationHeaderFilter.java` |
+| 5 | `TwoFactorAuthenticationFilter` *(optional)* | `addFilterAfter(…, CorrelationHeaderFilter.class)` | `fineract-security/.../filter/TwoFactorAuthenticationFilter.java` |
+| 6 | `FineractInstanceModeApiFilter` | `addFilterAfter(…, CorrelationHeaderFilter.class)` | `fineract-core/.../filter/FineractInstanceModeApiFilter.java` |
+| 7 | `LoanCOBApiFilter` *(optional)* | `addFilterAfter(…, FineractInstanceModeApiFilter.class)` | `fineract-provider/.../jobs/filter/LoanCOBApiFilter.java` |
+| 8 | `ProgressiveLoanModelCheckerFilter` | before `LoanCOBApiFilter` or after `FineractInstanceModeApiFilter` | `fineract-provider/.../jobs/filter/ProgressiveLoanModelCheckerFilter.java` |
+| 9 | `IdempotencyStoreFilter` | after `LoanCOBApiFilter` or `FineractInstanceModeApiFilter` | `fineract-core/.../filters/IdempotencyStoreFilter.java` |
+
+`CallerIpTrackingFilter` is only added when `fineractProperties.getIpTracking().isEnabled()`. `LoanCOBApiFilter` and `ProgressiveLoanModelCheckerFilter` are only added when `loanCOBFilterHelper != null` (i.e., the Loan COB batch module is on the classpath). `TwoFactorAuthenticationFilter` is only added when `fineractProperties.getSecurity().getTwoFactor().isEnabled()`.
+
+### Session Policy
+
+```java
+// SecurityConfig.java
+.sessionManagement(smc -> smc.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+```
+
+Every request is independently authenticated. No `HttpSession` is created or consulted. The `SecurityContext` is initialised from the `Authorization: Basic …` header on every call.
+
+---
+
+## Public (No-Auth) Endpoints
+
+`SecurityConfig.filterChain` declares these matchers as `permitAll()`:
+
+```java
+auth.requestMatchers(API_MATCHER.matcher(HttpMethod.OPTIONS, "/api/**")).permitAll()
+    .requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/authentication")).permitAll()
+    .requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/password/forgot")).permitAll()
+    .requestMatchers(API_MATCHER.matcher(HttpMethod.PUT, "/api/*/instance-mode")).permitAll()
+```
+
+All other `GET`, `POST`, `PUT`, `DELETE` paths under `/api/**` require full authentication — either `fullyAuthenticated()` alone or the compound `allOfRequestManagers(authorizationManagers)` check which also requires `TWOFACTOR_AUTHENTICATED` when 2FA is enabled.
+
+Two-factor management paths are carved out with their own rule:
+
+```java
+.requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/twofactor/validate")).fullyAuthenticated()
+.requestMatchers(API_MATCHER.matcher("/api/*/twofactor")).fullyAuthenticated()
+```
+
+This means OTP delivery and token validation only need `fullyAuthenticated()`, not the 2FA authority — otherwise there would be a bootstrap paradox.
+
+---
+
+## TenantAwareBasicAuthenticationFilter
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/filter/TenantAwareBasicAuthenticationFilter.java`
+
+**Extends:** `org.springframework.security.web.authentication.www.BasicAuthenticationFilter`
+
+**Constructor signature:**
+```java
+public TenantAwareBasicAuthenticationFilter(
+    AuthenticationManager authenticationManager,
+    AuthenticationEntryPoint authenticationEntryPoint,
+    ToApiJsonSerializer<PlatformRequestLog> toApiJsonSerializer,
+    ConfigurationDomainService configurationDomainService,
+    CacheWritePlatformService cacheWritePlatformService,
+    UserNotificationService userNotificationService,
+    AuthTenantDetailsService basicAuthTenantDetailsService,
+    BusinessDateReadPlatformService businessDateReadPlatformService)
+```
+
+### `doFilterInternal` step-by-step
+
+1. **Reset ThreadLocal** — `ThreadLocalContextUtil.reset()` clears any tenant context from a previous request that might be leaking on a reused thread.
+2. **OPTIONS bypass** — preflight CORS requests pass through immediately without touching tenant or auth logic.
+3. **Tenant resolution** — the header `Fineract-Platform-TenantId` is read first; if blank, falls back to the query parameter `tenantIdentifier`. Missing both throws `InvalidTenantIdentifierException` (HTTP 400), guarded by `EXCEPTION_IF_HEADER_MISSING = true` (compile-time constant).
+4. **Tenant lookup** — `basicAuthTenantDetailsService.loadTenantById(tenantIdentifier, isReportRequest)` calls `AuthTenantDetailsServiceJdbc` which queries the *master* database (`hikariTenantDataSource`) and caches the result under `@Cacheable("tenantsById")`.
+5. **ThreadLocal population** — `ThreadLocalContextUtil.setTenant(tenant)` and `ThreadLocalContextUtil.setBusinessDates(businessDates)` make the resolved tenant available to every downstream component on this thread.
+6. **Auth token extraction** — if the `Authorization: Basic …` header is present, the raw token is stored in `ThreadLocalContextUtil.setAuthToken(…)`.
+7. **First-request initialisation** — on the very first request (guarded by the static `FIRST_REQUEST_PROCESSED` flag), `baseUrl` is set as a system property and the Ehcache state is configured based on `ConfigurationDomainService.isEhcacheEnabled()`.
+8. **Delegate to parent** — `super.doFilterInternal(request, response, filterChain)` runs Spring Security's standard Base64-decoding, `AuthenticationManager.authenticate()`, and `SecurityContext` population.
+9. **Post-success hook** — `onSuccessfulAuthentication` adds the response header `X-Notification-Refresh: true/false` based on `UserNotificationService.hasUnreadUserNotifications(userId)`.
+10. **Cleanup** — the `finally` block always calls `ThreadLocalContextUtil.reset()` and logs the request duration as a serialised `PlatformRequestLog`.
+
+### Error handling
+
+`InvalidTenantIdentifierException` caught in the filter itself:
+```java
+SecurityContextHolder.getContext().setAuthentication(null);
+response.addHeader("WWW-Authenticate", "Basic realm=\"Fineract Platform API\"");
+response.sendError(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+```
+
+Any authentication failure (wrong credentials) is handled by Spring's `BasicAuthenticationEntryPoint` configured as `basicAuthenticationEntryPoint()` in `SecurityConfig` with realm name `"Fineract Platform API"`.
+
+---
+
+## TenantAwareJpaPlatformUserDetailsService
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/TenantAwareJpaPlatformUserDetailsService.java`
+
+**Bean name:** `"userDetailsService"` (injected by `SecurityConfig` into `DaoAuthenticationProvider`)
+
+**Key method:**
+```java
+@Cacheable(value = "usersByUsername",
+    key = "T(org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil)
+            .getTenant().getTenantIdentifier().concat(#username+'ubu')")
+@Transactional(readOnly = true)
+public UserDetails loadUserByUsername(String username)
+        throws UsernameNotFoundException, DataAccessException
+```
+
+The cache key combines the tenant identifier with the username, ensuring that users with the same username in different tenants resolve to separate cache entries. The method queries `PlatformUserRepository.findByUsernameAndDeletedAndEnabled(username, false, true)` — only returning active, non-deleted users.
+
+When a `UsernameNotFoundException` is thrown, Spring's `DaoAuthenticationProvider` maps it to `BadCredentialsException` to avoid username enumeration.
+
+---
+
+## AuthTenantDetailsServiceJdbc
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/AuthTenantDetailsServiceJdbc.java`
+
+Implements `AuthTenantDetailsService`. Uses the `hikariTenantDataSource` (`@Qualifier`) which points at the master/global schema — never the per-tenant schema. Queries use `TenantMapper` for column-to-field mapping:
+
+```java
+@Cacheable(value = "tenantsById")
+public FineractPlatformTenant loadTenantById(String tenantIdentifier, boolean isReport)
+```
+
+The `isReport` flag changes the datasource used in the returned `FineractPlatformTenant` object (report schema vs default schema). On cache miss, executes:
+```sql
+SELECT <TenantMapper.schema()> WHERE t.identifier = ?
+```
+On a bad identifier throws `InvalidTenantIdentifierException`.
+
+---
+
+## AuthenticationApiResource
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/AuthenticationApiResource.java`
+
+**Endpoint:** `POST /api/v1/authentication`
+
+**Active when:** `@ConditionalOnProperty("fineract.security.basicauth.enabled")`
+
+### Request body
+
+```json
+{ "username": "mifos", "password": "password" }
+```
+
+Parsed via `new Gson().fromJson(body, AuthenticateRequest.class)`. Missing or null `username`/`password` throws `IllegalArgumentException`.
+
+### Authentication flow inside the resource
+
+1. Constructs a `UsernamePasswordAuthenticationToken(username, password)`.
+2. Calls `customAuthenticationProvider.authenticate(token)` — this is the `TemporaryPasswordAwareAuthenticationProvider` (a `DaoAuthenticationProvider` subclass) wired in `SecurityConfig.authProvider()`.
+3. If `authenticationCheck.isAuthenticated()`:
+   - Collects `GrantedAuthority` codes into a `permissions` list.
+   - Base64-encodes `username:password` for the `base64EncodedAuthenticationKey` field.
+   - Extracts office, staff, roles from the `AppUser` principal.
+   - Checks `springSecurityPlatformSecurityContext.doesPasswordHasToBeRenewed(principal)` — if true, returns a partial `AuthenticatedUserData` with `shouldRenewPassword=true` and throws `PasswordResetRequiredException` (mapped to HTTP 403 by `PasswordResetRequiredExceptionMapper`).
+   - Otherwise returns full `AuthenticatedUserData`.
+
+### AuthenticatedUserData fields
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/AuthenticatedUserData.java`
+
+| Field | Type | Description |
+|---|---|---|
+| `username` | `String` | Authenticated username |
+| `userId` | `Long` | `AppUser.id` |
+| `base64EncodedAuthenticationKey` | `String` | Base64(`username:password`) for subsequent request headers |
+| `authenticated` | `boolean` | Always `true` in success case |
+| `officeId` | `Long` | Office the user belongs to |
+| `officeName` | `String` | Human-readable office name |
+| `staffId` | `Long` | Linked staff record ID (nullable) |
+| `staffDisplayName` | `String` | Linked staff display name (nullable) |
+| `organisationalRole` | `EnumOptionData` | Staff organisational role enum |
+| `roles` | `Collection<RoleData>` | User's assigned roles |
+| `permissions` | `Collection<String>` | Flat list of permission codes from all roles |
+| `shouldRenewPassword` | `boolean` | `true` when password is expired/forced reset |
+| `isTwoFactorAuthenticationRequired` | `boolean` | `true` when 2FA is enabled and user lacks `BYPASS_TWOFACTOR` |
+
+---
+
+## DaoAuthenticationProvider Wiring
+
+```java
+// SecurityConfig.java
+@Bean(name = "customAuthenticationProvider")
+public DaoAuthenticationProvider authProvider() {
+    DaoAuthenticationProvider authProvider =
+        new TemporaryPasswordAwareAuthenticationProvider(userDetailsService);
+    authProvider.setPasswordEncoder(passwordEncoder());
+    authProvider.setPostAuthenticationChecks(platformUserDetailsChecker);
+    return authProvider;
+}
+
+@Bean
+public PasswordEncoder passwordEncoder() {
+    return PasswordEncoderFactories.createDelegatingPasswordEncoder();
+}
+```
+
+`PasswordEncoderFactories.createDelegatingPasswordEncoder()` supports the `{bcrypt}`, `{noop}`, `{sha256}` prefix format. Existing `{noop}` hashes in the DB continue to work.
+
+`PlatformUserDetailsChecker` implements Spring's `UserDetailsChecker` and is registered as the *post*-authentication checker — it runs after password verification but before the token is considered authenticated.
+
+The `AuthenticationManager` is exposed as:
+```java
+@Bean
+public AuthenticationManager authenticationManagerBean() {
+    ProviderManager providerManager = new ProviderManager(authProvider());
+    providerManager.setEraseCredentialsAfterAuthentication(false); // password kept in token
+    return providerManager;
+}
+```
+
+`eraseCredentialsAfterAuthentication(false)` is essential because `AuthenticationApiResource` reads `request.password` back from the credentials after authentication to build the Base64 key.
+
+---
+
+## Basic Auth Flow — Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant TenantAwareBasicAuthFilter
+    participant AuthTenantDetailsServiceJdbc
+    participant ThreadLocalContextUtil
+    participant BasicAuthParent as BasicAuthenticationFilter (parent)
+    participant DaoAuthProvider as TemporaryPasswordAwareAuthenticationProvider
+    participant UserDetailsService as TenantAwareJpaPlatformUserDetailsService
+    participant AppUserRepository
+
+    Client->>TenantAwareBasicAuthFilter: POST /api/v1/loans\nAuthorization: Basic …\nFineract-Platform-TenantId: default
+
+    TenantAwareBasicAuthFilter->>TenantAwareBasicAuthFilter: ThreadLocalContextUtil.reset()
+    TenantAwareBasicAuthFilter->>AuthTenantDetailsServiceJdbc: loadTenantById("default", false)
+    AuthTenantDetailsServiceJdbc-->>TenantAwareBasicAuthFilter: FineractPlatformTenant
+
+    TenantAwareBasicAuthFilter->>ThreadLocalContextUtil: setTenant(tenant)
+    TenantAwareBasicAuthFilter->>ThreadLocalContextUtil: setBusinessDates(dates)
+
+    TenantAwareBasicAuthFilter->>BasicAuthParent: super.doFilterInternal(req, res, chain)
+    BasicAuthParent->>DaoAuthProvider: authenticate(UsernamePasswordToken)
+    DaoAuthProvider->>UserDetailsService: loadUserByUsername("mifos")
+    UserDetailsService->>AppUserRepository: findByUsernameAndDeletedAndEnabled("mifos", false, true)
+    AppUserRepository-->>UserDetailsService: AppUser
+    UserDetailsService-->>DaoAuthProvider: AppUser
+    DaoAuthProvider->>DaoAuthProvider: matches(rawPassword, encodedPassword)
+    DaoAuthProvider-->>BasicAuthParent: authenticated token
+    BasicAuthParent->>BasicAuthParent: SecurityContextHolder.setAuthentication(token)
+
+    TenantAwareBasicAuthFilter->>TenantAwareBasicAuthFilter: onSuccessfulAuthentication → set X-Notification-Refresh header
+    TenantAwareBasicAuthFilter-->>Client: HTTP 200 (downstream filter chain continues)
+    Note over TenantAwareBasicAuthFilter: finally: ThreadLocalContextUtil.reset()
+```
+
+---
+
+## Environment Variables
+
+| Env var | Property key | Default | Effect |
+|---|---|---|---|
+| `FINERACT_SECURITY_BASICAUTH_ENABLED` | `fineract.security.basicauth.enabled` | `true` | Activates `SecurityConfig` and `AuthenticationApiResource`; false disables the entire basic-auth chain |
+| `FINERACT_SECURITY_2FA_ENABLED` | `fineract.security.2fa.enabled` | `false` | Adds `TwoFactorAuthenticationFilter` and activates `TwoFactorApiResource` / `TwoFactorConfigurationApiResource` |
+| `FINERACT_SECURITY_HSTS_ENABLED` | `fineract.security.hsts.enabled` | `false` | Enables HSTS response headers and HTTP→HTTPS redirect |
+| `FINERACT_SECURITY_CORS_ENABLED` | `fineract.security.cors.enabled` | `true` | Enables CORS support |
+| `FINERACT_SECURITY_CORS_ALLOWED_ORIGIN_PATTERNS` | `fineract.security.cors.allowed-origin-patterns` | `*` | CORS origin allow-list |
+| `FINERACT_SECURITY_CORS_ALLOWED_METHODS` | `fineract.security.cors.allowed-methods` | `*` | CORS method allow-list |
+| `FINERACT_SECURITY_CORS_ALLOW_CREDENTIALS` | `fineract.security.cors.allow-credentials` | `true` | CORS `Access-Control-Allow-Credentials` |
+
+All defaults are in `fineract-provider/src/main/resources/application.properties`.
+
+---
+
+## Connections
+
+### What this subsystem depends on
+
+- `fineract-core/.../config/FineractProperties.java` — flag reads via `FineractSecurityProperties`
+- `fineract-core/.../service/ThreadLocalContextUtil.java` — tenant propagation
+- `fineract-core/.../domain/FineractPlatformTenant.java` — tenant value object
+- `fineract-core/.../useradministration/domain/AppUser.java` — principal entity
+- Spring Security `BasicAuthenticationFilter`, `DaoAuthenticationProvider`, `PasswordEncoderFactories`
+
+### What depends on this subsystem
+
+- **Every API resource** — assumes `SecurityContextHolder` holds an authenticated `AppUser` principal
+- `SpringSecurityPlatformSecurityContext` (in `fineract-security`) — reads `SecurityContextHolder.getContext().getAuthentication().getPrincipal()` and casts to `AppUser`
+- `TwoFactorAuthenticationFilter` — runs after `TenantAwareBasicAuthenticationFilter` and expects an authenticated context
+- `OidcFederationSecurityConfig` — alternative filter chain at `@Order(100)` that does *not* use `TenantAwareBasicAuthenticationFilter`
+
+---
+
+## Gotchas and Invariants
+
+1. **ThreadLocal must always be reset.** `TenantAwareBasicAuthenticationFilter.doFilterInternal` resets at the start *and* in the `finally` block. Any filter that populates `ThreadLocalContextUtil` without a `finally` reset will corrupt the next request on a reused thread.
+
+2. **`FIRST_REQUEST_PROCESSED` is a static mutable flag.** Writes are not synchronised. Under concurrent startup this check could run twice. The consequence is harmless (cache initialised twice) but the pattern is fragile — avoid referencing this state in tests.
+
+3. **Cache key includes tenant.** The `@Cacheable("usersByUsername")` key on `TenantAwareJpaPlatformUserDetailsService.loadUserByUsername` concatenates `tenantIdentifier + username + "ubu"`. If `ThreadLocalContextUtil.getTenant()` returns `null` (e.g., in a test), the key construction throws `NullPointerException`.
+
+4. **`eraseCredentialsAfterAuthentication(false)` is required.** The `ProviderManager` in `SecurityConfig.authenticationManagerBean()` must *not* erase credentials because `AuthenticationApiResource` reads the plaintext password from the `Authentication` credentials to build the Base64 response key.
+
+5. **OPTIONS requests bypass tenant resolution.** An `OPTIONS` preflight that lacks `Fineract-Platform-TenantId` will be silently passed through without setting a tenant context. Downstream handlers that call `ThreadLocalContextUtil.getTenant()` on an OPTIONS request will get `null`.
+
+6. **The security matcher is `/api/**` only.** Actuator, Swagger UI, and other non-`/api/` paths are not covered by this filter chain and are secured (or not) by separate configurations.

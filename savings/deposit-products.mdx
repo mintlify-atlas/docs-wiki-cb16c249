@@ -1,0 +1,449 @@
+---
+title: "Fixed & Recurring Deposit Products: Entities and Services"
+sidebarTitle: "Deposit Products"
+description: "Complete reference for FixedDepositProduct, RecurringDepositProduct, DepositAccountTermAndPreClosure, interop identifiers, and all deposit service interfaces in Apache Fineract."
+---
+
+Deposit products in Apache Fineract are layered on top of the `SavingsProduct` base class using JPA `SINGLE_TABLE` inheritance. `FixedDepositProduct` (discriminator `200`) adds term/pre-closure and interest rate chart associations; `RecurringDepositProduct` (discriminator `300`) further extends `FixedDepositProduct` with a recurring-deposit detail. At the account level, `FixedDepositAccount` and `RecurringDepositAccount` (not separate entities — they are `SavingsAccount` subclasses via the same `m_savings_account` table) carry their own copies of term and pre-closure data via `DepositAccountTermAndPreClosure`.
+
+---
+
+## Product Type Comparison
+
+| Feature | Regular Savings | Fixed Deposit (FD) | Recurring Deposit (RD) |
+|---|---|---|---|
+| JPA class | `SavingsProduct` | `FixedDepositProduct` | `RecurringDepositProduct` |
+| Discriminator | `100` | `200` | `300` |
+| DB table | `m_savings_product` | same (SINGLE_TABLE) | same |
+| Interest rate charts | via `InterestRateChart` `@ManyToMany` on `SavingsProduct` | dedicated `m_deposit_product_interest_rate_chart` join | inherited from FD |
+| Deposit term | None | `DepositProductTermAndPreClosure` | Same |
+| Recurring schedule | None | None | `DepositProductRecurringDetail` |
+| Pre-closure penalty | None | `DepositPreClosureDetail` embedded | Same |
+| API resource base path | `/v1/savingsproducts` | `/v1/fixeddepositproducts` | `/v1/recurringdepositproducts` |
+| Account API | `/v1/savingsaccounts` | `/v1/fixeddepositaccounts` | `/v1/recurringdepositaccounts` |
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsProduct.java` | Base product entity — `m_savings_product` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/FixedDepositProduct.java` | FD product entity (discriminator 200) |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/RecurringDepositProduct.java` | RD product entity (discriminator 300) |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductTermAndPreClosure.java` | Product-level term/pre-closure — no dedicated table (embedded on product) |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountTermAndPreClosure.java` | Account-level term/pre-closure — `m_deposit_account_term_and_preclosure` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositPreClosureDetail.java` | Embeddable pre-closure fields |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositTermDetail.java` | Embeddable term-range fields |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductRecurringDetail.java` | RD product recurring configuration |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountInterestRateChart.java` | Per-account chart — `m_savings_account_interest_rate_chart` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountInterestRateChartSlabs.java` | Per-account chart slabs |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductAmountDetails.java` | Min/max deposit amount constraints |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositProductAssembler.java` | Assembler for deposit product creation |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositRecurringDetail.java` | Account-level recurring detail |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/FixedDepositAccountData.java` | FD account read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/RecurringDepositAccountData.java` | RD account read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/FixedDepositProductData.java` | FD product read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/RecurringDepositProductData.java` | RD product read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/DepositAccountData.java` | Parent DTO for FD/RD accounts |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/DepositAccountWritePlatformService.java` | Write service for deposit accounts |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/DepositApplicationProcessWritePlatformService.java` | Application lifecycle for FD/RD |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/DepositProductReadPlatformService.java` | Read service for deposit products |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/FixedDepositProductWritePlatformService.java` | Write service for FD products |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/RecurringDepositProductWritePlatformService.java` | Write service for RD products |
+| `fineract-savings/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifier.java` | Interop account identifier — `interop_identifier` |
+| `fineract-savings/src/main/java/org/apache/fineract/interoperation/data/InteropAccountData.java` | Interop account DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/interoperation/data/InteropIdentifierData.java` | Interop identifier DTO |
+
+---
+
+## `SavingsProduct` Base Entity
+
+**Table:** `m_savings_product`
+**Class:** `org.apache.fineract.portfolio.savings.domain.SavingsProduct`
+**Unique constraints:** `name`, `short_name`
+
+### Core Fields
+
+| Column | Java Field | Type |
+|---|---|---|
+| `name` | `name` | `String` (unique) |
+| `short_name` | `shortName` | `String` (unique) |
+| `description` | `description` | `String(500)` |
+| `deposit_type_enum` | (discriminator) | `INTEGER` |
+| `nominal_annual_interest_rate` | `nominalAnnualInterestRate` | `BigDecimal(19,6)` |
+| `interest_compounding_period_enum` | `interestCompoundingPeriodType` | `Integer` |
+| `interest_posting_period_enum` | `interestPostingPeriodType` | `Integer` |
+| `interest_calculation_type_enum` | `interestCalculationType` | `Integer` |
+| `interest_calculation_days_in_year_type_enum` | `interestCalculationDaysInYearType` | `Integer` |
+| `min_required_opening_balance` | `minRequiredOpeningBalance` | `BigDecimal(19,6)` |
+| `lockin_period_frequency` | `lockinPeriodFrequency` | `Integer` |
+| `lockin_period_frequency_enum` | `lockinPeriodFrequencyType` | `Integer` |
+| `accounting_type` | `accountingRule` | `Integer` → `AccountingRuleType` |
+| `withdrawal_fee_for_transfer` | `withdrawalFeeApplicableForTransfer` | `boolean` |
+| `allow_overdraft` | `allowOverdraft` | `boolean` |
+| `overdraft_limit` | `overdraftLimit` | `BigDecimal(19,6)` |
+| `nominal_annual_interest_rate_overdraft` | `nominalAnnualInterestRateOverdraft` | `BigDecimal(19,6)` |
+| `min_overdraft_for_interest_calculation` | `minOverdraftForInterestCalculation` | `BigDecimal(19,6)` |
+| `enforce_min_required_balance` | `enforceMinRequiredBalance` | `boolean` |
+| `min_required_balance` | `minRequiredBalance` | `BigDecimal(19,6)` |
+| `is_lien_allowed` | `lienAllowed` | `boolean` |
+| `max_allowed_lien_limit` | `maxAllowedLienLimit` | `BigDecimal(19,6)` |
+| `min_balance_for_interest_calculation` | `minBalanceForInterestCalculation` | `BigDecimal(19,6)` |
+| `withhold_tax` | `withHoldTax` | `boolean` |
+| `tax_group_id` | `taxGroup` | `@ManyToOne TaxGroup` |
+| `is_dormancy_tracking_active` | `isDormancyTrackingActive` | `Boolean` |
+| `days_to_inactive` | `daysToInactive` | `Long` |
+| `days_to_dormancy` | `daysToDormancy` | `Long` |
+| `days_to_escheat` | `daysToEscheat` | `Long` |
+
+`charges` is a `@ManyToMany` via join table `m_savings_product_charge(savings_product_id, charge_id)`.
+
+---
+
+## `FixedDepositProduct` Entity
+
+**Class:** `org.apache.fineract.portfolio.savings.domain.FixedDepositProduct`
+**Discriminator value:** `200`
+**Table:** `m_savings_product` (SINGLE_TABLE)
+
+Additional associations beyond `SavingsProduct`:
+
+| Association | Java Field | Mapping |
+|---|---|---|
+| `DepositProductTermAndPreClosure` | `productTermAndPreClosure` | `@OneToOne(mappedBy="product", CascadeType.ALL)` |
+| `Set<InterestRateChart>` | `charts` | `@OneToMany` via join table `m_deposit_product_interest_rate_chart(deposit_product_id, interest_rate_chart_id)` |
+
+The `charts` join table uses a `unique=true` constraint on `interest_rate_chart_id`, meaning each `InterestRateChart` belongs to at most one deposit product. The `InterestRateChartAssembler` (injected as `@Transient chartAssembler`) is used only during assembly, not persisted.
+
+Static factory: `FixedDepositProduct.createNew(name, shortName, description, currency, interestRate, compoundingPeriod, postingPeriod, calculationType, daysInYearType, lockinPeriod, lockinPeriodType, accountingType, charges, productTermAndPreClosure, charts, minBalanceForInterestCalculation, withHoldTax, taxGroup)`.
+
+---
+
+## `RecurringDepositProduct` Entity
+
+**Class:** `org.apache.fineract.portfolio.savings.domain.RecurringDepositProduct`
+**Discriminator value:** `300`
+**Table:** `m_savings_product` (SINGLE_TABLE), inherits all `FixedDepositProduct` fields
+
+Additional association:
+
+| Association | Java Field | Mapping |
+|---|---|---|
+| `DepositProductRecurringDetail` | `recurringDetail` | `@OneToOne(mappedBy="product", CascadeType.ALL)` |
+
+`DepositProductRecurringDetail` holds `isMandatoryDeposit`, `allowWithdrawal`, `adjustAdvanceTowardsFuturePayments`, `recurringDepositType` — the template-level recurring constraints. The equivalent per-account object is `DepositRecurringDetail`.
+
+---
+
+## `DepositProductTermAndPreClosure` — Product-Level Term Config
+
+**Class:** `org.apache.fineract.portfolio.savings.domain.DepositProductTermAndPreClosure`
+This entity has its own table (linked via `@OneToOne` from `FixedDepositProduct`). It embeds two objects:
+
+### `DepositPreClosureDetail` (Embeddable)
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositPreClosureDetail.java`
+
+| Column | Java Field | Type |
+|---|---|---|
+| `pre_closure_penal_applicable` | `preClosurePenalApplicable` | `boolean` |
+| `pre_closure_penal_interest` | `preClosurePenalInterest` | `BigDecimal(19,6)` |
+| `pre_closure_penal_interest_on_enum` | `preClosurePenalInterestOnType` | `Integer` → `PreClosurePenalInterestOnType` |
+
+`PreClosurePenalInterestOnType` values: `WHOLE_TERM` (1), `TILL_PREMATURE_WITHDRAWAL` (2).
+
+### `DepositTermDetail` (Embeddable)
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositTermDetail.java`
+
+| Column | Java Field | Type |
+|---|---|---|
+| `min_deposit_term` | `minDepositTerm` | `Integer` |
+| `max_deposit_term` | `maxDepositTerm` | `Integer` |
+| `min_deposit_term_type_enum` | `minDepositTermType` | `Integer` → `SavingsPeriodFrequencyType` |
+| `max_deposit_term_type_enum` | `maxDepositTermType` | `Integer` → `SavingsPeriodFrequencyType` |
+| `in_multiples_of_deposit_term` | `inMultiplesOfDepositTerm` | `Integer` |
+| `in_multiples_of_deposit_term_type_enum` | `inMultiplesOfDepositTermType` | `Integer` → `SavingsPeriodFrequencyType` |
+
+---
+
+## `DepositAccountTermAndPreClosure` — Account-Level Term Data
+
+**Table:** `m_deposit_account_term_and_preclosure`
+**Class:** `org.apache.fineract.portfolio.savings.domain.DepositAccountTermAndPreClosure`
+
+This entity is the per-account snapshot of the product term configuration, created at account submission time and updated at maturity.
+
+| Column | Java Field | Type |
+|---|---|---|
+| `savings_account_id` | `account` | `@OneToOne SavingsAccount` |
+| `deposit_amount` | `depositAmount` | `BigDecimal(19,6)` |
+| `maturity_amount` | `maturityAmount` | `BigDecimal(19,6)` |
+| `maturity_date` | `maturityDate` | `LocalDate` |
+| `expected_firstdepositon_date` | `expectedFirstDepositOnDate` | `LocalDate` |
+| `deposit_period` | `depositPeriod` | `Integer` |
+| `deposit_period_frequency_enum` | `depositPeriodFrequency` | `Integer` → `SavingsPeriodFrequencyType` |
+| `on_account_closure_enum` | `onAccountClosureType` | `Integer` → `DepositAccountOnClosureType` |
+| `transfer_interest_to_linked_account` | `transferInterestToLinkedAccount` | `boolean` |
+| `transfer_to_savings_account_id` | `transferToSavingsAccountId` | `Long` |
+
+Embedded objects:
+- `@Embedded DepositPreClosureDetail preClosureDetail`
+- `@Embedded DepositTermDetail depositTermDetail`
+
+`DepositAccountOnClosureType` values: `INVALID` (0), `WITHDRAW_DEPOSIT` (100), `TRANSFER_TO_SAVINGS` (200), `REINVEST_PRINCIPAL_AND_INTEREST` (300), `REINVEST_PRINCIPAL_ONLY` (400).
+
+Static factory: `DepositAccountTermAndPreClosure.createNew(preClosureDetail, depositTermDetail, account, depositAmount, maturityAmount, maturityDate, depositPeriod, depositPeriodFrequency, expectedFirstDepositOnDate, accountOnClosureType, transferInterest, transferToSavingsId)`.
+
+---
+
+## `DepositAccountInterestRateChart` Entity
+
+**Table:** `m_savings_account_interest_rate_chart`
+**Class:** `org.apache.fineract.portfolio.savings.domain.DepositAccountInterestRateChart`
+
+When a FD or RD account is created, the applicable product `InterestRateChart` is _copied_ into a per-account chart. This decouples the account's interest calculation from future product changes.
+
+| Association | Java Field | Mapping |
+|---|---|---|
+| `InterestRateChartFields` | `chartFields` | `@Embedded` (from_date, end_date, name, description, isPrimaryGroupingByAmount) |
+| `SavingsAccount` | `account` | `@OneToOne JoinColumn(savings_account_id)` |
+| `Set<DepositAccountInterestRateChartSlabs>` | `chartSlabs` | `@OneToMany(CascadeType.ALL, FetchType.EAGER)` |
+
+Static factory `DepositAccountInterestRateChart.from(InterestRateChart productChart)` deep-copies slabs from `InterestRateChartSlab` into `DepositAccountInterestRateChartSlabs`. After copy, `updateChartSlabsReference()` updates the FK back-references.
+
+The incentive calculation entry point is on this class as well: it holds a reference to `AttributeIncentiveCalculationFactory` and `IncentiveDTO` for computing slab-level incentives at posting time.
+
+---
+
+## `FixedDepositAccountData` DTO
+
+**File:** `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/FixedDepositAccountData.java`
+**Extends:** `DepositAccountData`
+
+Key fields beyond the parent DTO:
+
+| Field | Type | Notes |
+|---|---|---|
+| `preClosurePenalApplicable` | `boolean` | |
+| `preClosurePenalInterest` | `BigDecimal` | |
+| `preClosurePenalInterestOnType` | `EnumOptionData` | WHOLE_TERM / TILL_PREMATURE_WITHDRAWAL |
+| `minDepositTerm` | `Integer` | |
+| `maxDepositTerm` | `Integer` | |
+| `minDepositTermType` | `EnumOptionData` | Days/Weeks/Months/Years |
+| `maxDepositTermType` | `EnumOptionData` | |
+| `inMultiplesOfDepositTerm` | `Integer` | |
+| `inMultiplesOfDepositTermType` | `EnumOptionData` | |
+| `depositAmount` | `BigDecimal` | Principal |
+| `maturityAmount` | `BigDecimal` | Principal + interest |
+| `maturityDate` | `LocalDate` | |
+| `depositPeriod` | `Integer` | |
+| `depositPeriodFrequency` | `EnumOptionData` | |
+| `transferToSavingsId` | `Long` | Target savings account for maturity transfer |
+| `onAccountClosure` | `EnumOptionData` | |
+| `linkedAccount` | `PortfolioAccountData` | Linked regular savings |
+| `transferInterestToSavings` | `Boolean` | |
+
+---
+
+## `RecurringDepositAccountData` DTO
+
+**File:** `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/data/RecurringDepositAccountData.java`
+**Extends:** `DepositAccountData`
+
+Additional fields beyond `FixedDepositAccountData` equivalents:
+
+| Field | Type | Notes |
+|---|---|---|
+| `mandatoryRecommendedDepositAmount` | `BigDecimal` | Instalment amount |
+| `totalOverdueAmount` | `BigDecimal` | Sum of missed instalments |
+| `noOfOverdueInstallments` | `Integer` | |
+| `isMandatoryDeposit` | `boolean` | |
+| `allowWithdrawal` | `boolean` | |
+| `adjustAdvanceTowardsFuturePayments` | `boolean` | |
+| `expectedFirstDepositOnDate` | `LocalDate` | |
+| `isCalendarInherited` | `boolean` | From group calendar |
+| `recurringFrequency` | `Integer` | |
+| `recurringFrequencyType` | `EnumOptionData` | |
+
+---
+
+## Service Interfaces
+
+### `DepositAccountWritePlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/DepositAccountWritePlatformService.java`
+
+| Method | Notes |
+|---|---|
+| `activateFDAccount(Long, JsonCommand)` | Transitions FD to ACTIVE |
+| `activateRDAccount(Long, JsonCommand)` | Transitions RD to ACTIVE |
+| `updateDepositAmountForRDAccount(Long, JsonCommand)` | Update instalment amount |
+| `depositToFDAccount(Long, JsonCommand)` | Credit to FD |
+| `depositToRDAccount(Long, JsonCommand)` | Instalment credit to RD |
+| `withdrawal(Long, JsonCommand, DepositAccountType)` | Partial withdrawal (RD) |
+| `calculateInterest(Long, DepositAccountType)` | Compute accrued interest |
+| `postInterest(Long, DepositAccountType)` | Post interest txn |
+| `undoFDTransaction` / `undoRDTransaction` | Reverse transactions |
+| `adjustFDTransaction` / `adjustRDTransaction` | Adjust transactions |
+| `closeFDAccount` / `closeRDAccount` | Normal closure at maturity |
+| `prematureCloseFDAccount` / `prematureCloseRDAccount` | Pre-mature closure with penalty |
+
+### `DepositApplicationProcessWritePlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/DepositApplicationProcessWritePlatformService.java`
+
+| Method | Notes |
+|---|---|
+| `submitFDApplication(JsonCommand)` | Create FD in pending state |
+| `submitRDApplication(JsonCommand)` | Create RD in pending state |
+| `modifyFDApplication(Long, JsonCommand)` | Pre-approval update |
+| `modifyRDApplication(Long, JsonCommand)` | |
+| `deleteApplication(Long, DepositAccountType)` | Delete pending application |
+| `approveApplication(Long, JsonCommand, DepositAccountType)` | Approve FD or RD |
+| `undoApplicationApproval(Long, JsonCommand, DepositAccountType)` | Revert approval |
+| `rejectApplication(Long, JsonCommand, DepositAccountType)` | |
+| `applicantWithdrawsFromApplication(Long, JsonCommand, DepositAccountType)` | |
+
+### `DepositProductReadPlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/DepositProductReadPlatformService.java`
+
+Provides `retrieveAll(DepositAccountType)` and `retrieveOne(Long, DepositAccountType)` returning `DepositProductData` (FD) or `RecurringDepositProductData` (RD).
+
+### `FixedDepositProductWritePlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/FixedDepositProductWritePlatformService.java`
+
+CRUD for `FixedDepositProduct`: `create(JsonCommand)`, `update(Long, JsonCommand)`, `delete(Long)`.
+
+### `RecurringDepositProductWritePlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/RecurringDepositProductWritePlatformService.java`
+
+CRUD for `RecurringDepositProduct`: `create(JsonCommand)`, `update(Long, JsonCommand)`, `delete(Long)`.
+
+---
+
+## REST API Resources
+
+### Fixed Deposit Accounts
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/FixedDepositAccountsApiResource.java`
+**Base path:** `/v1/fixeddepositaccounts`
+
+| Endpoint | Method | Notes |
+|---|---|---|
+| `/v1/fixeddepositaccounts/template` | GET | Application template |
+| `/v1/fixeddepositaccounts` | GET | List all FD accounts |
+| `/v1/fixeddepositaccounts` | POST | Submit FD application |
+| `/v1/fixeddepositaccounts/{accountId}` | GET | Retrieve one FD account |
+| `/v1/fixeddepositaccounts/calculate-fd-interest` | GET | Calculate FD interest |
+| `/v1/fixeddepositaccounts/{accountId}` | PUT | Modify FD application |
+| `/v1/fixeddepositaccounts/{accountId}` | POST `?command=` | `approve`, `undoapproval`, `reject`, `withdrawnByApplicant`, `activate`, `calculateInterest`, `postInterest`, `close`, `prematureClose` |
+| `/v1/fixeddepositaccounts/{accountId}` | DELETE | Delete pending application |
+| `/v1/fixeddepositaccounts/{accountId}/template` | GET | Closure template |
+| `/v1/fixeddepositaccounts/downloadtemplate` | GET | Bulk import template |
+| `/v1/fixeddepositaccounts/uploadtemplate` | POST | Bulk import |
+
+**Transactions resource:**
+File: `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/FixedDepositAccountTransactionsApiResource.java`
+
+### Recurring Deposit Accounts
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/RecurringDepositAccountsApiResource.java`
+**Base path:** `/v1/recurringdepositaccounts`
+
+| Endpoint | Method | Notes |
+|---|---|---|
+| `/v1/recurringdepositaccounts/template` | GET | |
+| `/v1/recurringdepositaccounts` | GET | List |
+| `/v1/recurringdepositaccounts` | POST | Submit RD application |
+| `/v1/recurringdepositaccounts/{accountId}` | GET | Retrieve one |
+| `/v1/recurringdepositaccounts/{accountId}` | PUT | Modify |
+| `/v1/recurringdepositaccounts/{accountId}` | POST `?command=` | Same commands as FD; also `updateDepositAmount` |
+| `/v1/recurringdepositaccounts/{accountId}` | DELETE | |
+| `/v1/recurringdepositaccounts/{accountId}/template` | GET | Closure template |
+
+### Deposit Products
+
+**FD Products:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/FixedDepositProductsApiResource.java` → `/v1/fixeddepositproducts`
+
+**RD Products:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/RecurringDepositProductsApiResource.java` → `/v1/recurringdepositproducts`
+
+Both support CRUD: GET template, GET list, POST create, GET `{productId}`, PUT update, DELETE.
+
+---
+
+## Interoperability: `InteropIdentifier` and `InteropAccountData`
+
+Apache Fineract supports Mojaloop/FSPIOP interoperability via two classes in `fineract-savings`.
+
+### `InteropIdentifier`
+
+**Table:** `interop_identifier`
+**File:** `fineract-savings/src/main/java/org/apache/fineract/interoperation/domain/InteropIdentifier.java`
+
+Unique constraints: `(account_id, type)` and `(type, a_value, sub_value_or_type)`.
+
+| Column | Java Field | Type |
+|---|---|---|
+| `account_id` | `account` | `@ManyToOne SavingsAccount` |
+| `type` | `type` | `InteropIdentifierType` (enum, stored as String) |
+| `a_value` | `value` | `String(128)` |
+| `sub_value_or_type` | `subType` | `String(128)`, nullable |
+| `created_by` | `createdBy` | `String(32)` |
+| `created_on` | `createdOn` | `LocalDateTime` |
+| `modified_by` | `modifiedBy` | `String(32)` |
+| `modified_on` | `modifiedOn` | `LocalDateTime` |
+
+`InteropIdentifierType` values include `MSISDN`, `ACCOUNT_ID`, `EMAIL`, `PERSONAL_ID`, `BUSINESS`, `DEVICE`, `IBAN`, `ALIAS`. Each savings account can have one identifier per type. These are used by mobile-money switch integrations to look up the underlying Fineract account.
+
+`SavingsAccount` holds a `List<InteropIdentifier> identifiers` (`@OneToMany(CascadeType.ALL, mappedBy="account")`).
+
+### `InteropAccountData`
+
+**File:** `fineract-savings/src/main/java/org/apache/fineract/interoperation/data/InteropAccountData.java`
+**Extends:** `CommandProcessingResult`
+
+Read-only DTO exposed to interop API consumers:
+
+| Field | Type | Notes |
+|---|---|---|
+| `accountId` | `String` | Account number |
+| `savingProductId` | `String` | Product ID as string |
+| `productName` | `String` | |
+| `shortProductName` | `String` | |
+| `currency` | `String` | ISO currency code |
+| `accountBalance` | `BigDecimal` | |
+| `availableBalance` | `BigDecimal` | Balance minus on-hold funds |
+| `status` | `SavingsAccountStatusType` | |
+| `subStatus` | `SavingsAccountSubStatusEnum` | NONE / INACTIVE / DORMANT / ESCHEAT / BLOCK / BLOCK_CREDIT / BLOCK_DEBIT |
+| `accountType` | `AccountType` | INDIVIDUAL / JLG / GROUP |
+| `depositType` | `DepositAccountType` | SAVINGS / FIXED_DEPOSIT / RECURRING_DEPOSIT |
+
+`InteropIdentifierData` (file: `fineract-savings/src/main/java/org/apache/fineract/interoperation/data/InteropIdentifierData.java`) is the DTO form of `InteropIdentifier`.
+
+---
+
+## Deposit-Specific Exceptions
+
+| Class | Package |
+|---|---|
+| `DepositAccountNotFoundException` | `org.apache.fineract.portfolio.savings.exception` |
+| `DepositAccountInterestRateChartNotFoundException` | `org.apache.fineract.portfolio.savings.exception` |
+| `DepositAccountTransactionNotAllowedException` | `org.apache.fineract.portfolio.savings.exception` |
+| `FixedDepositProductNotFoundException` | `org.apache.fineract.portfolio.savings.exception` |
+| `RecurringDepositProductNotFoundException` | `org.apache.fineract.portfolio.savings.exception` |
+
+---
+
+## Gotchas & Invariants
+
+- **Chart copy vs. product chart:** When a deposit account is created, `DepositAccountInterestRateChart.from(productChart)` _clones_ the product chart into `m_savings_account_interest_rate_chart`. Updates to the product chart after account creation do **not** propagate. Reopen or close-and-reopen is the only way to refresh.
+- **`DepositProductTermAndPreClosure` has no dedicated table:** Its fields are embedded in the product entity row via `@Embedded`-like delegation. However, it is a real `@Entity` with its own identity column. Do not confuse with `@Embeddable`.
+- **Maturity instruction:** `onAccountClosureType` stored in `DepositAccountTermAndPreClosure.on_account_closure_enum` drives post-maturity behavior. Code `300`/`400` (reinvest) triggers a new FD account creation.
+- **Pre-mature closure penalty:** Calculated by comparing the actual held period against the minimum deposit term using `DepositTermDetail.depositPeriod(start, end)`. If `preClosurePenalApplicable=false`, no reduction is applied.
+- **SINGLE_TABLE inheritance for `SavingsProduct`:** All three product types share `m_savings_product`. Adding a column to `FixedDepositProduct` that is NOT in `SavingsProduct` requires a nullable column in `m_savings_product` — Liquibase changesets must reflect this.
+- **RD instalments:** `DepositRecurringDetail` on the account holds `isMandatoryDeposit`. If `true`, missing an instalment increments `totalOverdueAmount`. The instalment tracking logic lives in the domain object, not in a separate transaction table.

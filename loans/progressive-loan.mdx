@@ -1,0 +1,504 @@
+---
+title: "Progressive Loan Schedule Engine & Transaction Processor"
+sidebarTitle: "Progressive Loans"
+description: "Deep reference for fineract-progressive-loan: EMI calculator, RepaymentPeriod/InterestPeriod model, AdvancedPaymentScheduleTransactionProcessor, buy-down fees, and capitalized income."
+---
+
+Progressive loans in Apache Fineract use a **per-period interest recalculation model** where each repayment period's EMI is computed dynamically from the outstanding balance, rather than being fixed at origination as in cumulative (classical) loans. This enables precise handling of mid-period disbursements, capitalized income, chargebacks, interest pauses, and re-aging without requiring a full schedule rebuild. The implementation lives in the `fineract-progressive-loan` module under `org.apache.fineract.portfolio`.
+
+---
+
+## Progressive vs. Cumulative Loans
+
+| Dimension | Cumulative (classical) | Progressive |
+|-----------|----------------------|-------------|
+| Interest model | Fixed from origination | Re-calculated per period from outstanding balance |
+| Payment allocation | Simple priority order | Configurable via `LoanPaymentAllocationRule` and `LoanCreditAllocationRule` |
+| Transaction processor | `*TransactionProcessor` (one of several legacy strategies) | `AdvancedPaymentScheduleTransactionProcessor` |
+| Schedule generator | `DefaultScheduleGenerator` | `ProgressiveLoanScheduleGenerator` |
+| Persisted interest model | None | `m_loan_progressive_model` (`ProgressiveLoanModel`) |
+| EMI calculator | None | `ProgressiveEMICalculator` implementing `EMICalculator` |
+| Mid-period events | Not supported inline | `addDisbursement`, `addCapitalizedIncome`, `addBalanceCorrection`, `changeInterestRate` |
+
+---
+
+## File Inventory
+
+| File | Package |
+|------|---------|
+| `ProgressiveLoanScheduleGenerator.java` | `loanaccount.loanschedule.domain` |
+| `EMICalculator.java` | `loanproduct.calc` |
+| `ProgressiveEMICalculator.java` | `loanproduct.calc` |
+| `ProgressiveLoanInterestScheduleModel.java` | `loanproduct.calc.data` |
+| `RepaymentPeriod.java` | `loanproduct.calc.data` |
+| `InterestPeriod.java` | `loanproduct.calc.data` |
+| `AdvancedPaymentScheduleTransactionProcessor.java` | `loanaccount.domain.transactionprocessor.impl` |
+| `ProgressiveTransactionCtx.java` | `loanaccount.domain.transactionprocessor.impl` |
+| `ProgressiveLoanModel.java` | `loanaccount.domain` |
+| `ProgressiveLoanModelProcessingService.java` | `loanaccount.service` |
+| `ProgressiveLoanModelRecalculationService.java` | `loanaccount.service` |
+| `LoanBuyDownFeeBalance.java` | `loanaccount.domain` |
+| `LoanCapitalizedIncomeBalance.java` | `loanaccount.domain` |
+| `LoanBuyDownFeeApiResource.java` | `loanaccount.api` |
+| `LoanCapitalizedIncomeApiResource.java` | `loanaccount.api` |
+| `BuyDownFeePlatformService.java` | `loanaccount.service` |
+| `BuyDownFeeReadPlatformService.java` | `loanaccount.service` |
+| `BuyDownFeeReadPlatformServiceImpl.java` | `loanaccount.service` |
+| `BuyDownFeeWritePlatformServiceImpl.java` | `loanaccount.service` |
+| `CapitalizedIncomeBalanceReadService.java` | `loanaccount.service` |
+| `CapitalizedIncomeBalanceReadServiceImpl.java` | `loanaccount.service` |
+| `CapitalizedIncomeWritePlatformServiceImpl.java` | `loanaccount.service` |
+| `LoanSchedulePlan.java` | `loanaccount.loanschedule.data` |
+| `LoanSchedulePlanPeriod.java` | `loanaccount.loanschedule.data` |
+| `LoanSchedulePlanRepaymentPeriod.java` | `loanaccount.loanschedule.data` |
+| `LoanSchedulePlanDisbursementPeriod.java` | `loanaccount.loanschedule.data` |
+| `LoanSchedulePlanDownPaymentPeriod.java` | `loanaccount.loanschedule.data` |
+| `AdvancedPaymentScheduleTransactionProcessorCondition.java` | `loanaccount.starter` |
+| `ProgressiveLoanAccountConfiguration.java` | `loanaccount.starter` |
+| `ProgressiveLoanInterestScheduleModelParserService.java` | `loanaccount.service` |
+| `ProgressiveLoanInterestScheduleModelParserServiceGsonImpl.java` | `loanaccount.service` |
+| `InterestScheduleModelRepositoryWrapper.java` | `loanaccount.service` |
+| `InterestScheduleModelRepositoryWrapperImpl.java` | `loanaccount.service` |
+| `ProgressivePossibleNextRepaymentCalculationServiceImpl.java` | `delinquency.service` |
+
+---
+
+## `ProgressiveLoanScheduleGenerator`
+
+Class at `fineract-progressive-loan/…/loanaccount/loanschedule/domain/ProgressiveLoanScheduleGenerator.java`. Implements `LoanScheduleGenerator`. Registered as a Spring `@Component`.
+
+**Constructor dependencies:**
+- `ScheduledDateGenerator scheduledDateGenerator`
+- `EMICalculator emiCalculator` (injects `ProgressiveEMICalculator`)
+- `InterestScheduleModelRepositoryWrapper interestScheduleModelRepositoryWrapper`
+- `LoanTransactionProcessingService loanTransactionProcessingService` (optional `@Autowired`)
+
+**Key methods:**
+
+| Method | Signature (simplified) | Purpose |
+|--------|----------------------|---------|
+| `generate` | `(MathContext mc, LoanRepaymentScheduleModelData modelData) → LoanSchedulePlan` | Public entry point for preview/plan |
+| `generate` | `(MathContext mc, LoanApplicationTerms, Set<LoanCharge>, HolidayDetailDTO) → LoanScheduleModel` | Full schedule generation |
+
+**Algorithm overview:**
+1. Assemble `LoanApplicationTerms` from `LoanRepaymentScheduleModelData`.
+2. Determine `periodStartDate` — either the disbursement date or submission date depending on `RepaymentStartDateType`.
+3. Build `LoanScheduleParams` with currency, charges, and zero outstanding.
+4. For each scheduled period (via `ScheduledDateGenerator`), create a `LoanScheduleModelRepaymentPeriod`.
+5. Hand all periods to `EMICalculator.generatePeriodInterestScheduleModel(periods, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` to produce a `ProgressiveLoanInterestScheduleModel`.
+6. Apply disbursements via `EMICalculator.addDisbursement(model, disbursementDueDate, disbursedAmount)`.
+7. Recalculate EMIs across all periods using `ProgressiveLoanInterestScheduleModel` — the model handles forward-propagation automatically via the `RepaymentPeriod.previous` linked list.
+8. Convert the model to a `LoanScheduleModel` by iterating `model.repaymentPeriods()` and extracting `getDuePrincipal()`, `getDueInterest()`, `getOutstandingLoanBalance()`.
+9. Optionally, reprocess existing loan transactions if `loanTransactionProcessingService` is present (used when regenerating schedule for an active loan).
+
+---
+
+## `EMICalculator` Interface
+
+Interface at `fineract-progressive-loan/…/loanproduct/calc/EMICalculator.java`.
+
+| Method | Description |
+|--------|-------------|
+| `generatePeriodInterestScheduleModel(periods, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` | Builds model from `LoanScheduleModelRepaymentPeriod` list |
+| `generateInstallmentInterestScheduleModel(installments, loanProductRelatedDetail, installmentAmountInMultiplesOf, mc)` | Builds model from persisted `RepaymentScheduleInstallmentData` list |
+| `findRepaymentPeriod(model, fromDate, dueDate)` | Locates a period by date range |
+| `addDisbursement(model, disbursementDueDate, disbursedAmount)` | Applies a disbursement and recalculates EMIs forward |
+| `addCapitalizedIncome(model, transactionDueDate, transactionAmount)` | Applies capitalized income as principal increase |
+| `changeInterestRate(model, newInterestSubmittedOnDate, newInterestRate)` | Changes rate and recalculates from change date |
+| `addRepaymentPeriods(model, submittedOnDate, count, alreadyProcessed)` | Extends loan term |
+| `addBalanceCorrection(model, balanceCorrectionDate, amount)` | Adjusts outstanding balance (positive = increase, negative = decrease) |
+| `payInterest(model, fromDate, dueDate, transactionDate, amount)` | Records interest payment on a period |
+| `payPrincipal(model, fromDate, dueDate, transactionDate, amount)` | Records principal payment on a period |
+| `creditPrincipal(model, transactionDate, amount)` | Credits principal (e.g., chargeback) — increases outstanding |
+| `creditInterest(model, transactionDate, amount)` | Credits interest (e.g., chargeback) |
+
+---
+
+## `ProgressiveEMICalculator`
+
+Class at `fineract-progressive-loan/…/loanproduct/calc/ProgressiveEMICalculator.java`. Final class, `@Component`, `@RequiredArgsConstructor`. The sole implementation of `EMICalculator`.
+
+**EMI Formula:**
+
+The EMI for a period is calculated using the standard annuity formula:
+
+```
+EMI = P × r × (1+r)^n / ((1+r)^n - 1)
+```
+
+Where:
+- `P` = outstanding principal at period start
+- `r` = periodic interest rate = annual rate / 365 × days-in-period (respects `DaysInMonthType` and `DaysInYearType`)
+- `n` = number of remaining periods
+
+The rate factor per interest period is computed as:
+```
+rateFactor = annualRate / 100 / daysInYear × daysInPeriod
+```
+
+`rateFactorTillPeriodDueDate` carries the accumulated factor from the start of the repayment period to its due date, used in pro-rata interest calculations within split interest periods.
+
+**Key internal constants:**
+- `DIVISOR_100 = new BigDecimal("100")` — divides annual percentage rate
+- `ONE_WEEK_IN_DAYS = BigDecimal.valueOf(7)` — used for weekly period detection
+
+**`generateInterestScheduleModel` (private):**
+Creates `RepaymentPeriod` objects from a generic list using `from` / `to` date extractors, chains them via `RepaymentPeriod.create(prev, fromDate, dueDate, zero, mc, loanProductRelatedDetail)`, and wraps them in `ProgressiveLoanInterestScheduleModel`.
+
+---
+
+## `ProgressiveLoanInterestScheduleModel`
+
+Class at `fineract-progressive-loan/…/loanproduct/calc/data/ProgressiveLoanInterestScheduleModel.java`. Annotated `@Data @Accessors(fluent = true) @AllArgsConstructor`. Current `modelVersion = "2"`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `repaymentPeriods` | `List<RepaymentPeriod>` | Ordered linked list of periods |
+| `interestRates` | `TreeSet<InterestRate>` | Reverse-ordered set (newest first) of rate change events |
+| `loanProductRelatedDetail` | `ILoanConfigurationDetails` | `@JsonExclude` |
+| `installmentAmountInMultiplesOf` | `Integer` | Rounding increment for EMI |
+| `mc` | `MathContext` | `@JsonExclude` |
+| `zero` | `Money` | `@JsonExclude` convenience |
+| `modifiers` | `Map<LoanInterestScheduleModelModifiers, Boolean>` | Feature flags: `COPY`, `EMI_RECALCULATION`, `INTEREST_PAUSE_FOR_EMI_CALCULATION`, `INTEREST_RECALCULATION_ENABLED` |
+| `lastOverdueBalanceChange` | `LocalDate` | Tracks last time overdue correction was applied |
+| `overdueCorrections` | `List<OverdueBalanceCorrection>` | Deferred overdue balance adjustments |
+
+This model is serialised to JSON (via Gson, not Jackson) and persisted in `m_loan_progressive_model.json_model`. The parser service `ProgressiveLoanInterestScheduleModelParserServiceGsonImpl` handles serialisation and deserialisation.
+
+---
+
+## `RepaymentPeriod`
+
+Class at `fineract-progressive-loan/…/loanproduct/calc/data/RepaymentPeriod.java`. The central node of the interest model.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `previous` | `RepaymentPeriod` | `@JsonExclude`; nullable; forms a linked list |
+| `fromDate` | `LocalDate` | Inclusive start |
+| `dueDate` | `LocalDate` | Inclusive end |
+| `interestPeriods` | `List<InterestPeriod>` | Sub-periods within this repayment window |
+| `emi` | `Money` | Current target EMI |
+| `originalEmi` | `Money` | EMI at origination (before adjustments) |
+| `paidPrincipal` | `Money` | Accumulated principal paid |
+| `paidInterest` | `Money` | Accumulated interest paid |
+| `futureUnrecognizedInterest` | `Money` | Interest deferred to future periods |
+| `totalDisbursedAmount` | `Money` | Disbursements in this period |
+| `totalCapitalizedIncomeAmount` | `Money` | Capitalized income in this period |
+| `creditedPrincipalMovedDueReAge` | `Money` | Re-aging principal movement |
+| `creditedInterestMovedDueReAge` | `Money` | Re-aging interest movement |
+| `fixedInterest` | `Money` | Pre-computed interest for re-aged periods |
+| `isInterestMovedUpward` | boolean | Interest pushed forward due to early repayment |
+| `isInterestMovedDownward` | boolean | Interest moved back (re-age) |
+| `interestPaymentGrace` | boolean | No interest charged this period |
+| `reAged` | boolean | Period has been re-aged |
+| `reAgedEarlyRepaymentHolder` | boolean | Placeholder period for re-age early repayment |
+| `mc` | `MathContext` | `@JsonExclude` |
+| `loanProductRelatedDetail` | `ILoanConfigurationDetails` | `@JsonExclude` |
+
+**Key computed methods:**
+
+| Method | Returns | Logic |
+|--------|---------|-------|
+| `getRateFactorPlus1()` | `BigDecimal` | Σ `interestPeriods.rateFactor` + 1; memoised |
+| `getCalculatedDueInterest()` | `Money` | Σ interest periods' `getCalculatedDueInterest()` + fixed + unrecognized; memoised |
+| `getDueInterest()` | `Money` | `min(calculatedDueInterest, EMI + credits + futureUnrecognized)` or `paidInterest`; memoised |
+| `getDuePrincipal()` | `Money` | `max(EMI + credits + futureUnrecognized − dueInterest, paidPrincipal)` |
+| `getCalculatedDuePrincipal()` | `Money` | `EMI + credits + futureUnrecognized − calculatedDueInterest` |
+| `getOutstandingLoanBalance()` | `Money` | Last interest period balance + corrections + disbursement + paid − due; memoised |
+| `getUnrecognizedInterest()` | `Money` | `calculatedDueInterest − dueInterest` (excess interest that couldn't fit in EMI) |
+| `isFullyPaid()` | `boolean` | `EMI + credits + futureUnrecognized == totalPaidAmount` |
+
+Static factory methods: `RepaymentPeriod.create(prev, fromDate, dueDate, emi, mc, detail)`, `RepaymentPeriod.copy(...)`, `RepaymentPeriod.copyWithoutPaidAmounts(...)`, `RepaymentPeriod.empty(...)`.
+
+---
+
+## `InterestPeriod`
+
+Class at `fineract-progressive-loan/…/loanproduct/calc/data/InterestPeriod.java`. Represents a sub-interval within a `RepaymentPeriod` (splits occur on disbursement dates, interest rate changes, or interest pause boundaries).
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `repaymentPeriod` | `RepaymentPeriod` | `@JsonExclude` back-reference |
+| `fromDate` | `LocalDate` | Start of sub-interval |
+| `dueDate` | `LocalDate` | End of sub-interval |
+| `rateFactor` | `BigDecimal` | Δ rate factor contribution for this period |
+| `rateFactorTillPeriodDueDate` | `BigDecimal` | Accumulated rate from period start to repayment due date |
+| `creditedPrincipal` | `Money` | Chargeback / Credit Balance Refund principal |
+| `creditedInterest` | `Money` | Chargeback interest |
+| `disbursementAmount` | `Money` | Mid-period disbursement |
+| `balanceCorrectionAmount` | `Money` | Overdue balance correction (positive or negative) |
+| `outstandingLoanBalance` | `Money` | Balance at start of this sub-interval |
+| `capitalizedIncomePrincipal` | `Money` | Capitalized income applied in this sub-interval |
+| `mc` | `MathContext` | `@JsonExclude` |
+| `isPaused` | `boolean` | If true, no interest calculated (interest pause) |
+
+**Balance propagation:** `updateOutstandingLoanBalance()` walks backward to the previous `RepaymentPeriod`'s last `InterestPeriod` (or the previous sub-interval) to chain outstanding balances.
+
+**Interest calculation (`getCalculatedDueInterest`):**
+- If `isPaused` or `repaymentPeriod.isReAged()`: returns `creditedInterest.amount`.
+- Otherwise uses `InterestMethod` (FLAT or DECLINING_BALANCE) to compute:
+  ```
+  baseAmount × rateFactorTillPeriodDueDate / lengthTillPeriodDueDate × length
+  ```
+
+Static factory methods: `InterestPeriod.withEmptyAmounts(repaymentPeriod, fromDate, dueDate)`, `InterestPeriod.copy(...)`, `InterestPeriod.empty(...)`.
+
+**Relationship to `RepaymentPeriod`:** A `RepaymentPeriod` always contains **at least one** `InterestPeriod` spanning its full `fromDate`–`dueDate`. Additional `InterestPeriod` entries are inserted by `ProgressiveEMICalculator` whenever a mid-period event occurs (disbursement, rate change, pause). The `findInterestPeriod(transactionDate)` method on `RepaymentPeriod` returns the matching sub-interval.
+
+---
+
+## `AdvancedPaymentScheduleTransactionProcessor`
+
+Class at `fineract-progressive-loan/…/domain/transactionprocessor/impl/AdvancedPaymentScheduleTransactionProcessor.java`. The progressive-loan transaction processor. Distinct from all cumulative processors (which extend `AbstractLoanRepaymentScheduleTransactionProcessor`).
+
+**How it differs from cumulative processors:**
+- Carries and mutates a `ProgressiveLoanInterestScheduleModel` through all transaction operations.
+- Uses `ProgressiveTransactionCtx` (not `TransactionCtx`) to pass state between allocation steps.
+- Applies payment allocation rules from `LoanPaymentAllocationRule` and credit allocation rules from `LoanCreditAllocationRule` defined on the loan product, configuring per-period payment ordering (e.g., PENALTY → FEE → INTEREST → PRINCIPAL).
+- Handles chargebacks by calling `EMICalculator.creditPrincipal / creditInterest`, which creates a virtual EMI increase on the affected period.
+- Handles re-aging by rebalancing principal and interest across periods via `moveOutstandingDueToReAging()`.
+- `reprocessProgressiveLoanTransactions(disbursementDate, tillDate, loanTransactions, currency, installments, activeCharges)` → `Pair<ChangedTransactionDetail, ProgressiveLoanInterestScheduleModel>` — the primary entry point used by `ProgressiveLoanModelRecalculationService`.
+
+### `AdvancedPaymentScheduleTransactionProcessorCondition`
+
+Class at `fineract-progressive-loan/…/loanaccount/starter/AdvancedPaymentScheduleTransactionProcessorCondition.java`. Extends `PropertiesCondition`.
+
+```java
+@Override
+protected boolean matches(FineractProperties properties) {
+    return properties.getLoan().getTransactionProcessor().getAdvancedPaymentStrategy().isEnabled();
+}
+```
+
+The corresponding property is `fineract.loan.transaction-processor.advanced-payment-strategy.enabled`. When false, `AdvancedPaymentScheduleTransactionProcessor` is not registered as a bean.
+
+---
+
+## `ProgressiveTransactionCtx`
+
+Class at `fineract-progressive-loan/…/domain/transactionprocessor/impl/ProgressiveTransactionCtx.java`. Extends `TransactionCtx`.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `model` | `ProgressiveLoanInterestScheduleModel` | Live interest schedule being mutated |
+| `alreadyProcessedTransactions` | `List<LoanTransaction>` | Transactions applied so far in this run |
+| `sumOfInterestRefundAmount` | `Money` | Running total of interest refunds |
+| `isChargedOff` | `boolean` | Loan is in charge-off state |
+| `isWrittenOff` | `boolean` | Loan has been written off |
+| `isContractTerminated` | `boolean` | Early termination flag |
+| `isPrepayAttempt` | `boolean` | Current transaction is a prepayment |
+| `skipRepaymentScheduleInstallments` | `List<LoanRepaymentScheduleInstallment>` | Installments to skip processing |
+| `processedLoanChargeIds` | `List<Long>` | IDs of charges already processed in this context |
+
+---
+
+## `ProgressiveLoanModel` Entity (`m_loan_progressive_model`)
+
+Class at `fineract-progressive-loan/…/loanaccount/domain/ProgressiveLoanModel.java`. Extends `AbstractPersistableCustom<Long>`. One row per loan.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `loan_id` | `loan` (OneToOne FK) | Unique |
+| `json_model` | `jsonModel` | `columnDefinition = "text"` — serialised `ProgressiveLoanInterestScheduleModel` |
+| `business_date` | `businessDate` | Date the model was computed for |
+| `last_modified_on_utc` | `lastModifiedDate` | `OffsetDateTime` |
+| `json_model_version` | `jsonModelVersion` | Version string (current: `"2"`) |
+| `version` | `version` (int) | Optimistic lock |
+
+---
+
+## `ProgressiveLoanModelProcessingService`
+
+Class at `fineract-progressive-loan/…/loanaccount/service/ProgressiveLoanModelProcessingService.java`.
+
+Manages the lifecycle of persisted `ProgressiveLoanModel` records. Only operates on loans with status in `{ACTIVE, CLOSED_OBLIGATIONS_MET, CLOSED_WRITTEN_OFF, OVERPAID}`.
+
+| Method | Description |
+|--------|-------------|
+| `hasValidModel(Long loanId, String modelVersion)` | Returns true if stored model matches requested version |
+| `findLoanIdsRequiringModelRecalculation(List<Long> loanIds, String modelVersion)` | Batch query for stale models |
+| `recalculateModelAndSave(Long loanId)` | Delegates to `ProgressiveLoanModelRecalculationService`, then writes via `InterestScheduleModelRepositoryWrapper` |
+| `allowedLoanStatuses(Long loanId)` | Pre-check before recalculation |
+
+`recalculateModelAndSave` runs in `REQUIRES_NEW` propagation to isolate writes.
+
+---
+
+## `ProgressiveLoanModelRecalculationService`
+
+Class at `fineract-progressive-loan/…/loanaccount/service/ProgressiveLoanModelRecalculationService.java`.
+
+```java
+ProgressiveLoanInterestScheduleModel getRecalculatedModel(Long loanId, LocalDate tillDate)
+```
+
+1. Loads `Loan` entity.
+2. Looks up `LoanRepaymentScheduleTransactionProcessor` via `LoanRepaymentScheduleTransactionProcessorFactory`.
+3. Checks if the processor is an `AdvancedPaymentScheduleTransactionProcessor` instance; returns `null` if not.
+4. Loads non-reversed transactions via `LoanTransactionRepository.findNonReversedTransactionsForReprocessingByLoan(loan)`.
+5. Calls `advancedPaymentScheduleTransactionProcessor.reprocessProgressiveLoanTransactions(disbursementDate, tillDate, transactions, currency, installments, charges)`.
+6. Returns the right side of the `Pair<ChangedTransactionDetail, ProgressiveLoanInterestScheduleModel>`.
+
+Runs in `REQUIRES_NEW` read-only propagation.
+
+---
+
+## Buy-Down Fees
+
+A **buy-down fee** is an upfront payment by the originator that subsidises the loan's interest rate. It is amortised over the loan term.
+
+### `LoanBuyDownFeeBalance` Entity (`m_loan_buy_down_fee_balance`)
+
+Defined in `fineract-progressive-loan/…/loanaccount/domain/LoanBuyDownFeeBalance.java`.
+
+| Column | Field | Notes |
+|--------|-------|-------|
+| `loan_id` | `loan` | FK |
+| `loan_transaction_id` | `loanTransaction` | FK — the originating buy-down fee transaction |
+| `amount` | `amount` | Original fee amount; precision 19, scale 6 |
+| `date` | `date` | Effective date |
+| `unrecognized_amount` | `unrecognizedAmount` | Remaining unamortised balance |
+| `charged_off_amount` | `chargedOffAmount` | Amount charged off |
+| `amount_adjustment` | `amountAdjustment` | Adjustment entries |
+| `is_deleted` | `deleted` | Soft delete |
+| `is_closed` | `closed` | Fully amortised flag |
+
+### `BuyDownFeePlatformService`
+
+Interface at `fineract-progressive-loan/…/loanaccount/service/BuyDownFeePlatformService.java`.
+
+```java
+CommandProcessingResult makeLoanBuyDownFee(Long loanId, JsonCommand command);
+CommandProcessingResult buyDownFeeAdjustment(Long loanId, Long buyDownFeeTransactionId, JsonCommand command);
+```
+
+Implementation: `BuyDownFeeWritePlatformServiceImpl.java`.
+
+### `LoanBuyDownFeeApiResource` Endpoints
+
+Base path `/v1/loans`. All endpoints require `READ` permission on `LOAN`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/{loanId}/buydown-fees` | List all buy-down fee amortisation details for loan |
+| GET | `/external-id/{loanExternalId}/buydown-fees` | Same, by external ID |
+| GET | `/{loanId}/buydown-fees/{loanTransactionId}` | Get allocation data for specific transaction |
+| GET | `/external-id/{loanExternalId}/buydown-fees/{loanTransactionId}` | By loan external ID |
+| GET | `/{loanId}/buydown-fees/external-id/{loanTransactionExternalId}` | By transaction external ID |
+| GET | `/external-id/{loanExternalId}/buydown-fees/external-id/{loanTransactionExternalId}` | Both external IDs |
+
+Returns `BuyDownFeeAmortizationDetails` (list) or `LoanAmortizationAllocationData` (single transaction).
+
+---
+
+## Capitalized Income
+
+**Capitalized income** converts income (e.g., a fee or premium) into principal, increasing the outstanding balance and spreading its amortisation over the remaining loan term.
+
+### `LoanCapitalizedIncomeBalance` Entity (`m_loan_capitalized_income_balance`)
+
+Defined in `fineract-progressive-loan/…/loanaccount/domain/LoanCapitalizedIncomeBalance.java`. Same column structure as `LoanBuyDownFeeBalance`:
+
+| Column | Field |
+|--------|-------|
+| `loan_id` | `loan` |
+| `loan_transaction_id` | `loanTransaction` |
+| `amount` | `amount` |
+| `date` | `date` |
+| `unrecognized_amount` | `unrecognizedAmount` |
+| `charged_off_amount` | `chargedOffAmount` |
+| `amount_adjustment` | `amountAdjustment` |
+| `is_deleted` | `deleted` |
+| `is_closed` | `closed` |
+
+### `LoanCapitalizedIncomeCalculationType` Enum
+
+Defined in `fineract-loan/…/loanaccount/domain/LoanCapitalizedIncomeCalculationType.java` (in the core loan module).
+
+| Value | Code | Human readable |
+|-------|------|---------------|
+| `FLAT` | `loanCapitalizedIncomeCalculationType.flat` | `"Flat"` |
+
+### `LoanCapitalizedIncomeApiResource` Endpoints
+
+Base path `/v1/loans`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/{loanId}/deferredincome` | Deprecated; fetch capitalized income summary |
+| GET | `/external-id/{loanExternalId}/deferredincome` | Deprecated; by external ID |
+| GET | `/{loanId}/capitalized-incomes` | List capitalized income details |
+| GET | `/external-id/{loanExternalId}/capitalized-incomes` | By external ID |
+| GET | `/{loanId}/capitalized-incomes/{loanTransactionId}` | Allocation data for transaction |
+| GET | `/external-id/{loanExternalId}/capitalized-incomes/{loanTransactionId}` | By loan external ID |
+| GET | `/{loanId}/capitalized-incomes/external-id/{loanTransactionExternalId}` | By transaction external ID |
+| GET | `/external-id/{loanExternalId}/capitalized-incomes/external-id/{loanTransactionExternalId}` | Both external IDs |
+
+---
+
+## `LoanSchedulePlan` and `LoanSchedulePlanPeriod`
+
+`LoanSchedulePlan` is at `fineract-progressive-loan/…/loanaccount/loanschedule/data/LoanSchedulePlan.java`. It is the lightweight, API-facing schedule output produced from a `LoanScheduleModel`. Created via `LoanSchedulePlan.from(LoanScheduleModel model)`.
+
+**`LoanSchedulePlan` fields:**
+
+| Field | Type |
+|-------|------|
+| `periods` | `List<LoanSchedulePlanPeriod>` |
+| `currency` | `CurrencyData` |
+| `loanTermInDays` | `int` |
+| `totalDisbursedAmount` | `BigDecimal` |
+| `totalPrincipalAmount` | `BigDecimal` |
+| `totalInterestAmount` | `BigDecimal` |
+| `totalFeeAmount` | `BigDecimal` |
+| `totalPenaltyAmount` | `BigDecimal` |
+| `totalRepaymentAmount` | `BigDecimal` |
+| `totalOutstandingAmount` | `BigDecimal` |
+
+**`LoanSchedulePlanPeriod` interface** (at `loanschedule/data/LoanSchedulePlanPeriod.java`):
+```java
+Integer periodNumber();
+LocalDate periodFromDate();
+LocalDate periodDueDate();
+```
+
+Concrete subtypes: `LoanSchedulePlanRepaymentPeriod`, `LoanSchedulePlanDisbursementPeriod`, `LoanSchedulePlanDownPaymentPeriod` — each carries type-specific amount fields.
+
+---
+
+## Progressive Schedule Generation Flow
+
+```mermaid
+flowchart TD
+    REQ[API / Loan Approval] -->|calls| GEN[ProgressiveLoanScheduleGenerator.generate]
+    GEN -->|assembles| TERMS[LoanApplicationTerms]
+    TERMS -->|scheduled dates| SDG[ScheduledDateGenerator]
+    SDG -->|period list| MODEL_BUILD[EMICalculator.generatePeriodInterestScheduleModel]
+    MODEL_BUILD -->|creates| MODEL[ProgressiveLoanInterestScheduleModel\n+ List of RepaymentPeriod\n  each with one InterestPeriod]
+    GEN -->|for each disbursement| DISB[EMICalculator.addDisbursement]
+    DISB -->|inserts InterestPeriod\nat disbursement date| MODEL
+    DISB -->|recalculates EMI\nfrom disbursement date forward| MODEL
+    GEN -->|returns| SCHED[LoanScheduleModel]
+    SCHED -->|wrapped as| PLAN[LoanSchedulePlan]
+    PLAN -->|persisted via| PERSIST[InterestScheduleModelRepositoryWrapper\n→ m_loan_progressive_model]
+    PLAN -->|returned to| API_RESP[API Response]
+
+    TXNS[Transaction Event\ne.g. Repayment/Chargeback] -->|triggers| PROC[AdvancedPaymentScheduleTransactionProcessor]
+    PROC -->|builds| CTX[ProgressiveTransactionCtx\nwith model loaded from DB]
+    PROC -->|mutates| MODEL
+    PROC -->|re-persists| PERSIST
+```
+
+---
+
+## Gotchas & Invariants
+
+- **The `RepaymentPeriod` linked list is the source of truth for outstanding balance.** `getOutstandingLoanBalance()` on the last period after all transactions have been applied gives the current principal balance. Do not sum installments from the database without rebuilding the model.
+- **Memo caching on `RepaymentPeriod`**: `rateFactorPlus1Calculation`, `calculatedDueInterestCalculation`, `dueInterestCalculation`, and `outstandingBalanceCalculation` are `Memo<>` objects that cache results until their dependency keys change. Mutation methods (`addPaidPrincipalAmount`, `addPaidInterestAmount`) must be called through the proper API to invalidate these memos.
+- **`InterestPeriod.isPaused = true` zeroes out interest** for that sub-period. Set this flag by inserting a new `InterestPeriod` at the pause start/end boundaries — do not modify `rateFactor` manually.
+- **Model version mismatch**: If `ProgressiveLoanModel.json_model_version` != the current `modelVersion` constant (`"2"`), `hasValidModel` returns false and the model must be recalculated. This happens after a code upgrade.
+- **`generateInstallmentInterestScheduleModel` filters out down-payment and additional installments** before building the model: `installments.stream().filter(i -> !i.isDownPayment() && !i.isAdditional())`. The model only tracks "regular" repayment periods.
+- **`AdvancedPaymentScheduleTransactionProcessorCondition`** controls bean registration for `AdvancedPaymentScheduleTransactionProcessor`. Without the property `fineract.loan.transaction-processor.advanced-payment-strategy.enabled=true`, the processor is absent and progressive loans will fail at runtime.
+- **`LoanBuyDownFeeBalance` and `LoanCapitalizedIncomeBalance` use soft-delete** (`is_deleted`). Queries must filter on `is_deleted = false`. The repository implementations in `LoanBuyDownFeeBalanceRepository` and `LoanCapitalizedIncomeBalanceRepository` include this filter.
+- **Capitalized income is applied via `EMICalculator.addCapitalizedIncome`**, which calls `addCapitalizedIncomePrincipalAmount` on the matching `InterestPeriod` and triggers a forward EMI recalculation — identical in mechanics to `addDisbursement`.
+- **Re-aging** sets `reAged = true` on the affected `RepaymentPeriod` and calls `moveOutstandingDueToReAging()`, which shifts credited principal/interest amounts into `creditedPrincipalMovedDueReAge` / `creditedInterestMovedDueReAge`. These moved amounts are excluded from `getTotalCreditedAmount()` to avoid double-counting.

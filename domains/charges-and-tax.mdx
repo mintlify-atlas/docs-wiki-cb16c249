@@ -1,0 +1,321 @@
+---
+title: "Charges, Tax Components, and Floating Rates"
+sidebarTitle: "Charges & Tax"
+description: "Deep dive into fineract-charge, fineract-tax, and fineract-rates modules: entity fields, enum values, REST endpoints, and tax application flow."
+---
+
+The Charges, Tax, and Floating Rates subsystem spans three Gradle modules — `fineract-charge`, `fineract-tax`, and `fineract-rates` — and provides the foundational fee/penalty, withholding-tax, and variable-interest-rate machinery that all loan, savings, client, and share account products rely on. A `Charge` is the platform's universal model for any monetary fee or penalty. `TaxComponent` and `TaxGroup` represent composable withholding-tax rules that can be attached to a `Charge`. `FloatingRate` allows loan products to reference external market rates rather than fixed nominal rates.
+
+## Module File Inventory
+
+### `fineract-charge`
+
+| File | Purpose |
+|------|---------|
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/api/ChargesApiResource.java` | JAX-RS REST controller, path `/v1/charges` |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/api/ChargesApiConstants.java` | String constant keys used in JSON serialisation |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/Charge.java` | JPA entity, table `m_charge` |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeAppliesTo.java` | Enum: product type the charge applies to |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeCalculationType.java` | Enum: how the charge amount is computed |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargePaymentMode.java` | Enum: how the charge is collected |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeRepository.java` | Spring Data JPA repository |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeRepositoryWrapper.java` | Repository wrapper with `findOneWithNotFoundDetection` |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeReadPlatformService.java` | Read-side service interface |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/service/ChargeWritePlatformService.java` | Write-side service interface |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/handler/CreateChargeDefinitionCommandHandler.java` | CQRS handler: `CREATE_CHARGE` command |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/handler/UpdateChargeDefinitionCommandHandler.java` | CQRS handler: `UPDATE_CHARGE` command |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/handler/DeleteChargeDefinitionCommandHandler.java` | CQRS handler: `DELETE_CHARGE` command |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/serialization/ChargeDefinitionCommandFromApiJsonDeserializer.java` | JSON → command deserialiser with full validation |
+| `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/request/ChargeRequest.java` | OpenAPI request body DTO |
+
+**Exception classes** in `fineract-charge/.../exception/`:
+`ChargeNotFoundException`, `ChargeCannotBeDeletedException`, `ChargeCannotBeUpdatedException`, `ChargeCannotBeAppliedToException`, `ChargeIsNotActiveException`, `ChargeDueAtDisbursementCannotBePenaltyException`, `ChargeMustBePenaltyException`, `LoanChargeNotFoundException`, `LoanChargeCannotBeAddedException`, `LoanChargeCannotBeDeletedException`, `LoanChargeCannotBePayedException`, `LoanChargeCannotBeUpdatedException`, `LoanChargeCannotBeWaivedException`, `LoanChargeWaiveCannotBeReversedException`, `LoanChargeWithoutMandatoryFieldException`, `ShareAccountChargeWithoutMandatoryFieldException`
+
+### `fineract-tax`
+
+| File | Purpose |
+|------|---------|
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/api/TaxComponentApiResource.java` | JAX-RS REST controller, path `/v1/taxes/component` |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/api/TaxGroupApiResource.java` | JAX-RS REST controller, path `/v1/taxes/group` |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxComponent.java` | JPA entity, table `m_tax_component` |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxComponentHistory.java` | JPA entity, table `m_tax_component_history` |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxGroup.java` | JPA entity, table `m_tax_group` |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/domain/TaxGroupMappings.java` | JPA entity, table `m_tax_group_mappings` |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/service/ChargeTaxApplicationService.java` | Interface: computes tax for a given base amount |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/service/ChargeTaxApplicationServiceImpl.java` | Implementation |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/service/TaxReadPlatformService.java` | Read service |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/service/TaxWritePlatformService.java` | Write service |
+| `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/service/TaxUtils.java` | Utility: date-effective percentage lookup |
+
+### `fineract-rates`
+
+| File | Purpose |
+|------|---------|
+| `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/api/FloatingRatesApiResource.java` | JAX-RS REST controller, path `/v1/floatingrates` |
+| `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/domain/FloatingRate.java` | JPA entity, table `m_floating_rates` |
+| `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/domain/FloatingRatePeriod.java` | JPA entity, table `m_floating_rates_periods` |
+| `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/service/FloatingRatesReadPlatformService.java` | Read service |
+| `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/service/FloatingRateWritePlatformService.java` | Write service |
+| `fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/data/FloatingRateDTO.java` | Internal DTO used during interest calculation |
+
+---
+
+## `Charge` Entity — `m_charge`
+
+`Charge` extends `AbstractPersistableCustom<Long>` and carries the charge template definition. Actual charge instances on a specific loan or savings account are separate entities (e.g. `LoanCharge`) that reference this definition.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `name` | `name` | `String(100)` | Unique constraint via `@UniqueConstraint(columnNames={"name"})` |
+| `amount` | `amount` | `BigDecimal(19,6)` | Default amount; nullable overridden per account |
+| `currency_code` | `currencyCode` | `String(3)` | ISO 4217 |
+| `charge_applies_to_enum` | `chargeAppliesTo` | `Integer` | FK to `ChargeAppliesTo` ordinal |
+| `charge_time_enum` | `chargeTimeType` | `Integer` | FK to `ChargeTimeType` ordinal |
+| `charge_calculation_enum` | `chargeCalculation` | `Integer` | FK to `ChargeCalculationType` ordinal |
+| `charge_payment_mode_enum` | `chargePaymentMode` | `Integer` | FK to `ChargePaymentMode` ordinal |
+| `fee_on_day` | `feeOnDay` | `Integer` | Day of month for `ANNUAL_FEE`/`MONTHLY_FEE` |
+| `fee_on_month` | `feeOnMonth` | `Integer` | Month for `ANNUAL_FEE` |
+| `fee_interval` | `feeInterval` | `Integer` | Frequency interval for recurring fees |
+| `fee_frequency` | `feeFrequency` | `Integer` | Period type for recurring fees |
+| `is_penalty` | `penalty` | `boolean` | Distinguishes fee from penalty |
+| `is_active` | `active` | `boolean` | Whether the template is active |
+| `is_deleted` | `deleted` | `boolean` | Soft-delete flag |
+| `min_cap` | `minCap` | `BigDecimal(19,6)` | Floor on computed charge |
+| `max_cap` | `maxCap` | `BigDecimal(19,6)` | Ceiling on computed charge |
+| `is_free_withdrawal` | `enableFreeWithdrawal` | `boolean` | Savings: free-withdrawal window |
+| `free_withdrawal_charge_frequency` | `freeWithdrawalFrequency` | `Integer` | # free withdrawals per period |
+| `restart_frequency` | `restartFrequency` | `Integer` | When free-withdrawal counter resets |
+| `restart_frequency_enum` | `restartFrequencyEnum` | `Integer` | Period type for restart |
+| `is_payment_type` | `enablePaymentType` | `boolean` | Whether a payment type is required |
+| `payment_type_id` | `paymentType` | `PaymentType` | FK to `m_payment_type` |
+| `tax_group_id` | `taxGroup` | `TaxGroup` | Optional FK to `m_tax_group` |
+| `gl_account_id` | (GLAccount) | `GLAccount` | Optional income GL account |
+
+---
+
+## Enum Reference
+
+### `ChargeAppliesTo` — `fineract-charge/.../domain/ChargeAppliesTo.java`
+
+| Value | int | Code |
+|-------|-----|------|
+| `INVALID` | 0 | `chargeAppliesTo.invalid` |
+| `LOAN` | 1 | `chargeAppliesTo.loan` |
+| `SAVINGS` | 2 | `chargeAppliesTo.savings` |
+| `CLIENT` | 3 | `chargeAppliesTo.client` |
+| `SHARES` | 4 | `chargeAppliesTo.shares` |
+| `WORKING_CAPITAL_LOAN` | 5 | `chargeAppliesTo.workingCapitalLoan` |
+
+### `ChargeCalculationType` — `fineract-charge/.../domain/ChargeCalculationType.java`
+
+| Value | int | Notes |
+|-------|-----|-------|
+| `INVALID` | 0 | — |
+| `FLAT` | 1 | Fixed monetary amount |
+| `PERCENT_OF_AMOUNT` | 2 | % of outstanding principal |
+| `PERCENT_OF_AMOUNT_AND_INTEREST` | 3 | % of (principal + interest) |
+| `PERCENT_OF_INTEREST` | 4 | % of interest only |
+| `PERCENT_OF_DISBURSEMENT_AMOUNT` | 5 | % of tranche/disbursement amount |
+
+`validValuesForLoan()` = all 5 non-INVALID values. `validValuesForSavings()` = FLAT, PERCENT_OF_AMOUNT. `validValuesForClients()` = FLAT only. `validEnumsForWorkingCapitalLoan()` = FLAT only.
+
+### `ChargePaymentMode` — `fineract-charge/.../domain/ChargePaymentMode.java`
+
+| Value | int | Code |
+|-------|-----|------|
+| `REGULAR` | 0 | `chargepaymentmode.regular` |
+| `ACCOUNT_TRANSFER` | 1 | `chargepaymentmode.accounttransfer` |
+
+`ACCOUNT_TRANSFER` instructs the platform to debit the linked savings account automatically instead of waiting for manual payment.
+
+### `ChargeTimeType` — `fineract-core/src/main/java/org/apache/fineract/portfolio/charge/domain/ChargeTimeType.java`
+
+This enum lives in **`fineract-core`**, not `fineract-charge`, making it accessible to all modules.
+
+| Value | int | Applicable to |
+|-------|-----|---------------|
+| `INVALID` | 0 | — |
+| `DISBURSEMENT` | 1 | Loan only |
+| `SPECIFIED_DUE_DATE` | 2 | Loan, savings, client, WCL |
+| `SAVINGS_ACTIVATION` | 3 | Savings only |
+| `SAVINGS_CLOSURE` | 4 | Savings only |
+| `WITHDRAWAL_FEE` | 5 | Savings only |
+| `ANNUAL_FEE` | 6 | Savings only |
+| `MONTHLY_FEE` | 7 | Savings only |
+| `INSTALMENT_FEE` | 8 | Loan only |
+| `OVERDUE_INSTALLMENT` | 9 | Loan only |
+| `OVERDRAFT_FEE` | 10 | Savings only |
+| `WEEKLY_FEE` | 11 | Savings only |
+| `TRANCHE_DISBURSEMENT` | 12 | Loan only |
+| `SHAREACCOUNT_ACTIVATION` | 13 | Shares only |
+| `SHARE_PURCHASE` | 14 | Shares only |
+| `SHARE_REDEEM` | 15 | Shares only |
+| `SAVINGS_NOACTIVITY_FEE` | 16 | Savings only |
+
+`validWorkingCapitalLoan()` returns `[SPECIFIED_DUE_DATE]`. `DISBURSEMENT` charges cannot be penalties (`ChargeDueAtDisbursementCannotBePenaltyException`). `OVERDUE_INSTALLMENT` **must** be a penalty (`ChargeMustBePenaltyException`).
+
+---
+
+## `ChargesApiResource` — `/v1/charges`
+
+Located at `fineract-charge/src/main/java/org/apache/fineract/portfolio/charge/api/ChargesApiResource.java`.
+
+| HTTP | Path | Operation | Description |
+|------|------|-----------|-------------|
+| GET | `/v1/charges` | `retrieveAllCharges` | List all charge definitions |
+| GET | `/v1/charges/{chargeId}` | `retrieveOneCharge` | Retrieve one charge; append `?template=true` to include dropdown lists |
+| GET | `/v1/charges/template` | `retrieveNewChargeDetails` | Template with dropdown values for charge creation UI |
+| POST | `/v1/charges` | `createCharge` | Create a new charge definition |
+| PUT | `/v1/charges/{chargeId}` | `updateCharge` | Update an existing charge definition |
+| DELETE | `/v1/charges/{chargeId}` | `deleteCharge` | Soft-delete a charge definition |
+
+The write path runs through `PortfolioCommandSourceWritePlatformService` → `CreateChargeDefinitionCommandHandler` / `UpdateChargeDefinitionCommandHandler` / `DeleteChargeDefinitionCommandHandler`. The `ChargeDefinitionCommandFromApiJsonDeserializer` validates the full field set and ensures inter-field consistency (e.g., fee day/month only allowed for `ANNUAL_FEE`/`MONTHLY_FEE`).
+
+---
+
+## Tax Module
+
+### `TaxComponent` — `m_tax_component`
+
+`TaxComponent` extends `AbstractAuditableCustom` (adds `createdBy`, `createdDate`, `lastModifiedBy`, `lastModifiedDate` audit columns).
+
+| Column | Java field | Type |
+|--------|-----------|------|
+| `name` | `name` | `String(100)` |
+| `percentage` | `percentage` | `BigDecimal(19,6)` |
+| `debit_account_type_enum` | `debitAccountType` | `Integer` (GLAccountType ordinal) |
+| `debit_account_id` | `debitAccount` | `GLAccount` |
+| `credit_account_type_enum` | `creditAccountType` | `Integer` |
+| `credit_account_id` | `creditAccount` | `GLAccount` |
+| `start_date` | `startDate` | `LocalDate` |
+
+The `taxComponentHistories` set (a `Set<TaxComponentHistory>`) tracks past rates. The `taxGroupMappings` set (a `Set<TaxGroupMappings>`) tracks which groups include this component.
+
+### `TaxComponentHistory` — `m_tax_component_history`
+
+Records a historical rate window. Created automatically when a `TaxComponent`'s percentage is updated.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `percentage` | `BigDecimal(19,6)` | Historical rate |
+| `start_date` | `LocalDate` | Window start |
+| `end_date` | `LocalDate` | Window end (previous `start_date` minus 1 day) |
+
+### `TaxGroup` — `m_tax_group`
+
+| Column | Type |
+|--------|------|
+| `name` | `String(100)` |
+| (set) | `Set<TaxGroupMappings>` — eagerly loaded |
+
+### `TaxGroupMappings` — `m_tax_group_mappings`
+
+Join entity between `TaxGroup` and `TaxComponent` with date-effective range.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `tax_group_id` | FK → `m_tax_group` | |
+| `tax_component_id` | FK → `m_tax_component` | |
+| `start_date` | `LocalDate` | When this component becomes active in the group |
+| `end_date` | `LocalDate` | When deactivated (nullable) |
+
+### Tax REST Endpoints
+
+**`TaxComponentApiResource`** — `fineract-tax/.../api/TaxComponentApiResource.java`, path `/v1/taxes/component`:
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/taxes/component` | List all tax components |
+| GET | `/v1/taxes/component/{taxComponentId}` | Get one component |
+| POST | `/v1/taxes/component` | Create component |
+| PUT | `/v1/taxes/component/{taxComponentId}` | Update component (creates history record) |
+
+**`TaxGroupApiResource`** — `fineract-tax/.../api/TaxGroupApiResource.java`, path `/v1/taxes/group`:
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/taxes/group` | List all tax groups |
+| GET | `/v1/taxes/group/{taxGroupId}` | Get one group with mappings |
+| POST | `/v1/taxes/group` | Create group |
+| PUT | `/v1/taxes/group/{taxGroupId}` | Update group (add/remove component mappings) |
+
+### `ChargeTaxApplicationService`
+
+Located at `fineract-tax/src/main/java/org/apache/fineract/portfolio/tax/service/ChargeTaxApplicationService.java`:
+
+```java
+public interface ChargeTaxApplicationService {
+    Map<TaxComponent, BigDecimal> computeTax(TaxGroup taxGroup, BigDecimal baseAmount,
+                                              LocalDate effectiveDate, int scale);
+}
+```
+
+The implementation (`ChargeTaxApplicationServiceImpl`) iterates the active `TaxGroupMappings` as of `effectiveDate`, uses `TaxUtils` to find the applicable historical rate from `TaxComponentHistory`, and computes each component's tax as `baseAmount × percentage / 100`. The result map feeds into GL entry creation.
+
+---
+
+## Floating Rates Module
+
+### `FloatingRate` — `m_floating_rates`
+
+`FloatingRate` extends `AbstractAuditableWithUTCDateTimeCustom<Long>`. Table has a unique constraint on `name`.
+
+| Column | Java field | Type |
+|--------|-----------|------|
+| `name` | `name` | `String(200)` |
+| `is_base_lending_rate` | `isBaseLendingRate` | `boolean` |
+| `is_active` | `isActive` | `boolean` |
+| (collection) | `floatingRatePeriods` | `List<FloatingRatePeriod>` ordered by `fromDate, id` |
+
+### `FloatingRatePeriod` — `m_floating_rates_periods`
+
+| Column | Java field | Type |
+|--------|-----------|------|
+| `floating_rates_id` | `floatingRate` | FK → `m_floating_rates` |
+| `from_date` | `fromDate` | `LocalDate` |
+| `interest_rate` | `interestRate` | `BigDecimal(19,6)` |
+| `is_differential_to_base_lending_rate` | `isDifferentialToBaseLendingRate` | `boolean` |
+| `is_active` | `isActive` | `boolean` |
+
+When `isDifferentialToBaseLendingRate = true`, the rate is added to the current base lending rate to produce the effective rate. The `FloatingRateDTO` carries the resolved effective rate.
+
+### `FloatingRatesApiResource` — `/v1/floatingrates`
+
+`fineract-rates/src/main/java/org/apache/fineract/portfolio/floatingrates/api/FloatingRatesApiResource.java`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/floatingrates` | List all floating rates |
+| GET | `/v1/floatingrates/{floatingRateId}` | Retrieve one rate with all periods |
+| POST | `/v1/floatingrates` | Create a new floating rate |
+| PUT | `/v1/floatingrates/{floatingRateId}` | Update name/active status and add/deactivate periods |
+
+### How Floating Rates Are Referenced from Loan Products
+
+Loan products (in `fineract-loan`) have an optional FK `floating_rates_id → m_floating_rates`. When set, the loan product is flagged as a floating-rate product. During interest calculation, `FloatingRatesReadPlatformServiceImpl.retrieveInterestRateFor(loanProductId, date)` resolves the applicable `FloatingRatePeriod` and constructs an `InterestRatePeriodData` with the effective rate. The `FloatingRateDTO` wraps the resolved base + differential to produce the final rate applied to a specific loan.
+
+---
+
+## Control Flow: Charge Creation
+
+```
+POST /v1/charges
+  → ChargesApiResource.createCharge()
+  → PortfolioCommandSourceWritePlatformService.logCommandSource(CREATE_CHARGE)
+  → CreateChargeDefinitionCommandHandler.handle()
+  → ChargeWritePlatformService.createCharge()
+  → ChargeDefinitionCommandFromApiJsonDeserializer.validateForCreate()
+  → Charge entity persisted to m_charge
+```
+
+---
+
+## Gotchas and Invariants
+
+- **`DISBURSEMENT` cannot be a penalty.** `ChargeDueAtDisbursementCannotBePenaltyException` is thrown by `Charge` domain logic if `penalty = true` and `chargeTimeType = DISBURSEMENT`.
+- **`OVERDUE_INSTALLMENT` must be a penalty.** `ChargeMustBePenaltyException` is thrown otherwise.
+- **WCL charges are restricted.** `ChargeAppliesTo.WORKING_CAPITAL_LOAN` only accepts `ChargeTimeType.SPECIFIED_DUE_DATE` and `ChargeCalculationType.FLAT`.
+- **Tax rate update is non-destructive.** Updating `TaxComponent.percentage` never overwrites the existing `percentage` column; instead it closes the current history record and starts a new effective period.
+- **Floating rate differential resolution order:** `isDifferentialToBaseLendingRate` periods are resolved at runtime — you must have exactly one `isBaseLendingRate = true` floating rate in the system; otherwise `FloatingRatesReadPlatformServiceImpl` will fail to resolve the differential.
+- **Soft delete on `Charge`.** `is_deleted = true` hides the charge from `retrieveAllCharges()` but does not physically remove the row; loan product associations must be severed first (`ChargeCannotBeDeletedException`).
+- **`ChargeDropdownReadPlatformService`** — `fineract-charge/.../service/ChargeDropdownReadPlatformService.java` — provides filtered enum lists based on `chargeAppliesTo`, used to populate UI dropdowns in charge edit/create forms.

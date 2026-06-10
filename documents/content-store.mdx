@@ -1,0 +1,527 @@
+---
+title: "Content Store: File Storage, Policies & Processing"
+sidebarTitle: "Content Store"
+description: "Complete reference for the fineract-document contentstore sub-package: storage backends, detection pipeline, policy pipeline, processor pipeline, path utilities, and exceptions."
+---
+
+The `contentstore` sub-package under `org.apache.fineract.infrastructure.contentstore` is the lower layer of the document management system. It is entirely independent of the `documentmanagement` package: it knows nothing about `Document` JPA entities or REST paths. Its single responsibility is to accept a raw byte stream + a logical path, apply security and transformation pipelines, and persist the bytes to either the local filesystem or AWS S3. All `ContentStoreService` operations run through ordered pipeline stages — detection, pre-upload policy, post-upload policy, and (for the Images API) on-the-fly processing — before any bytes reach permanent storage.
+
+---
+
+## File Inventory
+
+All files are under `fineract-document/src/main/java/org/apache/fineract/infrastructure/contentstore/`.
+
+| File | Package segment | Role |
+|---|---|---|
+| `config/ContentStoreConfig.java` | `config` | Spring `@Configuration`; provisions `contentProcessorExecutor` bean |
+| `data/ContentStoreType.java` | `data` | Enum: `FILE_SYSTEM(1)`, `S3(2)` |
+| `service/ContentStoreService.java` | `service` | Primary interface |
+| `service/FileContentStoreService.java` | `service` | Filesystem implementation |
+| `service/S3ContentStoreService.java` | `service` | AWS S3 implementation |
+| `detector/ContentDetector.java` | `detector` | Single-method detection interface |
+| `detector/ContentDetectorContext.java` | `detector` | Input/output context for detection |
+| `detector/ContentDetectorManager.java` | `detector` | Orchestration interface |
+| `detector/DefaultContentDetectorManager.java` | `detector` | Implementation; delegates directly to `TikaContentDetector` |
+| `detector/FileContentDetector.java` | `detector` | JDK `Files.probeContentType` based detector |
+| `detector/TikaContentDetector.java` | `detector` | Apache Tika based detector (primary) |
+| `policy/ContentPolicy.java` | `policy` | Single-method policy interface |
+| `policy/ContentPolicyContext.java` | `policy` | Input context for policy checks |
+| `policy/DefaultPreUploadContentPolicy.java` | `policy` | Pre-upload composite: traversal + whitelist |
+| `policy/DefaultPostUploadContentPolicy.java` | `policy` | Post-upload composite: MIME check |
+| `policy/DefaultDownloadContentPolicy.java` | `policy` | Download composite: traversal check |
+| `policy/DefaultDeleteContentPolicy.java` | `policy` | Delete composite: traversal check |
+| `policy/TraversalContentPolicy.java` | `policy` | Path traversal prevention |
+| `policy/WhitelistContentPolicy.java` | `policy` | Filename regex + MIME whitelist |
+| `policy/MimeContentPolicy.java` | `policy` | Post-upload MIME fingerprint verification |
+| `processor/ContentProcessor.java` | `processor` | Functional interface with chaining via `then()` |
+| `processor/ContentProcessorContext.java` | `processor` | Immutable-ish context (InputStream + maps) |
+| `processor/Base64DecoderContentProcessor.java` | `processor` | Base64 decode stream |
+| `processor/Base64EncoderContentProcessor.java` | `processor` | Base64 encode stream |
+| `processor/DataUrlDecoderContentProcessor.java` | `processor` | Strip `data:mime/type;base64,` prefix |
+| `processor/DataUrlEncoderContentProcessor.java` | `processor` | Prepend `data:mime/type;base64,` prefix |
+| `processor/GzipDecoderContentProcessor.java` | `processor` | GZIP decompress stream |
+| `processor/GzipEncoderContentProcessor.java` | `processor` | GZIP compress stream |
+| `processor/ImageResizeContentProcessor.java` | `processor` | Resize image to max width/height via `ImageIO` |
+| `processor/SizeContentProcessor.java` | `processor` | Count bytes as they stream; stores count as context result |
+| `util/ContentPipe.java` | `util` | PipedInputStream/PipedOutputStream bridge with `ExecutorService` |
+| `util/ContentPathRandomizer.java` | `util` | Interface: `String randomize()` |
+| `util/DefaultContentPathRandomizer.java` | `util` | Implementation: 16-char random alphabetic string via `RandomStringUtils.secureStrong()` |
+| `util/ContentPathSanitizer.java` | `util` | Interface: `String sanitize(String)` |
+| `util/DefaultContentPathSanitizer.java` | `util` | Implementation: `Path.of(path).normalize().toString()` |
+| `exception/ContentDetectorException.java` | `exception` | Detection failures |
+| `exception/ContentPathSanitizerException.java` | `exception` | Sanitisation failures |
+| `exception/ContentPolicyException.java` | `exception` | Policy violations |
+| `exception/ContentProcessorException.java` | `exception` | Processor failures |
+| `exception/ContentStoreException.java` | `exception` | Backend I/O failures |
+
+---
+
+## `ContentStoreType` Enum
+
+`org.apache.fineract.infrastructure.contentstore.data.ContentStoreType`
+
+```java
+public enum ContentStoreType {
+    FILE_SYSTEM(1),
+    S3(2);
+    // getValue() returns the Integer persisted in m_document.storage_type_enum
+}
+```
+
+The `Integer` value is stored in `m_document.storage_type_enum` and `m_image.storage_type_enum` to record which backend was active when each file was written.
+
+---
+
+## `ContentStoreService` Interface
+
+`org.apache.fineract.infrastructure.contentstore.service.ContentStoreService`
+
+```java
+public interface ContentStoreService {
+    String EXTENSION_REGEX = "^.+\\..+$";
+    String DELIMITER = "/";
+
+    InputStream download(String path);
+    String upload(String path, InputStream is, String mimeType);
+    void delete(String path);
+    ContentStoreType getType();
+    default String getDelimiter() { return DELIMITER; }
+}
+```
+
+| Method | Contract |
+|---|---|
+| `download(String path)` | Returns an `InputStream` of the stored bytes. Runs download policy checks first. |
+| `upload(String path, InputStream is, String mimeType)` | Stores `is` at `path`; returns the actual stored path (may differ from input due to randomisation on filesystem). Runs pre-upload and post-upload policy checks. |
+| `delete(String path)` | Removes the stored object. Runs delete policy checks first. |
+| `getType()` | Returns `ContentStoreType.FILE_SYSTEM` or `ContentStoreType.S3`. |
+| `getDelimiter()` | Returns `"/"`. Used by upper layers to build logical paths. |
+
+---
+
+## `FileContentStoreService`
+
+`org.apache.fineract.infrastructure.contentstore.service.FileContentStoreService`
+
+Activated by: `@ConditionalOnProperty(name = "fineract.content.filesystem.enabled", havingValue = "true")`  
+Returns `ContentStoreType.FILE_SYSTEM`.
+
+### Configuration properties (mapped via `FineractProperties`)
+
+| Environment Variable | Spring Property | Default | Notes |
+|---|---|---|---|
+| `FINERACT_CONTENT_FILESYSTEM_ENABLED` | `fineract.content.filesystem.enabled` | `true` | Must be `true` to activate this bean |
+| `FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER` | `fineract.content.filesystem.rootFolder` | `${user.home}/.fineract` | Absolute path to root storage directory |
+
+### Storage layout
+
+Root path is computed as:
+
+```
+{rootFolder}/{tenantName_without_spaces}/
+```
+
+where `tenantName` comes from `ThreadLocalContextUtil.getTenant().getName()` with all spaces removed. This means each tenant's files are fully isolated under a tenant-named subdirectory.
+
+**On first upload (path does not yet exist):** a randomised intermediate directory is inserted before the file name:
+
+```
+{root}/{tenant}/documents/clients/42/xKqRmZpTlwBcNjYf/photo.jpg
+                                    ↑ DefaultContentPathRandomizer output
+```
+
+This is done in `FileContentStoreService.getPath(path, randomize=true)`. On re-upload (path already exists), the randomisation step is skipped and the file is overwritten in-place.
+
+**Cleanup on delete:** After removing a file, if the parent directory contains no regular files, it is also deleted (via `hasFiles(parent)` check).
+
+### Sequence (upload)
+
+1. `preUploadContentPolicy.check()` — runs `TraversalContentPolicy` + `WhitelistContentPolicy`
+2. `pathSanitizer.sanitize(path)` — normalises separators
+3. Check if file already exists; if not, create a randomised parent subdirectory
+4. Write bytes: `in.transferTo(out)`
+5. Compute `relativePath` = path relative to root
+6. `postUploadContentPolicy.check()` with a fresh `InputStream` and MIME — runs `MimeContentPolicy`
+7. On policy failure: call `delete(relativePath)` to clean up, re-throw `ContentPolicyException`
+8. Return `relativePath.toString()`
+
+---
+
+## `S3ContentStoreService`
+
+`org.apache.fineract.infrastructure.contentstore.service.S3ContentStoreService`
+
+Activated by: `@ConditionalOnProperty(name = "fineract.content.s3.enabled", havingValue = "true")`  
+Returns `ContentStoreType.S3`.  
+Uses `software.amazon.awssdk.services.s3.S3Client` injected via `ContentS3Config` (in `fineract-provider`).
+
+### Configuration properties
+
+| Environment Variable | Spring Property | Default | Notes |
+|---|---|---|---|
+| `FINERACT_CONTENT_S3_ENABLED` | `fineract.content.s3.enabled` | `false` | Must be `true` to activate |
+| `FINERACT_CONTENT_S3_BUCKET_NAME` | `fineract.content.s3.bucketName` | (empty) | S3 bucket name |
+| `FINERACT_CONTENT_S3_ACCESS_KEY` | `fineract.content.s3.accessKey` | (empty) | AWS access key; if empty, falls back to `DefaultCredentialsProvider` |
+| `FINERACT_CONTENT_S3_SECRET_KEY` | `fineract.content.s3.secretKey` | (empty) | AWS secret key |
+| `FINERACT_CONTENT_S3_REGION` | `fineract.content.s3.region` | (empty) | AWS region (e.g. `us-east-1`) |
+| `FINERACT_CONTENT_S3_ENDPOINT` | `fineract.content.s3.endpoint` | (empty) | Custom endpoint override (e.g. LocalStack URL) |
+| `FINERACT_CONTENT_S3_PATH_STYLE_ADDRESSING_ENABLED` | `fineract.content.s3.path-style-addressing-enabled` | `false` | Enables path-style S3 URLs (needed for LocalStack) |
+
+### `ContentS3Config` bean construction
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/ContentS3Config.java`
+
+- If `accessKey` and `secretKey` are both non-empty → `StaticCredentialsProvider.create(AwsBasicCredentials.create(...))`
+- Otherwise → `DefaultCredentialsProvider.builder().build()` (picks up IAM role, env vars, etc.)
+- If `region` is non-empty → `builder.region(Region.of(region))`
+- If `endpoint` is non-empty → `builder.endpointOverride(URI.create(endpoint)).forcePathStyle(pathStyleAddressingEnabled)`
+- Sets `requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)`
+
+S3 operations:
+- **download**: `GetObjectRequest` → `ResponseTransformer.toBytes().asInputStream()`
+- **upload**: `putObject` with `RequestBody.fromContentProvider(ContentStreamProvider.fromInputStream(is), mimeType)`. Post-upload policy verification re-downloads the file from S3 (noted as a TODO in source).
+- **delete**: `deleteObject`
+
+The path used as S3 key is the sanitised version of the logical path. Unlike the filesystem backend, S3 does not insert a randomised directory segment.
+
+---
+
+## `ContentStoreConfig`
+
+`org.apache.fineract.infrastructure.contentstore.config.ContentStoreConfig`
+
+Package-private `@Configuration` class. Declares one bean:
+
+```java
+@Bean("contentProcessorExecutor")
+ExecutorService contentProcessorExecutor() {
+    return Executors.newCachedThreadPool();
+}
+```
+
+This `ExecutorService` (referenced by the constant `ContentProcessor.BEAN_NAME_EXECUTOR = "contentProcessorExecutor"`) is injected into `ContentPipe` and used to run the producer side of every `PipedInputStream`/`PipedOutputStream` pair in processor chains.
+
+---
+
+## Content Detection Pipeline
+
+Detection determines the MIME type and file extension of a byte stream or filename.
+
+### `ContentDetector` Interface
+
+```java
+public interface ContentDetector {
+    ContentDetectorContext detect(ContentDetectorContext ctx);
+}
+```
+
+### `ContentDetectorContext`
+
+`org.apache.fineract.infrastructure.contentstore.detector.ContentDetectorContext`  
+Builder-pattern POJO with these fields:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `inputStream` | `InputStream` | Raw bytes for magic-number detection |
+| `inputStreamEnabled` | `boolean` (default `false`) | Must be explicitly `true` to consume the stream; guards against accidental stream exhaustion |
+| `fileName` | `String` | Used for extension-based detection |
+| `mimeType` | `String` | Output: detected MIME type |
+| `extension` | `String` | Output: extension with dot (e.g. `".pdf"`) |
+| `format` | `String` | Output: extension without dot (e.g. `"pdf"`) |
+
+Two `clone()` methods let a detector return a new context with updated detection results.
+
+### `ContentDetectorManager` / `DefaultContentDetectorManager`
+
+`DefaultContentDetectorManager` implements `ContentDetectorManager` and currently delegates directly to `TikaContentDetector`:
+
+```java
+@Component
+public final class DefaultContentDetectorManager implements ContentDetectorManager {
+    private final TikaContentDetector tikaContentDetector;
+
+    @Override
+    public ContentDetectorContext detect(ContentDetectorContext ctx) {
+        return tikaContentDetector.detect(ctx);
+    }
+}
+```
+
+### `TikaContentDetector`
+
+`org.apache.fineract.infrastructure.contentstore.detector.TikaContentDetector` — primary detector.
+
+- Uses `org.apache.tika.Tika` (instantiated as a field, not a bean).
+- If `inputStream != null && inputStreamEnabled == true`: uses `TikaInputStream.get(stream)` with `Metadata` carrying `RESOURCE_NAME_KEY = fileName`. Calls `stream.reset()` after detection so the stream remains usable.
+- If only `fileName` is provided: calls `tika.detect(fileName)` (extension + magic number if available).
+- Derives `extension` via `MimeTypes.getDefaultMimeTypes().forName(mimeType).getExtension()`.
+- Warns if `inputStream` is provided but `inputStreamEnabled` is false (stream is ignored in that case).
+
+### `FileContentDetector`
+
+`org.apache.fineract.infrastructure.contentstore.detector.FileContentDetector` — secondary/unused.  
+Uses `java.nio.file.Files.probeContentType(Path.of(ctx.getFileName()))`. Only works on filenames with a recognisable extension; relies on the OS MIME registry. `DefaultContentDetectorManager` does not use it; it exists as an alternative implementation.
+
+---
+
+## Content Policy Pipeline
+
+Policies are checked synchronously before (pre), after (post), on download, and on delete operations. A `ContentPolicyException` from any policy aborts the operation.
+
+### `ContentPolicy` Interface
+
+```java
+public interface ContentPolicy {
+    void check(ContentPolicyContext ctx);
+}
+```
+
+### `ContentPolicyContext`
+
+| Field | Type | Usage |
+|---|---|---|
+| `path` | `String` | Logical file path (used by traversal and whitelist checks) |
+| `size` | `Long` | File size (available for future size policies) |
+| `inputStream` | `InputStream` | File bytes (used by MIME policy) |
+| `mimeType` | `String` | Client-declared MIME (used by MIME policy) |
+| `extension` | `String` | File extension (available for extension checks) |
+
+### Composite Policies
+
+| Policy Bean | Checks Applied |
+|---|---|
+| `DefaultPreUploadContentPolicy` | `TraversalContentPolicy` → `WhitelistContentPolicy` |
+| `DefaultPostUploadContentPolicy` | `MimeContentPolicy` |
+| `DefaultDownloadContentPolicy` | `TraversalContentPolicy` |
+| `DefaultDeleteContentPolicy` | `TraversalContentPolicy` |
+
+### `TraversalContentPolicy`
+
+`org.apache.fineract.infrastructure.contentstore.policy.TraversalContentPolicy`
+
+Guards against directory traversal attacks. Uses a compiled `Pattern`:
+
+```java
+private final Pattern overwriteSiblingsPattern = Pattern.compile(".*((\\.)?\\./+)+(/+)?.*");
+```
+
+Throws `ContentPolicyException("Trying to overwrite a sibling file: {path}")` if the pattern matches `ctx.getPath()`.
+
+### `WhitelistContentPolicy`
+
+`org.apache.fineract.infrastructure.contentstore.policy.WhitelistContentPolicy`
+
+Two independent checks, each gated by a boolean flag:
+
+**Filename regex whitelist** (controlled by `FINERACT_CONTENT_REGEX_WHITELIST_ENABLED`):  
+Compiles patterns from `fineract.content.regex-whitelist` at `ApplicationStartedEvent`. Default patterns (from `application.properties`):
+
+```
+.*\.pdf$, .*\.doc, .*\.docx, .*\.xls, .*\.xlsx, .*\.jpg, .*\.jpeg, .*\.png
+```
+
+Throws if `FilenameUtils.getName(ctx.getPath())` does not match any pattern.
+
+**MIME whitelist** (controlled by `FINERACT_CONTENT_MIME_WHITELIST_ENABLED`):  
+Checks `ctx.getMimeType()` against `fineract.content.mime-whitelist`. Default whitelist:
+
+```
+application/pdf, application/msword,
+application/vnd.openxmlformats-officedocument.wordprocessingml.document,
+application/vnd.ms-excel,
+application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,
+image/jpeg, image/png
+```
+
+Throws if MIME is empty or not in the whitelist.
+
+### `MimeContentPolicy`
+
+`org.apache.fineract.infrastructure.contentstore.policy.MimeContentPolicy`
+
+Post-upload MIME verification. Only runs if `ctx.getInputStream()` is non-null. Re-detects the MIME type using `ContentDetectorManager` (with `inputStreamEnabled=true`) and compares (case-insensitive, via `Strings.CI.equals`) against the `ctx.getMimeType()` claimed at upload time. Throws if there is a mismatch. This prevents MIME spoofing.
+
+### Environment Variables — Policy Layer
+
+| Variable | Spring Property | Default |
+|---|---|---|
+| `FINERACT_CONTENT_REGEX_WHITELIST_ENABLED` | `fineract.content.regex-whitelist-enabled` | `true` |
+| `FINERACT_CONTENT_REGEX_WHITELIST` | `fineract.content.regex-whitelist` | `.*\.pdf$,...` (8 patterns) |
+| `FINERACT_CONTENT_MIME_WHITELIST_ENABLED` | `fineract.content.mime-whitelist-enabled` | `true` |
+| `FINERACT_CONTENT_MIME_WHITELIST` | `fineract.content.mime-whitelist` | 7 MIME types |
+| `FINERACT_CONTENT_DEFAULT_BUFFER_SIZE` | `fineract.content.default-buffer-size` | `8192` |
+
+---
+
+## Content Processor Pipeline
+
+Processors transform a byte stream in-flight using `PipedInputStream`/`PipedOutputStream` pairs executed asynchronously in the `contentProcessorExecutor` thread pool. Every processor wraps or decorates the stream — bytes are never fully buffered in memory.
+
+### `ContentProcessor` Interface
+
+```java
+@FunctionalInterface
+public interface ContentProcessor {
+    String BEAN_NAME_EXECUTOR = "contentProcessorExecutor";
+
+    ContentProcessorContext process(ContentProcessorContext context);
+
+    default ContentProcessorContext process(InputStream is) { ... }
+    default ContentProcessorContext process(InputStream is, Map<String, Object> parameters) { ... }
+    default ContentProcessor then(ContentProcessor next) {
+        return (context) -> next.process(this.process(context));
+    }
+}
+```
+
+`then()` composes two processors into a pipeline: `processorA.then(processorB).process(stream)` applies `A` first, then feeds A's output stream into `B`.
+
+### `ContentProcessorContext`
+
+Three-field context object passed through the chain:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `inputStream` | `InputStream` | Current stream (transformed by each processor) |
+| `parameters` | `Map<String, Object>` (immutable copy) | Input parameters for processors (e.g. resize dimensions) |
+| `results` | `Map<String, Object>` (mutable) | Outputs written by processors (e.g. byte count, detected content type) |
+
+`clone(InputStream)` creates a new context sharing the same `parameters` and `results` maps but with a new stream.
+
+### `ContentPipe`
+
+`org.apache.fineract.infrastructure.contentstore.util.ContentPipe`
+
+The plumbing behind every processor. Exposes two `pipe()` methods:
+
+```java
+// Producer writes to OutputStream; consumer reads from returned InputStream
+InputStream pipe(ContentProcessor.OutputStreamConsumer consumer)
+
+// Transform: read from inputStream, write transformed bytes, return new InputStream
+InputStream pipe(InputStream inputStream, ContentProcessor.InputOutputStreamConsumer consumer)
+```
+
+Both use `PipedInputStream` (buffer size from `fineract.content.default-buffer-size`, default 8192) connected to a `PipedOutputStream`. The producer lambda runs in the `contentProcessorExecutor` thread pool. The returned `InputStream` is a `FutureInputStream` that checks the `Future<?>` for exceptions on every `read()`.
+
+### Processor Inventory
+
+| Class | Direction | Parameter Keys | Behaviour |
+|---|---|---|---|
+| `Base64DecoderContentProcessor` | decode | `base64.decode.buffer-size` | Wraps input with `Base64InputStream` (Apache Commons Codec) |
+| `Base64EncoderContentProcessor` | encode | `base64.encode.buffer-size` | Wraps output with `Base64OutputStream` |
+| `DataUrlDecoderContentProcessor` | decode | `dataurl.decode.param.buffer-size` | Strips `data:<mime>;<encoding>,` prefix; stores detected content type in result key `dataurl.decode.result.content-type` and encoding in `dataurl.decode.result.encoding` |
+| `DataUrlEncoderContentProcessor` | encode | `dataurl.encode.param.buffer-size`, `dataurl.encode.param.content-type`, `dataurl.encode.param.encoding` | Prepends `data:<contentType>;<encoding>,` prefix using inner `DataUrlEncoderInputStream` |
+| `GzipDecoderContentProcessor` | decode | `gzip.decode.buffer-size` | Wraps input with `java.util.zip.GZIPInputStream` |
+| `GzipEncoderContentProcessor` | encode | `gzip.encode.buffer-size` | Wraps output with `java.util.zip.GZIPOutputStream` |
+| `ImageResizeContentProcessor` | transform | `image.resize.max-width`, `image.resize.max-height`, `image.resize.format` | Reads image via `ImageIO`, subsamples to target dimensions, writes back in specified format. Only `gif`, `jpg`, `jpeg`, `png` are valid formats. |
+| `SizeContentProcessor` | passthrough | (none) | Wraps stream in `ByteCountingInputStream`; on `close()` stores byte count in result key `size.result.value` |
+
+### `ImageResizeContentProcessor` Details
+
+`org.apache.fineract.infrastructure.contentstore.processor.ImageResizeContentProcessor`
+
+Parameters accessed from `ContentProcessorContext`:
+- `IMAGE_RESIZE_PARAM_MAX_WIDTH = "image.resize.max-width"` (Integer, required)
+- `IMAGE_RESIZE_PARAM_MAX_HEIGHT = "image.resize.max-height"` (Integer, required)
+- `IMAGE_RESIZE_PARAM_FORMAT = "image.resize.format"` (String, default `"jpg"`)
+
+Uses `ImageIO` subsampling: calculates `subsampling = max(originalWidth/targetWidth, originalHeight/targetHeight)` then uses `ImageReadParam.setSourceSubsampling()`. The output dimensions will be approximately (not exactly) the target dimensions. Valid formats: `VALID_IMAGE_FORMATS = Pattern.compile("^(gif|jpg|jpeg|png)$", CASE_INSENSITIVE)`.
+
+Called by `ImagesApiResource` when `maxWidth` and `maxHeight` query params are both present on a GET request.
+
+---
+
+## Path Utilities
+
+### `ContentPathRandomizer` / `DefaultContentPathRandomizer`
+
+```java
+public interface ContentPathRandomizer {
+    String randomize();
+}
+```
+
+`DefaultContentPathRandomizer.randomize()` returns `RandomStringUtils.secureStrong().nextAlphabetic(16)` — a 16-character cryptographically secure random alphabetic string. Used by `FileContentStoreService.getPath()` to create an unguessable intermediate directory on first upload. Length is currently not configurable (noted as TODO in source).
+
+### `ContentPathSanitizer` / `DefaultContentPathSanitizer`
+
+```java
+public interface ContentPathSanitizer {
+    String sanitize(String path);
+}
+```
+
+`DefaultContentPathSanitizer.sanitize(path)` calls `Path.of(path).normalize().toString()`. This resolves `.` and `..` components and normalises separators. Applied before every I/O call in both `FileContentStoreService` and `S3ContentStoreService`. Note: `TraversalContentPolicy` runs _before_ sanitisation, so `..` segments in a path will trigger the policy exception before the sanitiser ever gets to normalise them.
+
+---
+
+## Exception Types
+
+Package: `org.apache.fineract.infrastructure.contentstore.exception`  
+All extend `AbstractPlatformException`.
+
+| Class | Error Code | Thrown By |
+|---|---|---|
+| `ContentDetectorException` | `error.msg.content.detector` | `TikaContentDetector`, `FileContentDetector` on detection failure |
+| `ContentPathSanitizerException` | `error.msg.content.sanitizer` | Available for custom sanitiser implementations; not thrown by `DefaultContentPathSanitizer` |
+| `ContentPolicyException` | `error.msg.content.policy` | `TraversalContentPolicy`, `WhitelistContentPolicy`, `MimeContentPolicy` |
+| `ContentProcessorException` | `error.msg.content.processor` | `ContentPipe` on async worker thread failure; also `ImageResizeContentProcessor` on bad format or missing reader |
+| `ContentStoreException` | `error.msg.content.store` | `FileContentStoreService` and `S3ContentStoreService` on I/O errors |
+
+---
+
+## Architecture Summary
+
+```
+DocumentApiResource / ImagesApiResource
+         │
+         ▼
+DocumentWritePlatformServiceImpl
+         │  builds path: "documents/{entityType}/{entityId}/{fileName}"
+         ▼
+ContentStoreService  (FILE_SYSTEM or S3, exclusive via @ConditionalOnProperty)
+         │
+         ├─ ContentPathSanitizer.sanitize(path)
+         ├─ DefaultPreUploadContentPolicy.check()
+         │       ├─ TraversalContentPolicy
+         │       └─ WhitelistContentPolicy (regex + MIME whitelist)
+         │
+         ├─ [FileContentStoreService only] ContentPathRandomizer.randomize()
+         │     → creates unguessable subdirectory on first upload
+         │
+         ├─ write bytes to filesystem / S3
+         │
+         └─ DefaultPostUploadContentPolicy.check()
+                 └─ MimeContentPolicy (re-detect & compare MIME fingerprint)
+
+ImagesApiResource (GET)
+         │  on-the-fly processing chains via ContentProcessor.then()
+         ├─ ImageResizeContentProcessor
+         ├─ Base64EncoderContentProcessor
+         └─ DataUrlEncoderContentProcessor
+```
+
+---
+
+## Connections and Dependencies
+
+- **`FineractProperties`** (`fineract-provider`) — the single source of all configuration. `FileContentStoreService`, `S3ContentStoreService`, `WhitelistContentPolicy`, `TraversalContentPolicy`, `DefaultDownloadContentPolicy`, `DefaultDeleteContentPolicy`, `ContentPipe`, and `DefaultContentPathRandomizer` all inject it.
+- **`ContentS3Config`** (`fineract-provider/../core/config/ContentS3Config.java`) — provisions the `S3Client` bean under `@ConditionalOnProperty("fineract.content.s3.enabled")`. If both `accessKey` and `secretKey` are empty it falls back to `DefaultCredentialsProvider` (IAM roles, environment variables).
+- **`ContentStoreConfig`** (within `fineract-document`) — provisions `contentProcessorExecutor` (`Executors.newCachedThreadPool()`). Both `FileContentStoreService` and `S3ContentStoreService` share the same policy beans injected by Spring; they differ only in backend I/O.
+- **`ThreadLocalContextUtil`** — `FileContentStoreService` reads the current tenant name from thread-local context to compute the tenant-scoped root path. Multi-tenancy is filesystem-level isolation only; S3 does not inject tenant context into the key.
+
+---
+
+## Gotchas and Invariants
+
+- **Only one `ContentStoreService` bean can be active at a time.** Both `FileContentStoreService` and `S3ContentStoreService` use `@ConditionalOnProperty`, so enabling `fineract.content.s3.enabled=true` while `fineract.content.filesystem.enabled=true` would cause a duplicate-bean conflict. The defaults enable filesystem and disable S3.
+- **`MimeContentPolicy` on S3 re-downloads the file** after upload to verify MIME, which doubles the network cost. The source code has a TODO acknowledging this.
+- **`FileContentDetector` is not used by `DefaultContentDetectorManager`** — only `TikaContentDetector` is. `FileContentDetector` exists as an alternative but is not wired by default.
+- **`WhitelistContentPolicy` is compiled on `ApplicationStartedEvent`** — regex patterns from `fineract.content.regex-whitelist` are compiled once at startup. Dynamic changes to the property after startup are not picked up.
+- **`SizeContentProcessor` reports size only on stream close**, not during streaming. Callers must fully consume and close the returned `InputStream` before reading `SIZE_RESULT_VALUE` from the context's `results` map.
+- **`ContentProcessorContext.parameters` is immutable** (`Map.of()` or the constructor's copy). Processors cannot add to it. Results go into `results` which is a `HashMap` shared across the chain.
+- **`TikaContentDetector` warns but does not throw** when `inputStream` is provided with `inputStreamEnabled=false`. The stream is silently ignored; only filename-based detection runs.
+- **Path randomisation in `FileContentStoreService` is skipped on updates.** The `getPath(safePath, randomize=false)` branch is taken when `Files.exists(getPath(safePath, false))` is true — i.e., when the same logical path already exists on disk.
+- **`ContentPipe` uses a cached thread pool** with no size limit. Under sustained high upload concurrency this can create unbounded threads. The source has a TODO noting it should be made more configurable.

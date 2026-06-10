@@ -1,0 +1,311 @@
+---
+title: "Spring Profiles in Apache Fineract: Complete Guide"
+sidebarTitle: "Spring Profiles"
+description: "All Spring profiles used in Apache Fineract — what each activates, which property files load, how Docker deployments set them, and how to add a custom profile."
+---
+
+Apache Fineract uses Spring Boot's profile mechanism to control which property files load, which beans are instantiated, and which diagnostics tooling activates. Four named profiles are defined in source (`liquibase-only`, `test`, `diagnostics`, plus the implicit default), and their string constants live in a single class. Understanding profiles is essential because the Docker `fineract-common.env` sets `SPRING_PROFILES_ACTIVE=test,diagnostics` for every container, making those two profiles active in every standard deployment.
+
+## Responsibility
+
+Spring profiles gate:
+- **Property file overlays**: `application-{profile}.properties` files merge on top of the base `application.properties`.
+- **`@Profile`-annotated beans**: components activated only when a specific profile string matches an active profile.
+- **`@Conditional` + `ProfileCondition` subclasses**: `FineractLiquibaseOnlyApplicationCondition` checks the active profile list directly.
+
+## File Inventory
+
+| File | Role |
+|------|------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractProfiles.java` | String constants for all named profiles |
+| `fineract-provider/src/main/resources/application.properties` | Base (default) configuration; loaded in every profile |
+| `fineract-provider/src/main/resources/application-liquibase-only.properties` | Overlay for the `liquibase-only` profile |
+| `fineract-provider/src/test/resources/application-test.properties` | Overlay for the `test` profile; on test classpath |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractLiquibaseOnlyApplicationConfiguration.java` | Configuration class activated only when `liquibase-only` is active |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/condition/FineractLiquibaseOnlyApplicationCondition.java` | `ProfileCondition` subclass that checks for `liquibase-only` |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/jpa/DiagnosticsEntityManager.java` | `@Profile("diagnostics")` bean for IDE debugging |
+| `config/docker/env/fineract-common.env` | Sets `SPRING_PROFILES_ACTIVE=test,diagnostics` for Docker |
+| `fineract-command/src/test/resources/application-test.properties` | Module-level `test` profile overlay for `fineract-command` |
+| `fineract-document/src/test/resources/application-test.properties` | Module-level `test` profile overlay for `fineract-document` |
+| `fineract-command-async/src/test/resources/application-test.properties` | Module-level `test` profile overlay |
+| `fineract-command-audit/src/test/resources/application-test.properties` | Module-level `test` profile overlay |
+| `fineract-command-disruptor/src/test/resources/application-test.properties` | Module-level `test` profile overlay |
+| `fineract-command-jdbc/src/test/resources/application-test.properties` | Module-level `test` profile overlay |
+
+## Profile Constants (`FineractProfiles.java`)
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractProfiles.java
+public final class FineractProfiles {
+    public static final String LIQUIBASE_ONLY = "liquibase-only";
+    public static final String DIAGNOSTICS    = "diagnostics";
+    public static final String TEST           = "test";
+    private FineractProfiles() {}
+}
+```
+
+These string constants are used everywhere a profile name is referenced — in `@Profile(FineractProfiles.DIAGNOSTICS)`, in `FineractLiquibaseOnlyApplicationCondition.matches()`, and in `InstanceModeApiResource`'s `@Profile(FineractProfiles.TEST)`.
+
+---
+
+## Default Profile (No `SPRING_PROFILES_ACTIVE`)
+
+When no profiles are active, Spring Boot loads only:
+- `fineract-provider/src/main/resources/application.properties`
+
+This gives a fully functional all-modes instance configured for PostgreSQL:
+- `spring.datasource.hikari.driverClassName=org.postgresql.Driver`
+- `spring.datasource.hikari.jdbcUrl=jdbc:postgresql://localhost:5432/fineract_tenants`
+- SSL enabled on port `8443`, context path `/fineract-provider`
+- All four instance modes enabled (`read=true`, `write=true`, `batchWorker=true`, `batchManager=true`)
+- Spring Events job dispatch enabled (`FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED=true`)
+- JMS and Kafka disabled
+- External events disabled
+- Filesystem content storage at `${user.home}/.fineract`
+
+---
+
+## `liquibase-only` Profile
+
+**Purpose**: Run only Liquibase migrations without starting the web server or any application beans. Used in CI pipelines to apply schema changes before deploying the application.
+
+**Property file**: `fineract-provider/src/main/resources/application-liquibase-only.properties`
+
+```properties
+# fineract-provider/src/main/resources/application-liquibase-only.properties
+spring.main.web-application-type=none
+```
+
+That single property is the only difference from the base. Setting `web-application-type=none` prevents Spring from creating a `ServletContext`, Tomcat, or any HTTP listener.
+
+### `FineractLiquibaseOnlyApplicationConfiguration`
+
+Located at `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/boot/FineractLiquibaseOnlyApplicationConfiguration.java`.
+
+Activated by `@Conditional(FineractLiquibaseOnlyApplicationCondition.class)`. This configuration class:
+- Enables `FineractProperties` and `LiquibaseProperties` via `@EnableConfigurationProperties`
+- Imports `HikariCpConfig` and `JdbcConfig` (the bare minimum for DB access)
+- Component-scans only `org.apache.fineract.infrastructure.core.service.migration`, `...database`, and `...tenant`
+- Logs `"Fineract is running in Liquibase only mode"` on startup via `InitializingBean`
+
+### `FineractLiquibaseOnlyApplicationCondition`
+
+Located at `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/condition/FineractLiquibaseOnlyApplicationCondition.java`.
+
+Extends `ProfileCondition` and returns `true` only when `"liquibase-only"` appears in the active profiles list:
+
+```java
+public class FineractLiquibaseOnlyApplicationCondition extends ProfileCondition {
+    @Override
+    protected boolean matches(List<String> activeProfiles) {
+        return activeProfiles.contains(FineractProfiles.LIQUIBASE_ONLY);
+    }
+}
+```
+
+**Activation**:
+```bash
+SPRING_PROFILES_ACTIVE=liquibase-only java -jar fineract.jar
+```
+
+---
+
+## `test` Profile
+
+**Purpose**: Configures the application for integration tests. The key differences from the default are MariaDB instead of PostgreSQL, hardcoded credentials, single-threaded COB (so tests do not need thread pool teardown), and no dynamic env var references for most settings.
+
+**Property file**: `fineract-provider/src/test/resources/application-test.properties`
+
+### Key Differences from Default
+
+| Property | Default (PostgreSQL) | `test` Override |
+|----------|---------------------|-----------------|
+| `spring.datasource.hikari.driverClassName` | `org.postgresql.Driver` | `org.mariadb.jdbc.Driver` |
+| `spring.datasource.hikari.jdbcUrl` | `jdbc:postgresql://localhost:5432/fineract_tenants` | `jdbc:mariadb://localhost:3306/fineract_tenants` |
+| `spring.datasource.hikari.username` | `root` | `root` |
+| `spring.datasource.hikari.password` | `postgres` | `mysql` |
+| `spring.data.jdbc.dialect` | _(not set)_ | `maria` |
+| `fineract.tenant.port` | `5432` | `3306` |
+| `fineract.tenant.password` | `postgres` | `mysql` |
+| LOAN_COB thread-pool-core-pool-size | `5` (via env var) | `1` (hardcoded) |
+| LOAN_COB thread-pool-max-pool-size | `5` (via env var) | `1` (hardcoded) |
+| LOAN_COB thread-pool-queue-capacity | `20` (via env var) | `1` (hardcoded) |
+| `fineract.sampling.enabled` | `false` | `false` (hardcoded) |
+| `management.endpoints.web.exposure.include` | `health,info,prometheus` | `health,info` |
+| `fineract.command.jdbc.file-dead-letter-queue-path` | `/tmp/fineract/dlq` | `./build/fineract/dlq` |
+| `spring.cloud.aws.region.static` | `us-east-1` | `eu-central-1` |
+| `fineract.retry.instances.executeCommand.retryExceptions` | `ConcurrencyFailureException, OptimisticLockException, ...` | `CannotAcquireLockException, ObjectOptimisticLockingFailureException` (MariaDB-specific exceptions) |
+
+### Why Single-Threaded COB in Tests
+
+The test profile forces:
+```properties
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-core-pool-size=1
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-max-pool-size=1
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-queue-capacity=1
+```
+This ensures deterministic, sequential loan processing in test assertions without requiring thread pool management.
+
+### `InstanceModeApiResource` — Only Active in `test` Profile
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/instancemode/api/InstanceModeApiResource.java` is annotated `@Profile(FineractProfiles.TEST)`. The `PUT /api/v1/instance-mode` endpoint that allows runtime mode switching only exists when the `test` profile is active. Enabling it in production is a security risk — the class logs a prominent `DO NOT USE THIS IN PRODUCTION!` warning on startup.
+
+---
+
+## `diagnostics` Profile
+
+**Purpose**: Activates additional debugging tooling for use during development and in Docker deployments. Does **not** change any `application-diagnostics.properties` file (no such file exists); it only gates `@Profile`-annotated beans.
+
+### What It Activates
+
+**`DiagnosticsEntityManager`** (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/diagnostics/jpa/DiagnosticsEntityManager.java`):
+
+```java
+@Profile(FineractProfiles.DIAGNOSTICS)
+@Component
+public class DiagnosticsEntityManager implements ApplicationContextAware {
+    public static EntityManagerImpl getCurrentEntityManager() { ... }
+    public static UnitOfWorkChangeSet getCurrentChanges() { ... }
+}
+```
+
+This component is intended for IntelliJ IDEA debugging (Alt+F8 expression evaluation). It exposes the current transaction-bound `EntityManagerImpl` and pending `UnitOfWorkChangeSet` as static accessors.
+
+**`SamplingEnabledCondition`** works independently of the `diagnostics` profile — it is driven by `fineract.sampling.enabled=true`. However, in Docker deployments, `diagnostics` and `test` are both active (`SPRING_PROFILES_ACTIVE=test,diagnostics`), and the `test` profile hardcodes `fineract.sampling.enabled=false`, so sampling is off.
+
+**`StatementLoggingCustomizer`** (`...diagnostics/jpa/StatementLoggingCustomizer.java`) is also conditionally activated, gated by `StatementLoggingCustomizerCondition`, which checks `fineract.jpa.statementLoggingEnabled`. The `diagnostics` profile does not force this on; the `FINERACT_STATEMENT_LOGGING_ENABLED` env var must also be `true`.
+
+---
+
+## Docker Deployment: Profile Activation
+
+In Docker, all containers source `config/docker/env/fineract-common.env`, which sets:
+
+```bash
+# config/docker/env/fineract-common.env
+SPRING_PROFILES_ACTIVE=test,diagnostics
+```
+
+This means every standard Docker container runs with **both** `test` and `diagnostics` active simultaneously.
+
+<Tabs>
+  <Tab title="All-in-One (Default)">
+    Sources only `fineract-common.env`. Inherits `SPRING_PROFILES_ACTIVE=test,diagnostics`. All four mode flags default to `true`.
+
+    ```bash
+    SPRING_PROFILES_ACTIVE=test,diagnostics
+    ```
+  </Tab>
+  <Tab title="Manager Node">
+    Sources `fineract-common.env` then `fineract-manager.env`. Adds:
+
+    ```bash
+    # config/docker/env/fineract-manager.env
+    FINERACT_NODE_ID=1
+    FINERACT_MODE_BATCH_MANAGER_ENABLED=true
+    FINERACT_MODE_BATCH_WORKER_ENABLED=false
+    LOAN_COB_CHUNK_SIZE=10
+    LOAN_COB_PARTITION_SIZE=10
+    LOAN_COB_POLL_INTERVAL=1000
+    OTEL_SERVICE_NAME=fineract-manager
+    ```
+
+    Profile stack: `test,diagnostics` (inherited from common).
+  </Tab>
+  <Tab title="Worker Node">
+    Sources `fineract-common.env` then `fineract-worker.env`. Adds:
+
+    ```bash
+    # config/docker/env/fineract-worker.env
+    FINERACT_NODE_ID=2
+    FINERACT_MODE_BATCH_MANAGER_ENABLED=false
+    FINERACT_MODE_BATCH_WORKER_ENABLED=true
+    OTEL_SERVICE_NAME=fineract-worker
+    FINERACT_LIQUIBASE_ENABLED=false
+    ```
+
+    Profile stack: `test,diagnostics` (inherited from common). Liquibase is disabled to prevent workers from running migrations concurrently.
+  </Tab>
+</Tabs>
+
+---
+
+## Module-Level Test Profiles
+
+Several Fineract sub-modules define their own `application-test.properties` at `src/test/resources/`. These are used only within that module's unit tests.
+
+| Module | File | Notable Overrides |
+|--------|------|--------------------|
+| `fineract-command` | `fineract-command/src/test/resources/application-test.properties` | `debug=true`, enables command hooks via env var references |
+| `fineract-document` | `fineract-document/src/test/resources/application-test.properties` | `debug=false`, configures content storage to `build/.fineract`, disables S3 |
+| `fineract-command-async` | `fineract-command-async/src/test/resources/application-test.properties` | Module-specific async command overrides |
+| `fineract-command-audit` | `fineract-command-audit/src/test/resources/application-test.properties` | Audit hook overrides |
+| `fineract-command-disruptor` | `fineract-command-disruptor/src/test/resources/application-test.properties` | Disruptor-specific settings |
+| `fineract-command-jdbc` | `fineract-command-jdbc/src/test/resources/application-test.properties` | JDBC command store settings |
+| `custom/acme/loan/starter` | `custom/acme/loan/starter/src/test/resources/application-test.properties` | Custom loan extension test settings |
+| `custom/acme/note/starter` | `custom/acme/note/starter/src/test/resources/application-test.properties` | Custom note extension test settings |
+
+---
+
+## Adding a Custom Profile
+
+To add a new profile (e.g., `staging`) without modifying existing files:
+
+1. **Create the property overlay** at `fineract-provider/src/main/resources/application-staging.properties` (or on the external config path). Spring Boot merges this automatically when `staging` is in the active profiles list.
+
+2. **Override env vars** in the overlay file using Spring's `${ENV_VAR:default}` syntax:
+   ```properties
+   # application-staging.properties
+   fineract.tenant.host=${STAGING_DB_HOST:staging-db.internal}
+   fineract.security.basicauth.enabled=true
+   fineract.security.oauth2.enabled=false
+   ```
+
+3. **Activate the profile** via environment variable:
+   ```bash
+   SPRING_PROFILES_ACTIVE=staging
+   # Or combine with diagnostics:
+   SPRING_PROFILES_ACTIVE=staging,diagnostics
+   ```
+
+4. **Gate beans on the new profile** using `@Profile("staging")` or implement a custom `PropertiesCondition` subclass in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/condition/`.
+
+5. **Do NOT add string constants to `FineractProfiles.java`** unless the profile name is referenced by Java code (`@Profile` annotations or `ProfileCondition` subclasses). The `FineractProfiles` class only needs to hold constants used in code — not every possible deployment environment.
+
+---
+
+## Control Flow: How Property Files Load
+
+Spring Boot's property source loading order for Fineract:
+
+```
+1. application.properties                        (always loaded; base defaults)
+2. application-{profile}.properties              (one file per active profile; later profiles win)
+3. External config (--spring.config.location)    (highest priority)
+4. Environment variables                          (override Spring property keys via relaxed binding)
+```
+
+When `SPRING_PROFILES_ACTIVE=test,diagnostics`:
+- `application.properties` loads first
+- `application-test.properties` overlays (from test classpath)
+- `application-diagnostics.properties` would load if it existed (it does not — only beans are affected)
+- Environment variables win over everything in the file stack
+
+---
+
+## Connections
+
+- `FineractProperties` (`fineract-core`) is bound from the merged property sources; see `config/fineract-properties.mdx` for the full field reference.
+- `FineractInstanceModeApiFilter` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/instancemode/filter/FineractInstanceModeApiFilter.java`) reads `fineractProperties.getMode()` at request time; its behavior is independent of profiles but the `PUT /api/v1/instance-mode` endpoint that changes it is `@Profile(FineractProfiles.TEST)`.
+- `SecurityConfig` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`) registers `FineractInstanceModeApiFilter` after `CorrelationHeaderFilter` in the filter chain for both Basic Auth and OAuth2 chains.
+
+---
+
+## Gotchas & Invariants
+
+1. **`diagnostics` has no `application-diagnostics.properties`**. Adding one is safe but currently absent. Its only effect is gating `@Profile(FineractProfiles.DIAGNOSTICS)` beans.
+2. **The `test` profile is always active in Docker** via `fineract-common.env`. This means `InstanceModeApiResource` (`PUT /api/v1/instance-mode`) is always reachable in Docker — including production Docker deployments. If this is a concern, override `SPRING_PROFILES_ACTIVE` to omit `test`.
+3. **`test` profile uses MariaDB defaults** (`port=3306`, `password=mysql`, MariaDB driver). Deploying the `test` profile against PostgreSQL requires overriding `spring.datasource.hikari.driverClassName` and `jdbcUrl` via env vars.
+4. **Module-level `application-test.properties` files are on the test classpath only**. They do not ship in production JARs.
+5. **Profile names are case-sensitive**. `DIAGNOSTICS` ≠ `diagnostics`.
+6. **`spring.main.allow-bean-definition-overriding=true`** is set in both `application.properties` and `application-test.properties`. This is required for module-level bean customization and must not be removed.

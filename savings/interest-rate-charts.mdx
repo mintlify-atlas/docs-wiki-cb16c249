@@ -1,0 +1,454 @@
+---
+title: "Interest Rate Charts, Slabs, and Incentives in Fineract"
+sidebarTitle: "Interest Rate Charts"
+description: "Exhaustive reference for InterestRateChart, InterestRateChartSlab, InterestIncentives, incentive calculation strategy, assemblers, and chart REST endpoints in Apache Fineract."
+---
+
+Interest rate charts provide a tiered, date-range–bounded rate structure for deposit products and savings accounts in Apache Fineract. Each chart contains one or more `InterestRateChartSlab` records that map a period range (or deposit-amount range) to an annual interest rate. Slabs can optionally carry `InterestIncentives` that further adjust the effective rate based on client attributes such as age, gender, or client type. Charts attach to deposit products via a join table; at account creation they are deep-copied into `DepositAccountInterestRateChart`.
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChart.java` | Chart entity — `m_interest_rate_chart` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartFields.java` | `@Embeddable` chart metadata |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartSlab.java` | Slab entity — `m_interest_rate_slab` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartSlabFields.java` | `@Embeddable` slab details |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestIncentives.java` | Incentive entity — `m_interest_incentives` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestIncentivesFields.java` | `@Embeddable` incentive fields |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartSlabComparator.java` | Slab ordering comparator |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartRepository.java` | Spring Data repository |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartRepositoryWrapper.java` | Repository wrapper (throws `InterestRateChartNotFoundException`) |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartSlabRepository.java` | Slab repository |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/domain/InterestRateChartSlabRepositoryWrapper.java` | Slab repository wrapper |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveType.java` | Incentive type enum |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveAttributeName.java` | Attribute name enum |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveEntityType.java` | Entity type enum |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/AttributeIncentiveCalculation.java` | Abstract strategy |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/AttributeIncentiveCalculationFactory.java` | Strategy factory |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/ClientAttributeIncentiveCalculation.java` | Client-attribute strategy |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/IncentiveDTO.java` | Data carrier for incentive calc |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/service/InterestRateChartAssembler.java` | Chart assembler |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/service/InterestRateChartSlabAssembler.java` | Slab assembler |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/service/InterestIncentiveAssembler.java` | Incentive assembler |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/data/InterestRateChartData.java` | Chart read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/data/InterestRateChartSlabData.java` | Slab read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/data/InterestIncentiveData.java` | Incentive read DTO |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/exception/InterestRateChartNotFoundException.java` | 404 exception |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/exception/InterestRateChartSlabNotFoundException.java` | 404 exception |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/InterestRateChartApiConstants.java` | Request parameter name constants |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/InterestRateChartSlabApiConstants.java` | Slab parameter name constants |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/InterestIncentiveApiConstants.java` | Incentive parameter name constants |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/interestratechart/api/InterestRateChartsApiResource.java` | Chart REST resource |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/interestratechart/api/InterestRateChartSlabsApiResource.java` | Slab REST resource |
+
+---
+
+## `InterestRateChart` Entity
+
+**Table:** `m_interest_rate_chart`
+**Class:** `org.apache.fineract.portfolio.interestratechart.domain.InterestRateChart`
+
+The chart itself has no numeric columns beyond its ID. All metadata is stored in an `@Embedded InterestRateChartFields chartFields`. The chart's slabs are loaded eagerly (`FetchType.EAGER`).
+
+```java
+@Entity
+@Table(name = "m_interest_rate_chart")
+public class InterestRateChart extends AbstractPersistableCustom<Long> {
+    @Embedded
+    private InterestRateChartFields chartFields;
+
+    @OneToMany(mappedBy = "interestRateChart", cascade = CascadeType.ALL,
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    private Set<InterestRateChartSlab> chartSlabs = new HashSet<>();
+}
+```
+
+### `InterestRateChartFields` — Embedded Metadata
+
+**Class:** `org.apache.fineract.portfolio.interestratechart.domain.InterestRateChartFields`
+**Embeddable in:** `m_interest_rate_chart`
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `name` | `name` | `String(100)` | Non-null |
+| `description` | `description` | `String` | Nullable |
+| `from_date` | `fromDate` | `LocalDate` | Chart validity start |
+| `end_date` | `endDate` | `LocalDate` | Nullable → open-ended |
+| `is_primary_grouping_by_amount` | `isPrimaryGroupingByAmount` | `boolean` | True = slabs keyed by deposit amount; false = by period |
+
+`isApplicableChartFor(LocalDate target)` returns true when `target` falls within `[fromDate, endDate]`. If `endDate` is null, it uses the current business date as the end boundary.
+
+`isOverlapping(InterestRateChartFields that)` is used during slab validation to prevent two charts on the same product from covering the same date range.
+
+---
+
+## Attaching a Chart to a Product vs. an Account
+
+**Deposit product → chart:** `FixedDepositProduct` (and `RecurringDepositProduct`) hold:
+
+```java
+@OneToMany(fetch = FetchType.LAZY, cascade = CascadeType.ALL)
+@JoinTable(
+  name = "m_deposit_product_interest_rate_chart",
+  joinColumns = @JoinColumn(name = "deposit_product_id"),
+  inverseJoinColumns = @JoinColumn(name = "interest_rate_chart_id", unique = true))
+protected Set<InterestRateChart> charts;
+```
+
+A single `InterestRateChart` row is shared by the product. Multiple charts can be attached with non-overlapping `fromDate`/`endDate` ranges; the applicable chart is selected at interest calculation time.
+
+**Account → chart:** At account submission, `DepositAccountInterestRateChart.from(productChart)` creates a deep copy of the chart into `m_savings_account_interest_rate_chart`. See the deposit-products page for details.
+
+**Regular savings product → chart:** `SavingsProduct` itself has a `@ManyToMany` association to `InterestRateChart` via the same `m_deposit_product_interest_rate_chart` table, but the product discriminator value is `100`. Regular savings accounts use this chart directly during `calculateInterest()`.
+
+---
+
+## `InterestRateChartSlab` Entity
+
+**Table:** `m_interest_rate_slab`
+**Class:** `org.apache.fineract.portfolio.interestratechart.domain.InterestRateChartSlab`
+
+```java
+@Entity
+@Table(name = "m_interest_rate_slab")
+public class InterestRateChartSlab extends AbstractPersistableCustom<Long> {
+    @Embedded
+    private InterestRateChartSlabFields slabFields;
+
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "interest_rate_chart_id", nullable = false)
+    private InterestRateChart interestRateChart;
+
+    @OneToMany(mappedBy = "interestRateChartSlab", cascade = CascadeType.ALL,
+               orphanRemoval = true, fetch = FetchType.EAGER)
+    private Set<InterestIncentives> interestIncentives = new HashSet<>();
+}
+```
+
+### `InterestRateChartSlabFields` — Embedded Slab Details
+
+**Class:** `org.apache.fineract.portfolio.interestratechart.domain.InterestRateChartSlabFields`
+**Embeddable in:** `m_interest_rate_slab`
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `description` | `description` | `String` | Nullable label |
+| `period_type_enum` | `periodType` | `Integer` → `SavingsPeriodFrequencyType` | DAYS=1, WEEKS=2, MONTHS=3, YEARS=4 |
+| `from_period` | `fromPeriod` | `Integer` | Lower bound (inclusive) |
+| `to_period` | `toPeriod` | `Integer` | Upper bound (inclusive); null = open upper |
+| `amount_range_from` | `amountRangeFrom` | `BigDecimal(19,6)` | Used when `isPrimaryGroupingByAmount=true` |
+| `amount_range_to` | `amountRangeTo` | `BigDecimal(19,6)` | Nullable = open upper |
+| `annual_interest_rate` | `annualInterestRate` | `BigDecimal(19,6)` | Non-null; the slab's base rate |
+| `currency_code` | `currencyCode` | `String` | Must match product currency |
+
+### Period Type Options
+
+`SavingsPeriodFrequencyType` (referenced from `fineract-core`):
+
+| Value | Constant | `ChronoUnit` used in `depositPeriod()` |
+|---|---|---|
+| 0 | `INVALID` | — |
+| 1 | `DAYS` | `ChronoUnit.DAYS` (exact) |
+| 2 | `WEEKS` | `ChronoUnit.WEEKS` |
+| 3 | `MONTHS` | `ChronoUnit.MONTHS` |
+| 4 | `YEARS` | `ChronoUnit.YEARS` |
+
+`depositPeriod(periodStartDate, periodEndDate)` computes the integer number of units between the two dates using the slab's `periodType`. This value is then tested via `isPeriodBetween(compare)`.
+
+### Slab Matching Logic
+
+```java
+// Period-primary chart
+public boolean isBetweenPeriod(LocalDate periodStartDate, LocalDate periodEndDate) {
+    Integer compare = depositPeriod(periodStartDate, periodEndDate);
+    return isPeriodBetween(compare);
+}
+
+// Amount-primary chart
+public boolean isAmountBetween(BigDecimal depositAmount) {
+    // checks amountRangeFrom <= depositAmount <= amountRangeTo
+}
+```
+
+When both ranges are set (mixed chart), the slab must satisfy **both** conditions.
+
+### Validation Rules (enforced by `InterestRateChart.validateChartSlabs`)
+
+- All slabs in a chart must use the same primary grouping (all period-based or all amount-based per `isPrimaryGroupingByAmount`).
+- `fromPeriod` must start at 0 or 1; each subsequent slab's `fromPeriod` must equal the previous slab's `toPeriod + 1`.
+- For amount-primary charts: `amountRangeFrom` of first slab must be 0 or 1; subsequent slabs must start at previous `amountRangeTo + 1`.
+- Slabs are sorted by `InterestRateChartSlabComparator` before validation.
+
+---
+
+## `InterestIncentives` Entity
+
+**Table:** `m_interest_incentives`
+**Class:** `org.apache.fineract.portfolio.interestratechart.domain.InterestIncentives`
+
+Each slab can have zero or more incentive records. An incentive checks a client attribute against a condition and, if the condition matches, either overrides or augments the slab's `annualInterestRate`.
+
+```java
+@Entity
+@Table(name = "m_interest_incentives")
+public class InterestIncentives extends AbstractPersistableCustom<Long> {
+    @ManyToOne
+    @JoinColumn(name = "interest_rate_slab_id", nullable = false)
+    private InterestRateChartSlab interestRateChartSlab;
+
+    @Embedded
+    private InterestIncentivesFields interestIncentivesFields;
+}
+```
+
+### `InterestIncentivesFields` — Embedded Fields
+
+**Class:** `org.apache.fineract.portfolio.interestratechart.domain.InterestIncentivesFields`
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `entiry_type` | `entityType` | `Integer` → `InterestIncentiveEntityType` | Note: "entiry" is a typo in the column name — do not rename without a migration |
+| `attribute_name` | `attributeName` | `Integer` → `InterestIncentiveAttributeName` | |
+| `condition_type` | `conditionType` | `Integer` → `ConditionType` | EQUAL=1, NOT_EQUAL=2, GREATER_THAN=3, etc. |
+| `attribute_value` | `attributeValue` | `String` | ID (for code values) or integer (for age) |
+| `incentive_type` | `incentiveType` | `Integer` → `InterestIncentiveType` | FIXED=2, INCENTIVE=3 |
+| `amount` | `amount` | `BigDecimal(19,6)` | The incentive rate amount |
+
+---
+
+## Enum Reference
+
+### `InterestIncentiveType`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveType.java`
+
+| Value | Constant | Meaning |
+|---|---|---|
+| 1 | `INVALID` | Sentinel |
+| 2 | `FIXED` | Replace slab rate entirely with `amount` |
+| 3 | `INCENTIVE` | Add `amount` to the slab rate |
+
+### `InterestIncentiveAttributeName`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveAttributeName.java`
+
+| Value | Constant | Attribute checked |
+|---|---|---|
+| 1 | `INVALID` | Sentinel |
+| 2 | `GENDER` | `Client.genderId()` |
+| 3 | `AGE` | Derived from `Client.dateOfBirth()` vs business date |
+| 4 | `CLIENT_TYPE` | `Client.clientTypeId()` |
+| 5 | `CLIENT_CLASSIFICATION` | `Client.clientClassificationId()` |
+
+For `GENDER`, `CLIENT_TYPE`, `CLIENT_CLASSIFICATION`: `attributeValue` is a code value ID; only `EQUAL` / `NOT_EQUAL` conditions are valid (`validateIncentiveData` enforces this).
+For `AGE`: `attributeValue` is a numeric age; all `ConditionType` values are valid.
+
+### `InterestIncentiveEntityType`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/InterestIncentiveEntityType.java`
+
+| Value | Constant | Notes |
+|---|---|---|
+| 1 | `INVALID` | |
+| 2 | `CUSTOMER` | Resolved to `Client`; handled by `ClientAttributeIncentiveCalculation` |
+| 3 | `ACCOUNT` | Not yet implemented in `AttributeIncentiveCalculationFactory` |
+
+---
+
+## Incentive Calculation Strategy
+
+### `AttributeIncentiveCalculationFactory`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/AttributeIncentiveCalculationFactory.java`
+
+```java
+public static AttributeIncentiveCalculation findAttributeIncentiveCalculation(
+        InterestIncentiveEntityType entityType) {
+    return switch (entityType) {
+        case CUSTOMER -> new ClientAttributeIncentiveCalculation();
+        default -> null;
+    };
+}
+```
+
+Only `CUSTOMER` entity type is wired. `ACCOUNT` type returns `null` → incentive is skipped.
+
+### `ClientAttributeIncentiveCalculation`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/ClientAttributeIncentiveCalculation.java`
+
+Extends `AttributeIncentiveCalculation`. Implements `calculateIncentive(IncentiveDTO)`:
+
+1. Retrieve `Client` from `IncentiveDTO.client()`.
+2. Resolve `attributeName()` from `InterestIncentivesFields`:
+   - `GENDER` → compare `client.genderId()` against `attributeValue` using `conditionType()`
+   - `AGE` → compute `ChronoUnit.YEARS.between(dateOfBirth, businessDate)`, compare
+   - `CLIENT_TYPE` → compare `client.clientTypeId()`
+   - `CLIENT_CLASSIFICATION` → compare `client.clientClassificationId()`
+3. If `applyIncentive == true`:
+   - `FIXED` → return `incentivesFields.amount()` (replaces slab rate)
+   - `INCENTIVE` → return `interest + incentivesFields.amount()` (adds to slab rate)
+4. If `applyIncentive == false`, return original `interest` unchanged.
+
+### `IncentiveDTO`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/incentive/IncentiveDTO.java`
+
+```java
+public class IncentiveDTO {
+    private final Client client;
+    private final BigDecimal interest;          // base slab rate
+    private final InterestIncentivesFields incentives;
+}
+```
+
+Constructed per incentive record at interest calculation time. The `client` must be the `Client` entity associated with the savings account (not the group). For JLG/Group accounts, incentive calculation is skipped if no individual client can be resolved.
+
+---
+
+## Assemblers
+
+The assembler layer translates JSON `JsonCommand` payloads into domain entities. All three classes are in `org.apache.fineract.portfolio.interestratechart.service`.
+
+### `InterestRateChartAssembler`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/service/InterestRateChartAssembler.java`
+
+Dependencies: `FromJsonHelper`, `InterestRateChartRepositoryWrapper`, `InterestRateChartSlabAssembler`.
+
+- `assembleFrom(JsonCommand)` — reads `name`, `description`, `fromDate`, `endDate`, `isPrimaryGroupingByAmount`, and a `chartSlabs` JSON array. Delegates slab creation to `InterestRateChartSlabAssembler.assembleFrom(element, currencyCode, chart)`. Returns a fully constructed `InterestRateChart`.
+- `assembleAndUpdateFrom(JsonCommand, InterestRateChart)` — diff-updates an existing chart. Processes the slab JSON array using id-based matching: slabs with an `id` and `delete=true` are removed; those with an `id` are updated; those without an `id` are added.
+
+### `InterestRateChartSlabAssembler`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/service/InterestRateChartSlabAssembler.java`
+
+Dependencies: `FromJsonHelper`, `InterestRateChartRepositoryWrapper`, `InterestIncentiveAssembler`.
+
+- `assembleFrom(JsonElement element, String currencyCode, InterestRateChart chart)` — reads `periodType`, `fromPeriod`, `toPeriod`, `amountRangeFrom`, `amountRangeTo`, `annualInterestRate`, `description`. Calls `InterestIncentiveAssembler.assembleFrom(incentivesJsonArray, slab)`.
+- Uses `InterestRateChartSlabFields.createNew(description, periodFrequencyType, fromPeriod, toPeriod, amountRangeFrom, amountRangeTo, annualInterestRate, currencyCode)`.
+- After building the slab, calls `InterestRateChartSlab.createNew(slabFields, chart)` which auto-registers the slab on the chart via `chart.addChartSlab(this)`.
+
+### `InterestIncentiveAssembler`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/service/InterestIncentiveAssembler.java`
+
+- `assembleFrom(JsonArray incentivesArray, InterestRateChartSlab slab)` — iterates JSON incentive entries. For each, reads `entityType`, `attributeName`, `conditionType`, `attributeValue`, `incentiveType`, `amount`. Calls `InterestIncentivesFields.createNew(...)` and wraps in `InterestIncentives(slab, fields)`.
+
+---
+
+## REST API Resources
+
+### `InterestRateChartsApiResource`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/interestratechart/api/InterestRateChartsApiResource.java`
+**Base path:** `/v1/interestratecharts`
+
+| Endpoint | HTTP Method | Operation |
+|---|---|---|
+| `/v1/interestratecharts/template` | GET | Returns template with empty chart data |
+| `/v1/interestratecharts` | GET | List all charts (filtered by `productId` query param) |
+| `/v1/interestratecharts/{chartId}` | GET | Retrieve one chart with slabs |
+| `/v1/interestratecharts` | POST | Create new chart + slabs |
+| `/v1/interestratecharts/{chartId}` | PUT | Update chart metadata and slabs (patch semantics for slabs via id/delete) |
+| `/v1/interestratecharts/{chartId}` | DELETE | Delete chart and cascade slabs |
+
+GET responses are `InterestRateChartData` objects. POST returns `InterestRateChartCreateResponse`; PUT returns `InterestRateChartUpdateResponse`; DELETE returns `InterestRateChartDeleteResponse`.
+
+### `InterestRateChartSlabsApiResource`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/portfolio/interestratechart/api/InterestRateChartSlabsApiResource.java`
+**Base path:** `/v1/interestratecharts/{chartId}/chartslabs`
+
+| Endpoint | HTTP Method | Operation |
+|---|---|---|
+| `/v1/interestratecharts/{chartId}/chartslabs/template` | GET | Slab template |
+| `/v1/interestratecharts/{chartId}/chartslabs` | GET | List slabs for chart |
+| `/v1/interestratecharts/{chartId}/chartslabs/{chartSlabId}` | GET | Single slab |
+| `/v1/interestratecharts/{chartId}/chartslabs` | POST | Add slab to existing chart |
+| `/v1/interestratecharts/{chartId}/chartslabs/{chartSlabId}` | PUT | Update slab |
+| `/v1/interestratechart/{chartId}/chartslabs/{chartSlabId}` | DELETE | Delete slab |
+
+Incentives are always submitted/updated as part of the slab payload, not via a separate endpoint.
+
+---
+
+## Data Objects
+
+### `InterestRateChartData`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/data/InterestRateChartData.java`
+
+Fields mirror `InterestRateChartFields` + `id` + `Collection<InterestRateChartSlabData> chartSlabs`.
+
+### `InterestRateChartSlabData`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/data/InterestRateChartSlabData.java`
+
+Fields mirror `InterestRateChartSlabFields` + `id` + `Collection<InterestIncentiveData> incentives`.
+
+### `InterestIncentiveData`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/data/InterestIncentiveData.java`
+
+Fields: `id`, `entityType (EnumOptionData)`, `attributeName (EnumOptionData)`, `conditionType (EnumOptionData)`, `attributeValue (String)`, `incentiveType (EnumOptionData)`, `amount (BigDecimal)`.
+
+---
+
+## API Constants
+
+Constants used as JSON request parameter names:
+
+**`InterestRateChartApiConstants`** (`fineract-savings/src/main/java/org/apache/fineract/portfolio/interestratechart/InterestRateChartApiConstants.java`):
+`nameParamName`, `descriptionParamName`, `fromDateParamName`, `endDateParamName`, `isPrimaryGroupingByAmountParamName`, `chartSlabs` (the slabs array key), `idParamName`, `deleteParamName`
+
+**`InterestRateChartSlabApiConstants`** (`InterestRateChartSlabApiConstants.java`):
+`periodTypeParamName`, `fromPeriodParamName`, `toPeriodParamName`, `amountRangeFromParamName`, `amountRangeToParamName`, `annualInterestRateParamName`, `descriptionParamName`, `currencyCodeParamName`, `INTERESTRATE_CHART_SLAB_RESOURCE_NAME`
+
+**`InterestIncentiveApiConstants`** (`InterestIncentiveApiConstants.java`):
+`entityTypeParamName`, `attributeNameParamName`, `conditionTypeParamName`, `attributeValueParamName`, `incentiveTypeparamName` (note lowercase 'p'), `amountParamName`
+
+---
+
+## End-to-End Flow: Chart Selection During Interest Calculation
+
+```
+SavingsAccount.calculateInterestUsing(InterestRateChart chart, ...)
+  └─ Iterates PostingPeriod windows
+       └─ For each period, calls chart.findMatchingChartSlab(depositPeriod, depositAmount)
+            └─ Filters chartSlabs where isBetweenPeriod() && isAmountBetween()
+                 └─ Selects first matching slab (sorted by InterestRateChartSlabComparator)
+                      └─ Gets annualInterestRate from slab
+                           └─ For each InterestIncentives on slab:
+                                └─ AttributeIncentiveCalculationFactory.findAttributeIncentiveCalculation(entityType)
+                                     └─ ClientAttributeIncentiveCalculation.calculateIncentive(IncentiveDTO)
+                                          └─ Returns adjusted rate (FIXED overrides, INCENTIVE adds)
+```
+
+The `InterestRateChartSlabComparator` sorts by `fromPeriod` ascending (or `amountRangeFrom` ascending when `isPrimaryGroupingByAmount=true`), ensuring the first matching slab in the sorted list is the one with the tightest applicable lower bound.
+
+---
+
+## Exceptions
+
+| Class | File |
+|---|---|
+| `InterestRateChartNotFoundException` | `fineract-savings/.../interestratechart/exception/InterestRateChartNotFoundException.java` |
+| `InterestRateChartSlabNotFoundException` | `fineract-savings/.../interestratechart/exception/InterestRateChartSlabNotFoundException.java` |
+| `DepositAccountInterestRateChartNotFoundException` | `fineract-savings/.../savings/exception/DepositAccountInterestRateChartNotFoundException.java` |
+
+---
+
+## Gotchas & Invariants
+
+- **Column typo:** `m_interest_incentives.entiry_type` is a permanent typo in the schema. The Java field is `entityType` but the column is `entiry_type`. Never correct this in a migration without a coordinated Liquibase changeset — it will break the `@Column(name="entiry_type")` mapping.
+- **`ACCOUNT` entity type unimplemented:** `InterestIncentiveEntityType.ACCOUNT` (value 3) exists in the enum but `AttributeIncentiveCalculationFactory.findAttributeIncentiveCalculation` returns `null` for it. Any incentive with `entityType=ACCOUNT` is silently skipped.
+- **Slab set eagerly loaded:** Both `InterestRateChart.chartSlabs` and `InterestRateChartSlab.interestIncentives` use `FetchType.EAGER`. Loading a chart for any purpose loads all slabs and all incentives. Keep chart slab counts low.
+- **Chart validity open-end:** `InterestRateChartFields.endDate` being null is treated as "today" for both `isApplicableChartFor` and `isOverlapping`. Two open-ended charts on the same product will always appear to overlap unless one starts after the other ends.
+- **Deep-copy on account creation:** Once `DepositAccountInterestRateChart.from(productChart)` has been called, the account chart is independent. Product chart updates (via `PUT /v1/interestratecharts/{id}`) do not retroactively update existing accounts.
+- **Mixed period+amount slabs:** A slab can have both period and amount columns set. When `isPrimaryGroupingByAmount=false`, the chart is period-primary and amount is secondary. When `true`, amount is primary and period is secondary. The matching logic uses `isBetweenPeriod()` AND `isAmountBetween()`, so **both conditions must hold** for a slab to match.
+- **`incentiveTypeparamName` constant:** The constant name has a lowercase 'p' (`incentiveTypeparamName`, not `incentiveTypeParamName`). This is an inconsistency in `InterestIncentiveApiConstants`; use the constant rather than the string literal to avoid mismatch.
+- **`InterestIncentiveType.FIXED` vs `INCENTIVE`:** `FIXED` (value 2) replaces the slab's annual interest rate with the incentive `amount`; `INCENTIVE` (value 3) adds `amount` on top of the slab rate. This distinction is in `ClientAttributeIncentiveCalculation.calculateIncentive()`.

@@ -1,0 +1,588 @@
+---
+title: "FineractProperties: Complete Configuration Reference"
+sidebarTitle: "Fineract Properties"
+description: "Exhaustive reference for every env var, Spring property key, default value, and FineractProperties field path in Apache Fineract's configuration system."
+---
+
+Apache Fineract's entire runtime configuration surface is expressed through a single top-level `@ConfigurationProperties` class backed by `application.properties`. Every tunable behavior — security, database pooling, messaging, instance modes, retry policies, SQL injection guards, observability — maps to one env var, one Spring property key, and one Java field path inside `FineractProperties`. This page enumerates all of them.
+
+## Responsibility
+
+`FineractProperties` is the canonical configuration model for the Fineract application server. It is a Lombok-generated POJO annotated with `@ConfigurationProperties(prefix = "fineract")` in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java`. Spring Boot binds all `fineract.*` keys from `application.properties` (and profile overlays) into this object tree at startup. Every subsystem reads its settings by injecting `FineractProperties` rather than using `@Value`.
+
+## File Inventory
+
+| File | Role |
+|------|------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java` | Top-level `@ConfigurationProperties` class and all inner static classes |
+| `fineract-provider/src/main/resources/application.properties` | Canonical default values for all `fineract.*` and supporting Spring properties |
+| `fineract-provider/src/main/resources/application-liquibase-only.properties` | Profile overlay: disables web server |
+| `fineract-provider/src/test/resources/application-test.properties` | Profile overlay: hard-coded values for integration tests |
+| `config/docker/env/fineract-common.env` | Docker default environment variables |
+| `config/docker/env/fineract-manager.env` | Docker manager node overrides |
+| `config/docker/env/fineract-worker.env` | Docker worker node overrides |
+
+## Inner Static Class Hierarchy
+
+```
+FineractProperties                          (@ConfigurationProperties prefix="fineract")
+├── FineractTenantProperties                (tenant.*)
+│   └── FineractConfigProperties            (tenant.config.*)
+├── FineractModeProperties                  (mode.*)
+├── FineractCorrelationProperties           (correlation.*)
+├── FineractIpTrackingProperties            (ip-tracking.*)
+├── FineractPartitionedJob                  (partitioned-job.*)
+│   └── PartitionedJobProperty[]            (partitioned-job.partitioned-job-properties[n].*)
+├── FineractRemoteJobMessageHandlerProperties (remote-job-message-handler.*)
+│   ├── FineractRemoteJobMessageHandlerSpringEventsProperties (spring-events.*)
+│   ├── FineractRemoteJobMessageHandlerJmsProperties          (jms.*)
+│   └── FineractRemoteJobMessageHandlerKafkaProperties        (kafka.*)
+│       ├── KafkaTopicProperties
+│       ├── KafkaConsumerProperties extends KafkaProperties
+│       └── KafkaProperties (producer / admin)
+├── FineractEventsProperties                (events.*)
+│   └── FineractExternalEventsProperties    (events.external.*)
+│       └── FineractExternalEventsProducerProperties (events.external.producer.*)
+│           ├── FineractExternalEventsProducerJmsProperties   (jms.*)
+│           └── FineractExternalEventsProducerKafkaProperties (kafka.*)
+├── FineractTaskExecutor                    (task-executor.*)
+├── FineractContentProperties               (content.*)
+│   ├── FineractContentFilesystemProperties (content.filesystem.*)
+│   └── FineractContentS3Properties         (content.s3.*)
+├── FineractReportProperties                (report.*)
+│   └── FineractExportProperties            (report.export.*)
+│       └── FineractExportS3Properties      (report.export.s3.*)
+├── FineractJobProperties                   (job.*)
+│   └── FineractJournalEntryAggregationProperties (job.journal-entry-aggregation.*)
+├── FineractTemplateProperties              (template.*)
+├── FineractJpaProperties                   (jpa.*)
+├── FineractDatabaseProperties              (database.*)
+├── FineractQueryProperties                 (query.*)
+├── FineractApiProperties                   (api.*)
+│   └── FineractBodyItemSizeLimitProperties (api.body-item-size-limit.*)
+├── FineractSecurityProperties              (security.*)
+│   ├── FineractSecurityBasicAuth           (security.basicauth.*)
+│   ├── FineractSecurityTwoFactorAuth       (security.2fa.*)
+│   ├── FineractSecurityHsts                (security.hsts.*)
+│   ├── FineractSecurityOAuth2Properties    (security.oauth2.*)
+│   │   └── ClientProperties / Registration
+│   ├── FineractSecurityOidcFederationProperties (security.oidc-federation.*)
+│   │   └── OidcIssuerProperties[]
+│   └── CorsProperties                      (security.cors.*)
+├── FineractNotificationProperties          (notification.*)
+│   └── UserNotificationSystemProperties
+├── FineractLoanProperties                  (loan.*)
+│   └── FineractTransactionProcessorProperties (loan.transactionprocessor.*)
+│       └── FineractTransactionProcessorItemProperties (per-processor)
+├── FineractSamplingProperties              (sampling.*)
+├── FineractModulesProperties               (module.*)
+│   ├── FineractInvestorModuleProperties    (module.investor.*)
+│   └── FineractLoanOriginationModuleProperties (module.loan-origination.*)
+├── FineractSqlValidationProperties         (sql-validation.*)
+│   ├── FineractSqlValidationPatternProperties[]
+│   └── FineractSqlValidationProfileProperties[]
+├── FineractCache                           (cache.*)
+│   └── FineractCacheDetails (default-template / custom-templates[key])
+├── RetryProperties                         (retry.*)
+│   └── RetryProperties.InstancesProperties (retry.instances.*)
+│       └── ExecuteCommandProperties        (retry.instances.executeCommand.*)
+└── FineractDefaultValues                   (defaults.*)
+```
+
+---
+
+## Section 1 — Core / Node
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_NODE_ID` | `fineract.node-id` | `1` | `nodeId` | Logical node identifier; used in partitioned batch processing for partition assignment |
+| `FINERACT_IDEMPOTENCY_KEY_HEADER_NAME` | `fineract.idempotency-key-header-name` | `Idempotency-Key` | `idempotencyKeyHeaderName` | HTTP header name read by the idempotency store filter |
+| `FINERACT_INSECURE_HTTP_CLIENT` | `fineract.insecure-http-client` | `true` | `insecureHttpClient` | Disables SSL verification on the internal HTTP client; set `false` in production |
+| `FINERACT_CLIENT_CONNECT_TIMEOUT` | `fineract.client-connect-timeout` | `30` | `clientConnectTimeout` | Outbound HTTP connect timeout in seconds |
+| `FINERACT_CLIENT_READ_TIMEOUT` | `fineract.client-read-timeout` | `30` | `clientReadTimeout` | Outbound HTTP read timeout in seconds |
+| `FINERACT_CLIENT_WRITE_TIMEOUT` | `fineract.client-write-timeout` | `30` | `clientWriteTimeout` | Outbound HTTP write timeout in seconds |
+| `FINERACT_CONFIG_DEFAULT_OFFICE_ID` | `fineract.defaults.office-id` | `1` | `defaults.officeId` | Default office ID used in some data initialization paths |
+
+---
+
+## Section 2 — Security
+
+### Basic Auth & Feature Toggles
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_SECURITY_BASICAUTH_ENABLED` | `fineract.security.basicauth.enabled` | `true` | `security.basicauth.enabled` | Enables HTTP Basic authentication filter chain |
+| `FINERACT_SECURITY_OAUTH_ENABLED` | `fineract.security.oauth2.enabled` | `false` | `security.oauth2.enabled` | Activates the OAuth2 / JWT resource server filter chain |
+| `FINERACT_SECURITY_2FA_ENABLED` | `fineract.security.2fa.enabled` | `false` | `security.twoFactor.enabled` | Enables two-factor authentication |
+| `FINERACT_SECURITY_HSTS_ENABLED` | `fineract.security.hsts.enabled` | `false` | `security.hsts.enabled` | Adds HTTP Strict-Transport-Security response header |
+
+### CORS
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_SECURITY_CORS_ENABLED` | `fineract.security.cors.enabled` | `true` | `security.cors.enabled` | Enables CORS filter |
+| `FINERACT_SECURITY_CORS_ALLOWED_ORIGIN_PATTERNS` | `fineract.security.cors.allowed-origin-patterns` | `*` | `security.cors.allowedOriginPatterns` | Comma-separated allowed origin patterns |
+| `FINERACT_SECURITY_CORS_ALLOWED_METHODS` | `fineract.security.cors.allowed-methods` | `*` | `security.cors.allowedMethods` | Comma-separated allowed HTTP methods |
+| `FINERACT_SECURITY_CORS_ALLOWED_HEADERS` | `fineract.security.cors.allowed-headers` | `*` | `security.cors.allowedHeaders` | Comma-separated allowed request headers |
+| `FINERACT_SECURITY_CORS_EXPOSED_HEADERS` | `fineract.security.cors.exposed-headers` | `*` | `security.cors.exposedHeaders` | Comma-separated headers exposed to browser |
+| `FINERACT_SECURITY_CORS_ALLOW_CREDENTIALS` | `fineract.security.cors.allow-credentials` | `true` | `security.cors.allowCredentials` | Whether the response can include credentials |
+
+### OAuth2 Client Registration (example: `frontend-client`)
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_ID` | `fineract.security.oauth2.client.registrations.frontend-client.client-id` | `frontend-client` | `security.oauth2.client.registrations["frontend-client"].clientId` | OAuth2 client ID for frontend |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_SCOPES` | `...scopes` | `read,write` | `...scopes` | Allowed scopes |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_GRANTS` | `...authorization-grant-types` | `authorization_code,refresh_token` | `...authorizationGrantTypes` | Allowed grant types |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_REDIRECT` | `...redirect-uris` | `http://localhost:3000/callback` | `...redirectUris` | Allowed redirect URIs |
+| `FINERACT_SECURITY_OAUTH2_CLIENTS_FRONTEND_CONSENT` | `...require-authorization-consent` | `false` | `...requireAuthorizationConsent` | Whether consent screen is required |
+
+### OIDC Federation
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_SECURITY_OIDC_FEDERATION_ENABLED` | `fineract.security.oidc-federation.enabled` | `false` | `security.oidcFederation.enabled` | Enables OIDC federation with external IdP (Keycloak, Azure AD, Okta, Auth0) |
+| `FINERACT_SECURITY_OIDC_TENANT_CLAIM` | `fineract.security.oidc-federation.tenant-claim-name` | `fineract_tenant` | `security.oidcFederation.tenantClaimName` | JWT claim used to resolve Fineract tenant ID |
+| `FINERACT_SECURITY_OIDC_USERNAME_CLAIM` | `fineract.security.oidc-federation.username-claim` | `preferred_username` | `security.oidcFederation.usernameClaim` | JWT claim used as the Fineract username |
+| `FINERACT_SECURITY_OIDC_AUTO_CREATE_USER` | `fineract.security.oidc-federation.auto-create-user` | `false` | `security.oidcFederation.autoCreateUser` | Creates Fineract `AppUser` on first OIDC login |
+| `FINERACT_SECURITY_OIDC_DEFAULT_ROLES` | `fineract.security.oidc-federation.default-roles` | `""` | `security.oidcFederation.defaultRoles` | Roles assigned to auto-created OIDC users |
+| `FINERACT_SECURITY_OIDC_PROVIDER` | `fineract.security.oidc-federation.provider` | `generic` | `security.oidcFederation.provider` | IdP type; controls RP-Initiated Logout URL format. Type: `OidcFederationType` |
+| `FINERACT_SECURITY_OIDC_POST_LOGOUT_URI` | `fineract.security.oidc-federation.post-logout-redirect-uri` | `""` | `security.oidcFederation.postLogoutRedirectUri` | Post-logout redirect URI sent to IdP |
+
+---
+
+## Section 3 — Tenant Database
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_DEFAULT_TENANTDB_HOSTNAME` | `fineract.tenant.host` | `localhost` | `tenant.host` | Hostname of the default tenant database server |
+| `FINERACT_DEFAULT_TENANTDB_PORT` | `fineract.tenant.port` | `5432` | `tenant.port` | Port of the default tenant database |
+| `FINERACT_DEFAULT_TENANTDB_UID` | `fineract.tenant.username` | `root` | `tenant.username` | Username for tenant DB connection |
+| `FINERACT_DEFAULT_TENANTDB_PWD` | `fineract.tenant.password` | `postgres` | `tenant.password` | Password for tenant DB connection |
+| `FINERACT_DEFAULT_TENANTDB_CONN_PARAMS` | `fineract.tenant.parameters` | `""` | `tenant.parameters` | Extra JDBC connection parameters appended to tenant DB URL |
+| `FINERACT_DEFAULT_TENANTDB_TIMEZONE` | `fineract.tenant.timezone` | `Asia/Kolkata` | `tenant.timezone` | Default timezone for the tenant |
+| `FINERACT_DEFAULT_TENANTDB_IDENTIFIER` | `fineract.tenant.identifier` | `default` | `tenant.identifier` | Logical tenant identifier |
+| `FINERACT_DEFAULT_TENANTDB_NAME` | `fineract.tenant.name` | `fineract_default` | `tenant.name` | Schema/database name for the default tenant |
+| `FINERACT_DEFAULT_TENANTDB_DESCRIPTION` | `fineract.tenant.description` | `Default Demo Tenant` | `tenant.description` | Human-readable description |
+| `FINERACT_DEFAULT_TENANTDB_MASTER_PASSWORD` | `fineract.tenant.master-password` | `fineract` | `tenant.masterPassword` | Master password used for encryption at the tenant level |
+| `FINERACT_DEFAULT_TENANTDB_ENCRYPTION` | `fineract.tenant.encrytion` | `"AES/CBC/PKCS5Padding"` | `tenant.encryption` | Cipher used for encrypting stored tenant credentials |
+
+### Read-Only Tenant Replica
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_DEFAULT_TENANTDB_RO_HOSTNAME` | `fineract.tenant.read-only-host` | `""` | `tenant.readOnlyHost` | Read-replica hostname; empty disables |
+| `FINERACT_DEFAULT_TENANTDB_RO_PORT` | `fineract.tenant.read-only-port` | `""` | `tenant.readOnlyPort` | Read-replica port |
+| `FINERACT_DEFAULT_TENANTDB_RO_UID` | `fineract.tenant.read-only-username` | `""` | `tenant.readOnlyUsername` | Read-replica username |
+| `FINERACT_DEFAULT_TENANTDB_RO_PWD` | `fineract.tenant.read-only-password` | `""` | `tenant.readOnlyPassword` | Read-replica password |
+| `FINERACT_DEFAULT_TENANTDB_RO_CONN_PARAMS` | `fineract.tenant.read-only-parameters` | `""` | `tenant.readOnlyParameters` | Read-replica extra JDBC params |
+| `FINERACT_DEFAULT_TENANTDB_RO_NAME` | `fineract.tenant.read-only-name` | `""` | `tenant.readOnlyName` | Read-replica schema name |
+
+### Tenant Config Overrides (`FineractConfigProperties`)
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_CONFIG_MIN_POOL_SIZE` | `fineract.tenant.config.min-pool-size` | `-1` | `tenant.config.minPoolSize` | Overrides per-tenant minimum connection pool size; `-1` means use DB-stored value |
+| `FINERACT_CONFIG_MAX_POOL_SIZE` | `fineract.tenant.config.max-pool-size` | `-1` | `tenant.config.maxPoolSize` | Overrides per-tenant max connection pool size |
+| `FINERACT_CONFIG_LEAK_DETECTION_THRESHOLD` | `fineract.tenant.config.leak-detection-threshold` | `0` | `tenant.config.leakDetectionThreshold` | HikariCP leak detection threshold in ms; `0` disables |
+| `FINERACT_CONFIG_ROUNDING_MODE` | `fineract.tenant.config.rounding-mode` | `6` | `tenant.config.roundingMode` | JDBC rounding mode constant (matches `java.math.RoundingMode` ordinal) |
+
+---
+
+## Section 4 — HikariCP (Tenants Meta-Database Pool)
+
+These control the primary connection pool for the `fineract_tenants` metadata database. Configured under `spring.datasource.hikari.*`.
+
+| Env Var | Spring Property Key | Default | Effect |
+|---------|---------------------|---------|--------|
+| `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` | `spring.datasource.hikari.driverClassName` | `org.postgresql.Driver` | JDBC driver class |
+| `FINERACT_HIKARI_JDBC_URL` | `spring.datasource.hikari.jdbcUrl` | `jdbc:postgresql://localhost:5432/fineract_tenants` | Full JDBC URL for the tenants metadata DB |
+| `FINERACT_HIKARI_USERNAME` | `spring.datasource.hikari.username` | `root` | DB username |
+| `FINERACT_HIKARI_PASSWORD` | `spring.datasource.hikari.password` | `postgres` | DB password |
+| `FINERACT_HIKARI_MINIMUM_IDLE` | `spring.datasource.hikari.minimumIdle` | `3` | Min idle connections |
+| `FINERACT_HIKARI_MAXIMUM_POOL_SIZE` | `spring.datasource.hikari.maximumPoolSize` | `10` | Max pool size |
+| `FINERACT_HIKARI_IDLE_TIMEOUT` | `spring.datasource.hikari.idleTimeout` | `60000` | Idle connection eviction timeout (ms) |
+| `FINERACT_HIKARI_CONNECTION_TIMEOUT` | `spring.datasource.hikari.connectionTimeout` | `20000` | Max wait for connection acquisition (ms) |
+| `FINERACT_HIKARI_LEAK_DETECTION_THRESHOLD` | `spring.datasource.hikari.leakDetectionThreshold` | `0` | Connection leak detection threshold (ms); `0` disables |
+| `FINERACT_HIKARI_TEST_QUERY` | `spring.datasource.hikari.connectionTestquery` | `SELECT 1` | Connection validation query |
+| `FINERACT_HIKARI_AUTO_COMMIT` | `spring.datasource.hikari.autoCommit` | `true` | Auto-commit mode |
+| `FINERACT_HIKARI_TRANSACTION_ISOLATION` | `spring.datasource.hikari.transactionIsolation` | `TRANSACTION_REPEATABLE_READ` | Transaction isolation level |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_PREP_STMTS` | `...dataSourceProperties['cachePrepStmts']` | `true` | Prepared statement caching |
+| `FINERACT_HIKARI_DS_PROPERTIES_PREP_STMT_CACHE_SIZE` | `...dataSourceProperties['prepStmtCacheSize']` | `250` | Prepared statement cache size |
+| `FINERACT_HIKARI_DS_PROPERTIES_PREP_STMT_CACHE_SQL_LIMIT` | `...dataSourceProperties['prepStmtCacheSqlLimit']` | `2048` | Max SQL length eligible for caching |
+| `FINERACT_HIKARI_DS_PROPERTIES_USE_SERVER_PREP_STMTS` | `...dataSourceProperties['useServerPrepStmts']` | `true` | Use server-side prepared statements |
+| `FINERACT_HIKARI_DS_PROPERTIES_USE_LOCAL_SESSION_STATE` | `...dataSourceProperties['useLocalSessionState']` | `true` | Track session state locally |
+| `FINERACT_HIKARI_DS_PROPERTIES_REWRITE_BATCHED_STATEMENTS` | `...dataSourceProperties['rewriteBatchedStatements']` | `true` | Rewrite multi-insert SQL for batching |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_RESULT_SET_METADATA` | `...dataSourceProperties['cacheResultSetMetadata']` | `true` | Cache ResultSet metadata |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_SERVER_CONFIGURATION` | `...dataSourceProperties['cacheServerConfiguration']` | `true` | Cache server-side config |
+| `FINERACT_HIKARI_DS_PROPERTIES_ELIDE_SET_AUTO_COMMITS` | `...dataSourceProperties['elideSetAutoCommits']` | `true` | Elide `SET autocommit` calls |
+| `FINERACT_HIKARI_DS_PROPERTIES_MAINTAIN_TIME_STATS` | `...dataSourceProperties['maintainTimeStats']` | `false` | Collect timing statistics |
+| `FINERACT_HIKARI_DS_PROPERTIES_LOG_SLOW_QUERIES` | `...dataSourceProperties['logSlowQueries']` | `true` | Log slow queries |
+| `FINERACT_HIKARI_DS_PROPERTIES_DUMP_QUERIES_IN_EXCEPTION` | `...dataSourceProperties['dumpQueriesOnException']` | `true` | Include query text in exceptions |
+
+### Connection Checkout Diagnostics
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_DATASOURCE_CONNECTION_CHECKOUT_DIAGNOSTICS_ENABLED` | `fineract.datasource.connection-checkout-diagnostics.enabled` | `false` | _(not in FineractProperties)_ | Enables connection checkout stack trace logging |
+| `FINERACT_DATASOURCE_CONNECTION_CHECKOUT_DIAGNOSTICS_STACK_DEPTH` | `fineract.datasource.connection-checkout-diagnostics.stack-depth` | `12` | _(not in FineractProperties)_ | Number of stack frames captured per checkout |
+
+---
+
+## Section 5 — Server / Tomcat
+
+| Env Var | Spring Property Key | Default | Effect |
+|---------|---------------------|---------|--------|
+| `FINERACT_SERVER_PORT` | `server.port` | `8443` | Listening port |
+| `FINERACT_SERVER_SERVLET_CONTEXT_PATH` | `server.servlet.context-path` | `/fineract-provider` | Servlet context path |
+| `FINERACT_SERVER_COMPRESSION_ENABLED` | `server.compression.enabled` | `true` | HTTP response compression |
+| `FINERACT_SERVER_SSL_ENABLED` | `server.ssl.enabled` | `true` | SSL/TLS on the server socket |
+| `FINERACT_SERVER_SSL_KEY_STORE` | `server.ssl.key-store` | `classpath:keystore.jks` | Path to JKS keystore |
+| `FINERACT_SERVER_SSL_KEY_STORE_PASSWORD` | `server.ssl.key-store-password` | `openmf` | Keystore password |
+| `FINERACT_TIMEOUT_PER_SHUTDOWN` | `spring.lifecycle.timeout-per-shutdown-phase` | `30s` | Graceful shutdown phase timeout |
+| `FINERACT_SERVER_TOMCAT_ACCEPT_COUNT` | `server.tomcat.accept-count` | `100` | TCP accept backlog size |
+| `FINERACT_SERVER_TOMCAT_ACCESSLOG_ENABLED` | `server.tomcat.accesslog.enabled` | `false` | Tomcat access log |
+| `FINERACT_SERVER_TOMCAT_MAX_CONNECTIONS` | `server.tomcat.max-connections` | `8192` | Max concurrent TCP connections |
+| `FINERACT_SERVER_TOMCAT_MAX_HTTP_FORM_POST_SIZE` | `server.tomcat.max-http-form-post-size` | `2MB` | Max form POST body size |
+| `FINERACT_SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS` | `server.tomcat.max-keep-alive-requests` | `100` | Max keep-alive requests per connection |
+| `FINERACT_SERVER_TOMCAT_THREADS_MAX` | `server.tomcat.threads.max` | `200` | Max worker threads |
+| `FINERACT_SERVER_TOMCAT_THREADS_MIN_SPARE` | `server.tomcat.threads.min-spare` | `10` | Min spare threads |
+| `FINERACT_SERVER_TOMCAT_MBEANREGISTRY_ENABLED` | `server.tomcat.mbeanregistry.enabled` | `false` | JMX MBean registry |
+| `FINERACT_MULTIPART_FILE_SIZE` | `spring.servlet.multipart.max-file-size` | `5MB` | Max individual uploaded file size |
+| `FINERACT_MULTIPART_REQUEST_SIZE` | `spring.servlet.multipart.max-request-size` | `10MB` | Max total multipart request size |
+
+---
+
+## Section 6 — Instance Mode
+
+See the dedicated page `config/instance-modes.mdx` for full details. Summary:
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_MODE_READ_ENABLED` | `fineract.mode.read-enabled` | `true` | `mode.readEnabled` | Allows GET requests to pass through `FineractInstanceModeApiFilter` |
+| `FINERACT_MODE_WRITE_ENABLED` | `fineract.mode.write-enabled` | `true` | `mode.writeEnabled` | Allows non-GET requests (POST/PUT/DELETE) to pass |
+| `FINERACT_MODE_BATCH_WORKER_ENABLED` | `fineract.mode.batch-worker-enabled` | `true` | `mode.batchWorkerEnabled` | Activates `BatchWorkerCondition` beans; node processes batch partitions |
+| `FINERACT_MODE_BATCH_MANAGER_ENABLED` | `fineract.mode.batch-manager-enabled` | `true` | `mode.batchManagerEnabled` | Activates `BatchManagerCondition` beans; node dispatches batch jobs |
+
+---
+
+## Section 7 — Jobs / Scheduler
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_JOB_STUCK_RETRY_THRESHOLD` | `fineract.job.stuck-retry-threshold` | `5` | `job.stuckRetryThreshold` | Number of consecutive missed heartbeats before a job is considered stuck |
+| `FINERACT_JOB_LOAN_COB_ENABLED` | `fineract.job.loan-cob-enabled` | `true` | `job.loanCobEnabled` | Enables the Loan Close-of-Business batch job |
+| `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_EXCLUDE_RECENT_N_DAYS` | `fineract.job.journal-entry-aggregation.exclude-recent-N-days` | `1` | `job.journalEntryAggregation.excludeRecentNDays` | Excludes the N most recent days from aggregation runs |
+| `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_ENABLED` | `fineract.job.journal-entry-aggregation.enabled` | `true` | `job.journalEntryAggregation.enabled` | Enables journal entry aggregation job |
+| `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_CHUNK_SIZE` | `fineract.job.journal-entry-aggregation.chunk-size` | `2000` | `job.journalEntryAggregation.chunkSize` | DB chunk size per aggregation batch step |
+| `FINERACT_CLIENT_IP_TRACKING_ENABLED` | `fineract.ip-tracking.enabled` | `false` | `ipTracking.enabled` | Records caller IP address in audit trails |
+
+### Partitioned Job: LOAN_COB (`PartitionedJobProperty`)
+
+These apply to `fineract.partitioned-job.partitioned-job-properties[0]` (job name `LOAN_COB`):
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `LOAN_COB_CHUNK_SIZE` | `...chunk-size` | `100` | `partitionedJob.partitionedJobProperties[0].chunkSize` | Number of loans processed per Spring Batch chunk |
+| `LOAN_COB_PARTITION_SIZE` | `...partition-size` | `100` | `...partitionSize` | Number of loans per partition |
+| `LOAN_COB_THREAD_POOL_CORE_POOL_SIZE` | `...thread-pool-core-pool-size` | `5` | `...threadPoolCorePoolSize` | COB thread pool core threads |
+| `LOAN_COB_THREAD_POOL_MAX_POOL_SIZE` | `...thread-pool-max-pool-size` | `5` | `...threadPoolMaxPoolSize` | COB thread pool max threads |
+| `LOAN_COB_THREAD_POOL_QUEUE_CAPACITY` | `...thread-pool-queue-capacity` | `20` | `...threadPoolQueueCapacity` | COB thread pool work queue size |
+| `LOAN_COB_RETRY_LIMIT` | `...retry-limit` | `5` | `...retryLimit` | Max retries per COB partition |
+| `LOAN_COB_POLL_INTERVAL` | `...poll-interval` | `500` | `...pollInterval` | Polling interval in ms for partition status |
+
+---
+
+## Section 8 — Remote Job Message Handler
+
+### Spring Events (in-process)
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED` | `fineract.remote-job-message-handler.spring-events.enabled` | `true` | `remoteJobMessageHandler.springEvents.enabled` | Uses Spring `ApplicationEventPublisher` for in-process job dispatch (single-node) |
+
+### JMS (ActiveMQ)
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED` | `fineract.remote-job-message-handler.jms.enabled` | `false` | `remoteJobMessageHandler.jms.enabled` | Enables ActiveMQ JMS transport for job dispatch |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_QUEUE_NAME` | `fineract.remote-job-message-handler.jms.request-queue-name` | `JMS-request-queue` | `remoteJobMessageHandler.jms.requestQueueName` | JMS queue name for job request messages |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_URL` | `fineract.remote-job-message-handler.jms.broker-url` | `tcp://127.0.0.1:61616` | `remoteJobMessageHandler.jms.brokerUrl` | ActiveMQ broker URL |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_USERNAME` | `fineract.remote-job-message-handler.jms.broker-username` | `""` | `remoteJobMessageHandler.jms.brokerUsername` | Broker credentials username |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_PASSWORD` | `fineract.remote-job-message-handler.jms.broker-password` | `""` | `remoteJobMessageHandler.jms.brokerPassword` | Broker credentials password |
+
+### Kafka (Job Dispatch)
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED` | `fineract.remote-job-message-handler.kafka.enabled` | `false` | `remoteJobMessageHandler.kafka.enabled` | Enables Kafka transport for job dispatch |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS` | `...kafka.bootstrap-servers` | `localhost:9092` | `...kafka.bootstrapServers` | Kafka bootstrap servers |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_AUTO_CREATE` | `...kafka.topic.auto-create` | `true` | `...kafka.topic.autoCreate` | Auto-create job topic if absent |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_NAME` | `...kafka.topic.name` | `job-topic` | `...kafka.topic.name` | Kafka topic for job messages |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_REPLICAS` | `...kafka.topic.replicas` | `1` | `...kafka.topic.replicas` | Topic replication factor |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_PARTITIONS` | `...kafka.topic.partitions` | `10` | `...kafka.topic.partitions` | Number of topic partitions |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_GROUPID` | `...kafka.consumer.group-id` | `fineract-consumer-group-id` | `...kafka.consumer.groupId` | Kafka consumer group ID |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES` | `...kafka.consumer.extra-properties` | `""` | `...kafka.consumer.extraProperties` | Pipe-separated `key=value` pairs appended to Kafka consumer config |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_PRODUCER_EXTRA_PROPERTIES` | `...kafka.producer.extra-properties` | `""` | `...kafka.producer.extraProperties` | Pipe-separated `key=value` pairs for Kafka producer |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ADMIN_EXTRA_PROPERTIES` | `...kafka.admin.extra-properties` | `""` | `...kafka.admin.extraProperties` | Pipe-separated `key=value` pairs for Kafka admin client |
+
+---
+
+## Section 9 — External Events
+
+### Core External Events
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_EXTERNAL_EVENTS_ENABLED` | `fineract.events.external.enabled` | `false` | `events.external.enabled` | Enables domain event publishing to external brokers |
+| `FINERACT_EXTERNAL_EVENTS_PARTITION_SIZE` | `fineract.events.external.partition-size` | `5000` | `events.external.partitionSize` | Number of events read per outbox poll cycle |
+| `FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE` | `fineract.events.external.thread-pool-core-pool-size` | `2` | `events.external.threadPoolCorePoolSize` | Core threads for the external event executor |
+| `FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE` | `fineract.events.external.thread-pool-max-pool-size` | `25` | `events.external.threadPoolMaxPoolSize` | Max threads for the external event executor |
+| `FINERACT_EVENT_TASK_EXECUTOR_QUEUE_CAPACITY` | `fineract.events.external.thread-pool-queue-capacity` | `500` | `events.external.threadPoolQueueCapacity` | Work queue capacity for the executor |
+
+### External Events Producer — JMS
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED` | `fineract.events.external.producer.jms.enabled` | `false` | `events.external.producer.jms.enabled` | Enables JMS event publishing |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ASYNC_SEND_ENABLED` | `...jms.async-send-enabled` | `false` | `...jms.asyncSendEnabled` | Use asynchronous JMS send |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_QUEUE_NAME` | `...jms.event-queue-name` | `""` | `...jms.eventQueueName` | Destination JMS queue |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME` | `...jms.event-topic-name` | `""` | `...jms.eventTopicName` | Destination JMS topic |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_URL` | `...jms.broker-url` | `tcp://127.0.0.1:61616` | `...jms.brokerUrl` | ActiveMQ broker URL |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_USERNAME` | `...jms.broker-username` | `""` | `...jms.brokerUsername` | Broker username |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_PASSWORD` | `...jms.broker-password` | `""` | `...jms.brokerPassword` | Broker password |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_PRODUCER_COUNT` | `...jms.producer-count` | `1` | `...jms.producerCount` | Number of concurrent JMS producers |
+
+### External Events Producer — Kafka
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED` | `fineract.events.external.producer.kafka.enabled` | `false` | `events.external.producer.kafka.enabled` | Enables Kafka event publishing |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TIMEOUT_IN_SECONDS` | `...kafka.timeout-in-seconds` | `10` | `...kafka.timeoutInSeconds` | Send timeout |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_AUTO_CREATE` | `...kafka.topic.auto-create` | `true` | `...kafka.topic.autoCreate` | Auto-create events topic |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_NAME` | `...kafka.topic.name` | `external-events` | `...kafka.topic.name` | Kafka topic name |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_REPLICAS` | `...kafka.topic.replicas` | `1` | `...kafka.topic.replicas` | Replication factor |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_PARTITIONS` | `...kafka.topic.partitions` | `10` | `...kafka.topic.partitions` | Partition count |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS` | `...kafka.bootstrap-servers` | `localhost:9092` | `...kafka.bootstrapServers` | Kafka bootstrap servers |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES` | `...kafka.producer.extra-properties` | `linger.ms=10\|batch.size=16384` | `...kafka.producer.extraProperties` | Extra Kafka producer properties |
+
+---
+
+## Section 10 — Task Executors
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_DEFAULT_TASK_EXECUTOR_CORE_POOL_SIZE` | `fineract.task-executor.default-task-executor-core-pool-size` | `10` | `taskExecutor.defaultTaskExecutorCorePoolSize` | Core pool size for the default async executor |
+| `FINERACT_DEFAULT_TASK_EXECUTOR_MAX_POOL_SIZE` | `fineract.task-executor.default-task-executor-max-pool-size` | `100` | `taskExecutor.defaultTaskExecutorMaxPoolSize` | Max pool size for the default async executor |
+| _(hardcoded)_ | `fineract.task-executor.tenant-upgrade-task-executor-core-pool-size` | `1` | `taskExecutor.tenantUpgradeTaskExecutorCorePoolSize` | Forced single-thread due to Liquibase thread-safety issue (#7227) |
+| _(hardcoded)_ | `fineract.task-executor.tenant-upgrade-task-executor-max-pool-size` | `1` | `taskExecutor.tenantUpgradeTaskExecutorMaxPoolSize` | Forced single-thread |
+| `FINERACT_TENANT_UPGRADE_TASK_EXECUTOR_QUEUE_CAPACITY` | `fineract.task-executor.tenant-upgrade-task-executor-queue-capacity` | `100` | `taskExecutor.tenantUpgradeTaskExecutorQueueCapacity` | Queue for pending tenant upgrade tasks |
+
+---
+
+## Section 11 — Content Storage
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_CONTENT_REGEX_WHITELIST_ENABLED` | `fineract.content.regex-whitelist-enabled` | `true` | `content.regexWhitelistEnabled` | Enable filename regex whitelist for uploads |
+| `FINERACT_CONTENT_REGEX_WHITELIST` | `fineract.content.regex-whitelist` | `*.pdf, *.doc, *.docx, *.xls, *.xlsx, *.jpg, *.jpeg, *.png` | `content.regexWhitelist` | Comma-separated allowed filename patterns |
+| `FINERACT_CONTENT_MIME_WHITELIST_ENABLED` | `fineract.content.mime-whitelist-enabled` | `true` | `content.mimeWhitelistEnabled` | Enable MIME type whitelist |
+| `FINERACT_CONTENT_MIME_WHITELIST` | `fineract.content.mime-whitelist` | `application/pdf, application/msword, …, image/png` | `content.mimeWhitelist` | Comma-separated allowed MIME types |
+| `FINERACT_CONTENT_DEFAULT_BUFFER_SIZE` | `fineract.content.default-buffer-size` | `8192` | `content.defaultBufferSize` | I/O buffer size in bytes for content streaming |
+| `FINERACT_CONTENT_FILESYSTEM_ENABLED` | `fineract.content.filesystem.enabled` | `true` | `content.filesystem.enabled` | Store uploaded files on local filesystem |
+| `FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER` | `fineract.content.filesystem.rootFolder` | `${user.home}/.fineract` | `content.filesystem.rootFolder` | Root folder for filesystem content storage |
+| `FINERACT_CONTENT_S3_ENABLED` | `fineract.content.s3.enabled` | `false` | `content.s3.enabled` | Store uploaded files in S3 |
+| `FINERACT_CONTENT_S3_BUCKET_NAME` | `fineract.content.s3.bucketName` | `""` | `content.s3.bucketName` | S3 bucket name |
+| `FINERACT_CONTENT_S3_ACCESS_KEY` | `fineract.content.s3.accessKey` | `""` | `content.s3.accessKey` | AWS access key |
+| `FINERACT_CONTENT_S3_SECRET_KEY` | `fineract.content.s3.secretKey` | `""` | `content.s3.secretKey` | AWS secret key |
+| `FINERACT_CONTENT_S3_REGION` | `fineract.content.s3.region` | `""` | `content.s3.region` | AWS region |
+| `FINERACT_CONTENT_S3_ENDPOINT` | `fineract.content.s3.endpoint` | `""` | `content.s3.endpoint` | Custom S3-compatible endpoint URL |
+| `FINERACT_CONTENT_S3_PATH_STYLE_ADDRESSING_ENABLED` | `fineract.content.s3.path-style-addressing-enabled` | `false` | `content.s3.pathStyleAddressingEnabled` | Use path-style addressing (required for MinIO/LocalStack) |
+| `FINERACT_REPORT_EXPORT_S3_BUCKET_NAME` | `fineract.report.export.s3.bucket` | `""` | `report.export.s3.bucketName` | S3 bucket for report exports |
+| `FINERACT_REPORT_EXPORT_S3_ENABLED` | `fineract.report.export.s3.enabled` | `false` | `report.export.s3.enabled` | Enable S3 report export |
+
+---
+
+## Section 12 — Loan Transaction Processors
+
+Each processor is independently toggle-able. All default to `true`.
+
+| Env Var | Spring Property Key Suffix | Field Path Suffix |
+|---------|---------------------------|-------------------|
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_CREOCORE_ENABLED` | `fineract.loan.transactionprocessor.creocore.enabled` | `loan.transactionProcessor.creocore.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_EARLY_REPAYMENT_ENABLED` | `...early-repayment.enabled` | `...earlyRepayment.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_MIFOS_STANDARD_ENABLED` | `...mifos-standard.enabled` | `...mifosStandard.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_HEAVENSFAMILY_ENABLED` | `...heavensfamily.enabled` | `...heavensFamily.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_INTEREST_PRINCIPAL_PENALTIES_FEES_ENABLED` | `...interest-principal-penalties-fees.enabled` | `...interestPrincipalPenaltiesFees.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_PRINCIPAL_INTEREST_PENALTIES_FEES_ENABLED` | `...principal-interest-penalties-fees.enabled` | `...principalInterestPenaltiesFees.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_RBI_INDIA_ENABLED` | `...rbi-india.enabled` | `...rbiIndia.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_FEE_INTEREST_PRINCIPAL_IN_ADVANCE_PRINCIPAL_PENALTY_FEE_INTEREST_ENABLED` | `...due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest.enabled` | `...duePenaltyFeeInterestPrincipalInAdvancePrincipalPenaltyFeeInterest.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_INTEREST_PRINCIPAL_FEE_IN_ADVANCE_PENALTY_INTEREST_PRINCIPAL_FEE_ENABLED` | `...due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee.enabled` | `...duePenaltyInterestPrincipalFeeInAdvancePenaltyInterestPrincipalFee.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_ADVANCED_PAYMENT_STRATEGY_ENABLED` | `...advanced-payment-strategy.enabled` | `...advancedPaymentStrategy.enabled` |
+| `FINERACT_LOAN_TRANSACTIONPROCESSOR_ERROR_NOT_FOUND_FAIL` | `fineract.loan.transactionprocessor.error-not-found-fail` | `loan.transactionProcessor.errorNotFoundFail` |
+
+Additional loan properties:
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_LOAN_STATUS_CHANGE_HISTORY_STATUSES` | `fineract.loan.status-change-history-statuses` | `NONE` | `loan.statusChangeHistoryStatuses` | Comma-separated loan statuses whose transitions are recorded. Special values: `NONE` (disable), `ALL` |
+
+---
+
+## Section 13 — Retry / Resilience4j
+
+### `fineract.retry` (FineractProperties internal retry for `executeCommand`)
+
+| Env Var | Spring Property Key | Default | Field Path |
+|---------|---------------------|---------|------------|
+| `FINERACT_COMMAND_PROCESSING_RETRY_MAX_ATTEMPTS` | `fineract.retry.instances.executeCommand.max-attempts` | `3` | `retry.instances.executeCommand.maxAttempts` |
+| `FINERACT_COMMAND_PROCESSING_RETRY_WAIT_DURATION` | `fineract.retry.instances.executeCommand.wait-duration` | `1s` | `retry.instances.executeCommand.waitDuration` |
+| `FINERACT_COMMAND_PROCESSING_RETRY_ENABLE_EXPONENTIAL_BACKOFF` | `fineract.retry.instances.executeCommand.enable-exponential-backoff` | `true` | `retry.instances.executeCommand.enableExponentialBackoff` |
+| `FINERACT_COMMAND_PROCESSING_RETRY_EXPONENTIAL_BACKOFF_MULTIPLIER` | `fineract.retry.instances.executeCommand.exponential-backoff-multiplier` | `2` | `retry.instances.executeCommand.exponentialBackoffMultiplier` |
+| `FINERACT_COMMAND_PROCESSING_RETRY_EXCEPTIONS` | `fineract.retry.instances.executeCommand.retryExceptions` | `ConcurrencyFailureException, OptimisticLockException, JpaOptimisticLockingFailureException, IdempotentCommandProcessUnderProcessingException` | `retry.instances.executeCommand.retryExceptions` |
+
+### `resilience4j.retry` Named Instances
+
+All Resilience4j retry instances share the same 4-parameter schema: `max-attempts`, `wait-duration`, `enable-exponential-backoff`, `exponential-backoff-multiplier`. Most also have a `retryExceptions` list defaulting to `ConcurrencyFailureException`, `OptimisticLockException`, `JpaOptimisticLockingFailureException`.
+
+| Instance Name | Env Var Prefix | Default max-attempts |
+|---------------|----------------|----------------------|
+| `processJobDetailForExecution` | `FINERACT_PROCESS_JOB_DETAIL_RETRY_` | `3` |
+| `recalculateInterest` | `FINERACT_PROCESS_RECALCULATE_INTEREST_RETRY_` | `3` |
+| `postInterest` | `FINERACT_PROCESS_POST_INTEREST_RETRY_` | `3` |
+| `commandBusinessDateUpdate` | `FINERACT_COMMAND_BUSINESS_DATE_UPDATE_RETRY_` | `3` |
+| `commandCacheSwitch` | `FINERACT_COMMAND_CACHE_SWITCH_RETRY_` | `3` |
+| `commandCurrencyUpdate` | `FINERACT_COMMAND_CURRENCY_UPDATE_RETRY_` | `3` |
+| `commandExternalEventConfigurationUpdate` | `FINERACT_COMMAND_EXTERNAL_EVENT_CONFIGURATION_UPDATE_RETRY_` | `3` |
+| `commandNoteCreate` / `commandNoteUpdate` / `commandNoteDelete` | `FINERACT_COMMAND_NOTE_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandDocumentCreate` / `commandDocumentUpdate` / `commandDocumentDelete` | `FINERACT_COMMAND_DOCUMENT_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandImageCreate` / `commandImageDelete` | `FINERACT_COMMAND_IMAGE_{CREATE,DELETE}_RETRY_` | `3` |
+| `commandPaymentTypeCreate` / `commandPaymentTypeUpdate` / `commandPaymentTypeDelete` | `FINERACT_COMMAND_PAYMENT_TYPE_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandMixTaxonomyMappingUpdate` | `FINERACT_COMMAND_MIX_TAXONOMY_MAPPING_UPDATE_RETRY_` | `3` |
+| `commandInterestRateChartCreate` / `commandInterestRateChartUpdate` / `commandInterestRateChartDelete` | `FINERACT_COMMAND_INTEREST_RATE_CHART_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandInterestRateChartSlabsCreate` / `commandInterestRateChartSlabsUpdate` / `commandInterestRateChartSlabsDelete` | `FINERACT_COMMAND_INTEREST_RATE_CHART_SLABS_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandStaffCreate` / `commandStaffUpdate` / `commandStaffUpload` | `FINERACT_COMMAND_STAFF_{CREATE,UPDATE,UPLOAD}_RETRY_` | `3` |
+| `commandMeetingCreate` / `commandMeetingUpdate` / `commandMeetingDelete` / `commandMeetingAttendanceUpdate` | `FINERACT_COMMAND_MEETING_{CREATE,UPDATE,DELETE,ATTENDANCE_UPDATE}_RETRY_` | `3` |
+| `commandClientCollateralCreate` / `commandClientCollateralUpdate` / `commandClientCollateralDelete` | `FINERACT_COMMAND_CLIENT_COLLATERAL_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandCollateralProductCreate` / `commandCollateralProductUpdate` / `commandCollateralProductDelete` | `FINERACT_COMMAND_COLLATERAL_PRODUCT_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandHookCreate` / `commandHookUpdate` / `commandHookDelete` | `FINERACT_COMMAND_HOOK_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandTemplateCreate` / `commandTemplateUpdate` / `commandTemplateDelete` | `FINERACT_COMMAND_TEMPLATE_{CREATE,UPDATE,DELETE}_RETRY_` | `3` |
+| `commandLoanCollateralDelete` | `FINERACT_COMMAND_LOAN_COLLATERAL_DELETE_RETRY_` | `3` |
+| `commandStore` | `FINERACT_COMMAND_STORE_RETRY_` | `3` |
+
+---
+
+## Section 14 — Observability
+
+| Env Var | Spring Property Key | Default | Effect |
+|---------|---------------------|---------|--------|
+| `FINERACT_LOGGING_HTTP_CORRELATION_ID_ENABLED` | `fineract.correlation.enabled` | `false` | Adds correlation ID MDC key to log output |
+| `FINERACT_LOGGING_HTTP_CORRELATION_ID_HEADER_NAME` | `fineract.correlation.header-name` | `X-Correlation-ID` | HTTP header name for the correlation ID |
+| `FINERACT_LOGGING_JSON_ENABLED` | `fineract.logging.json.enabled` | `false` | Switch to JSON log format |
+| `FINERACT_STATEMENT_LOGGING_ENABLED` | `fineract.jpa.statementLoggingEnabled` | `false` | Log every SQL statement via `FineractJpaProperties.statementLoggingEnabled` |
+| `FINERACT_SAMPLING_ENABLED` | `fineract.sampling.enabled` | `false` | Enables performance sampling via `SamplingEnabledCondition` |
+| `FINERACT_SAMPLING_RATE` | `fineract.sampling.samplingRate` | `1000` | Sampling rate (higher = less frequent) |
+| `FINERACT_SAMPLED_CLASSES` | `fineract.sampling.sampledClasses` | `""` | Comma-separated class names to include in sampling |
+| `FINERACT_SAMPLING_RESET_PERIOD_IN_SEC` | `fineract.sampling.resetPeriodSec` | `60` | Sampling window reset interval in seconds |
+| `FINERACT_MANAGEMENT_TRACIING_ENABLED` | `management.tracing.enabled` | `false` | Spring Micrometer tracing (note: typo in env var name is intentional in source) |
+| `FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE` | `management.endpoints.web.exposure.include` | `health,info,prometheus` | Actuator endpoints exposed over HTTP |
+| `FINERACT_MANAGEMENT_PROMETHEUS_ENABLED` | `management.prometheus.metrics.export.enabled` | `true` | Prometheus metrics scrape endpoint |
+| `FINERACT_MANAGEMENT_OLTP_ENABLED` | `management.otlp.metrics.export.enabled` | `false` | OTLP metrics export |
+| `FINERACT_MANAGEMENT_OLTP_METRICS_EXPORT_URL` | `management.otlp.metrics.export.url` | `http://tempo:4318/v1/traces` | OTLP collector URL |
+| `FINERACT_MANAGEMENT_CLOUDWATCH_ENABLED` | `management.metrics.export.cloudwatch.enabled` | `false` | CloudWatch metrics export |
+| `FINERACT_MANAGEMENT_CLOUDWATCH_NAMESPACE` | `management.metrics.export.cloudwatch.namespace` | `fineract` | CloudWatch namespace |
+| `FINERACT_MANAGEMENT_CLOUDWATCH_STEP` | `management.metrics.export.cloudwatch.step` | `1m` | CloudWatch publish interval |
+| `FINERACT_MANAGEMENT_METRICS_TAGS_APPLICATION` | `management.metrics.tags.application` | `fineract` | Common tag added to all metrics |
+| `FINERACT_MANAGEMENT_METRICS_DISTRIBUTION_HTTP_SERVER_REQUESTS` | `management.metrics.distribution.percentiles-histogram.http.server.requests` | `false` | Enable percentile histograms for HTTP server metrics |
+| `FINERACT_MANAGEMENT_HEALTH_JMS_ENABLED` | `management.health.jms.enabled` | `false` | JMS health indicator |
+| `FINERACT_MANAGEMENT_HEALTH_RATELIMITERS_ENABLED` | `management.health.ratelimiters.enabled` | `false` | Resilience4j rate limiter health indicator |
+
+---
+
+## Section 15 — SQL Injection Validation
+
+Eight named patterns are defined in `application.properties` and referenced by three validation profiles. All are configured under `fineract.sql-validation.*` and bound into `FineractSqlValidationProperties`.
+
+### Patterns (`fineract.sql-validation.patterns[n]`)
+
+| Index | Pattern Name | Detects |
+|-------|-------------|---------|
+| `[0]` | `inject-blind` | Boolean-based blind injection (`AND 1=1`) |
+| `[1]` | `detect-entry-point` | Entry-point probe (`'` or backtick at start) |
+| `[2]` | `inject-timing` | Time-based injection (`SLEEP()`, `pg_sleep()`, `benchmark()`) |
+| `[3]` | `detect-backend` | Backend DB fingerprinting |
+| `[4]` | `detect-column` | Column enumeration (`ORDER BY n`, `UNION SELECT`) |
+| `[5]` | `detect-out-of-bands` | Out-of-band read (`load_file`) |
+| `[6]` | `inject-stacked-query` | Stacked queries (`;DROP TABLE …`) |
+| `[7]` | `inject-comment` | Comment injection (`--`, `/*`, `#`) |
+
+### Profiles (`fineract.sql-validation.profiles[n]`)
+
+| Index | Profile Name | Patterns Included | Enabled |
+|-------|-------------|-------------------|---------|
+| `[0]` | `main` | All 8 (0-7) | `true` |
+| `[1]` | `adhoc` | All 8 (0-7) | `true` |
+| `[2]` | `column` | 7 (0-6, skipping detect-column) | `true` |
+
+---
+
+## Section 16 — Module Flags
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_MODULE_INVESTOR_ENABLED` | `fineract.module.investor.enabled` | `true` | `module.investor.enabled` | Enables `FineractInvestorModuleProperties`; gates investor loan participation features |
+| `FINERACT_MODULE_LOAN_ORIGINATION_ENABLED` | `fineract.module.loan-origination.enabled` | `true` | `module.loanOrigination.enabled` | Enables loan origination module features |
+
+---
+
+## Section 17 — Cache
+
+| Spring Property Key | Default | Field Path | Effect |
+|---------------------|---------|------------|--------|
+| `fineract.cache.default-template.ttl` | `1m` | `cache.defaultTemplate.ttl` | Default TTL for all Caffeine-backed caches |
+| `fineract.cache.default-template.maximum-entries` | `1000` | `cache.defaultTemplate.maximumEntries` | Default max entries |
+| `fineract.cache.custom-templates.userTFAccessToken.ttl` | `2h` | `cache.customTemplates["userTFAccessToken"].ttl` | TTL for the 2FA token cache |
+| `fineract.cache.custom-templates.userTFAccessToken.maximum-entries` | `10000` | `cache.customTemplates["userTFAccessToken"].maximumEntries` | Max entries for the 2FA token cache |
+
+---
+
+## Section 18 — Command Framework
+
+| Env Var | Spring Property Key | Default | Effect |
+|---------|---------------------|---------|--------|
+| `FINERACT_COMMAND_JDBC_ENABLED` | `fineract.command.jdbc.enabled` | `true` | Enables JDBC-backed command store |
+| `FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_ENABLED` | `fineract.command.jdbc.file-dead-letter-queue-enabled` | `false` | Write failed commands to a file DLQ |
+| `FINERACT_COMMAND_JDBC_FILE_DEAD_LETTER_QUEUE_PATH` | `fineract.command.jdbc.file-dead-letter-queue-path` | `/tmp/fineract/dlq` | File DLQ directory path |
+| `FINERACT_COMMAND_AUDIT_ENABLED` | `fineract.command.audit.enabled` | `true` | Write audit records for all commands |
+| `FINERACT_COMMAND_PROCESSORS_AUDIT_PRE` | `fineract.command.hooks.audit-pre` | `true` | Enable pre-execution audit hook |
+| `FINERACT_COMMAND_PROCESSORS_AUDIT_POST` | `fineract.command.hooks.audit-post` | `true` | Enable post-execution audit hook |
+| `FINERACT_COMMAND_PROCESSORS_AUDIT_ERROR` | `fineract.command.hooks.audit-error` | `true` | Enable error audit hook |
+| `FINERACT_COMMAND_PROCESSORS_SERVLET_HEADER_PRE` | `fineract.command.hooks.servlet-header-pre` | `true` | Extract headers from servlet request before command |
+| `FINERACT_COMMAND_PROCESSORS_TIMESTAMP_PRE` | `fineract.command.hooks.timestamp-pre` | `true` | Stamp command with current time |
+| `FINERACT_COMMAND_PROCESSORS_USERNAME_PRE` | `fineract.command.hooks.username-pre` | `true` | Attach authenticated username to command |
+
+---
+
+## Section 19 — Misc / Query / Template
+
+| Env Var | Spring Property Key | Default | Field Path | Effect |
+|---------|---------------------|---------|------------|--------|
+| `FINERACT_QUERY_PARAMETER_SIZE` | `fineract.query.in-clause-parameter-size-limit` | `1000` | `query.inClauseParameterSizeLimit` | Limits the size of `IN (…)` clauses generated by the dynamic query layer |
+| `FINERACT_API_REQUEST_BODY_SIZE_LIMIT_INLINE_COB` | `fineract.api.body-item-size-limit.inline-loan-cob` | `1000` | `api.bodyItemSizeLimit.inlineLoanCob` | Max loan IDs allowed in an inline COB request body |
+| `FINERACT_USER_NOTIFICATION_SYSTEM_ENABLED` | `fineract.notification.user-notification-system.enabled` | `true` | `notification.userNotificationSystem.enabled` | Enables the in-app user notification system |
+| `FINERACT_TEMPLATE_REGEX_WHITELIST_ENABLED` | `fineract.template.regex-whitelist-enabled` | `true` | `template.regexWhitelistEnabled` | Enable template name regex whitelist |
+| `FINERACT_TEMPLATE_REGEX_WHITELIST` | `fineract.template.regex-whitelist` | `""` | `template.regexWhitelist` | Allowed template name patterns |
+| `FINERACT_DEFAULT_MASTER_PASSWORD` | `fineract.database.defaultMasterPassword` | `fineract` | `database.defaultMasterPassword` | Master password for tenant DB encryption operations |
+
+---
+
+## Gotchas & Invariants
+
+1. **Typo in env var name**: `FINERACT_MANAGEMENT_TRACIING_ENABLED` (double `I`) is the canonical env var name in `application.properties` — this typo is present in the source and must be preserved.
+2. **`fineract.tenant.encrytion`** (missing `p`) is a typo in the Spring property key that has been stable since initial release; changing it is a breaking change.
+3. **Tenant upgrade pool is always 1 thread**: `tenant-upgrade-task-executor-core-pool-size` and `tenant-upgrade-task-executor-max-pool-size` are hardcoded to `1` in `application.properties`, not env-var-driven, due to a Liquibase thread-safety bug tracked at https://github.com/liquibase/liquibase/pull/7227.
+4. **`spring.batch.initialize-schema=NEVER`**: Spring Batch schema DDL is never auto-applied; Liquibase manages the schema exclusively.
+5. **`spring.batch.job.enabled=false`**: No batch job runs on startup; jobs are triggered explicitly via the scheduler or API.
+6. **`spring.jpa.open-in-view=false`**: Open-session-in-view anti-pattern is disabled; all JPA operations must occur within a transaction.
+7. **AWS auto-configuration is excluded by default**: `spring.autoconfigure.exclude` removes `AwsAutoConfiguration` and `CredentialsProviderAutoConfiguration` unless overridden.
+8. **`KafkaProperties.getExtraPropertiesMap()`** parses the `|`-separated string at runtime; both separators must be single characters and must differ or the method returns an empty map and logs a warning.

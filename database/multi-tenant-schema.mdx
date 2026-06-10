@@ -1,0 +1,280 @@
+---
+title: "Multi-Tenant Database Architecture in Apache Fineract"
+sidebarTitle: "Multi-Tenant Schema"
+description: "Two-database architecture: tenant-store registry tables, per-tenant application schema, RoutingDataSource connection dispatch, HikariCP pool creation, and RO replica support."
+---
+
+Fineract implements multi-tenancy through a strict two-database architecture. A single **tenant-store database** (`fineract_tenants` by default) holds the registry of all tenants and their connection parameters. Each tenant then has its own dedicated **application database** (e.g. `fineract_default`) that contains all financial data tables. No tenant shares application tables with another. The tenant-store and all tenant application databases can reside on different physical database servers.
+
+## Tenant-Store Database (`fineract_tenants`)
+
+The tenant-store is the database whose JDBC URL is given directly to the application via `FINERACT_HIKARI_JDBC_URL`. HikariCP maintains a fixed pool to this database, configured under the `spring.datasource.hikari.*` properties in `application.properties`.
+
+### Tables
+
+**`tenants`** — the tenant registry. One row per tenant.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `BIGINT` AUTO_INCREMENT PK | Internal numeric ID |
+| `identifier` | `VARCHAR(100)` UNIQUE NOT NULL | String key used in HTTP header `Fineract-Platform-TenantId` (e.g. `default`) |
+| `name` | `VARCHAR(100)` NOT NULL | Human-readable name (e.g. `Default Demo Tenant`) |
+| `timezone_id` | `VARCHAR(100)` NOT NULL | IANA timezone (e.g. `Asia/Kolkata`) |
+| `country_id` | `INT` | Optional country reference |
+| `joined_date` | `DATE` | Optional |
+| `created_date` | `DATETIME(6)` | Audit timestamp (precision added in changeset `0010`) |
+| `lastmodified_date` | `DATETIME(6)` | Audit timestamp |
+| `oltp_Id` | `BIGINT` FK → `tenant_server_connections.id` | FK to the read/write connection record |
+| `report_Id` | `BIGINT` FK → `tenant_server_connections.id` | FK to the reporting connection record |
+
+**`tenant_server_connections`** — one row per unique set of JDBC connection parameters.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `BIGINT` AUTO_INCREMENT PK | |
+| `schema_server` | `VARCHAR(100)` NOT NULL DEFAULT `'localhost'` | Hostname of the tenant DB server |
+| `schema_name` | `VARCHAR(100)` NOT NULL | Database/schema name (e.g. `fineract_default`) |
+| `schema_server_port` | `VARCHAR(10)` NOT NULL DEFAULT `'3306'` | Port |
+| `schema_username` | `VARCHAR(100)` NOT NULL | DB username |
+| `schema_password` | `VARCHAR(255)` NOT NULL | AES-CBC-PKCS5 encrypted password |
+| `master_password_hash` | `VARCHAR(255)` | Hash of the master password used to encrypt `schema_password` |
+| `schema_connection_parameters` | `TEXT` | JDBC query-string appended to the URL (e.g. `serverTimezone=UTC`) |
+| `auto_update` | `TINYINT(1)` DEFAULT `1` | If `1`, Liquibase runs on startup for this tenant |
+| `pool_initial_size` | `INT` DEFAULT `5` | HikariCP `minimumIdle` (when `FINERACT_CONFIG_MIN_POOL_SIZE` not set) |
+| `pool_max_active` | `INT` DEFAULT `40` | HikariCP `maximumPoolSize` (when `FINERACT_CONFIG_MAX_POOL_SIZE` not set) |
+| `pool_min_idle` | `INT` DEFAULT `20` | HikariCP `minimumIdle` |
+| `pool_max_idle` | `INT` DEFAULT `10` | (legacy Tomcat pool field, still stored) |
+| `pool_validation_interval` | `INT` DEFAULT `30000` | HikariCP `validationTimeout` (ms) |
+| `pool_remove_abandoned` | `TINYINT(1)` DEFAULT `1` | |
+| `pool_remove_abandoned_timeout` | `INT` DEFAULT `60` | |
+| `pool_log_abandoned` | `TINYINT(1)` DEFAULT `1` | |
+| `pool_abandon_when_percentage_full` | `INT` DEFAULT `50` | |
+| `pool_test_on_borrow` | `TINYINT(1)` DEFAULT `1` | HikariCP `connectionTestQuery` enablement |
+| `pool_suspect_timeout` | `INT` DEFAULT `60` | |
+| `pool_time_between_eviction_runs_millis` | `INT` DEFAULT `34000` | |
+| `pool_min_evictable_idle_time_millis` | `INT` DEFAULT `60000` | |
+| `readonly_schema_server` | `VARCHAR(100)` | RO replica hostname (added in changeset `0004`) |
+| `readonly_schema_server_port` | `VARCHAR(10)` | RO replica port |
+| `readonly_schema_name` | `VARCHAR(100)` | RO replica schema name |
+| `readonly_schema_username` | `VARCHAR(100)` | RO replica username |
+| `readonly_schema_password` | `VARCHAR(255)` | AES-encrypted RO password |
+| `readonly_schema_connection_parameters` | `TEXT` | JDBC params for RO connection (added in changeset `0004`) |
+
+**`timezones`** — lookup table of valid IANA timezone identifiers. Seeded in `0002_initial_data.xml`.
+
+**`m_tenant_oidc_config`** — per-tenant OpenID Connect configuration (added in changeset `0012`).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `BIGINT` AUTO_INCREMENT PK | |
+| `tenant_id` | `VARCHAR(100)` UNIQUE NOT NULL | Matches `tenants.identifier` |
+| `provider_type` | `VARCHAR(50)` NOT NULL | `KEYCLOAK`, `GOOGLE`, `AZURE`, `OKTA`, `AUTH0`, or `GENERIC` |
+| `issuer_uri` | `VARCHAR(500)` UNIQUE NOT NULL | JWT `iss` claim value used as lookup key |
+| `client_id` | `VARCHAR(255)` NOT NULL | OIDC client identifier |
+| `client_secret` | `VARCHAR(1000)` | AES-256-GCM encrypted; `NULL` for public clients |
+| `jwks_uri` | `VARCHAR(500)` | Overrides OIDC discovery endpoint if set |
+| `username_claim` | `VARCHAR(100)` DEFAULT `preferred_username` | JWT claim mapped to Fineract username |
+| `scopes` | `VARCHAR(500)` DEFAULT `openid,profile,email` | Space/comma-separated OIDC scopes |
+| `post_logout_redirect_uri` | `VARCHAR(500)` | |
+| `enabled` | `TINYINT(1)` DEFAULT `1` | |
+| `created_at` | `DATETIME(6)` | |
+
+## Java Domain Objects
+
+### `FineractPlatformTenant`
+
+**Class:** `org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/FineractPlatformTenant.java`
+
+Immutable Lombok `@Builder` POJO populated by `TenantMapper.mapRow()`. Fields:
+
+| Field | Type | Maps to DB column |
+|---|---|---|
+| `id` | `Long` | `tenants.id` |
+| `tenantIdentifier` | `String` | `tenants.identifier` |
+| `name` | `String` | `tenants.name` |
+| `timezoneId` | `String` | `tenants.timezone_id` |
+| `connection` | `FineractPlatformTenantConnection` | JOIN `tenant_server_connections` on `oltp_Id` |
+
+The current tenant for a request is stored in `ThreadLocalContextUtil.setTenant()` / `ThreadLocalContextUtil.getTenant()`, set early in the request filter chain.
+
+### `FineractPlatformTenantConnection`
+
+**Class:** `org.apache.fineract.infrastructure.core.domain.FineractPlatformTenantConnection`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/FineractPlatformTenantConnection.java`
+
+Immutable Lombok `@Builder` POJO. All fields correspond directly to `tenant_server_connections` columns. Key fields:
+
+| Field | Type | DB column |
+|---|---|---|
+| `connectionId` | `Long` | `tenant_server_connections.id` |
+| `schemaServer` | `String` | `schema_server` |
+| `schemaServerPort` | `String` | `schema_server_port` |
+| `schemaName` | `String` | `schema_name` |
+| `schemaUsername` | `String` | `schema_username` |
+| `schemaPassword` | `String` | `schema_password` (encrypted) |
+| `schemaConnectionParameters` | `String` | `schema_connection_parameters` |
+| `readOnlySchemaServer` | `String` | `readonly_schema_server` |
+| `readOnlySchemaServerPort` | `String` | `readonly_schema_server_port` |
+| `readOnlySchemaName` | `String` | `readonly_schema_name` |
+| `readOnlySchemaUsername` | `String` | `readonly_schema_username` |
+| `readOnlySchemaPassword` | `String` | `readonly_schema_password` (encrypted) |
+| `readOnlySchemaConnectionParameters` | `String` | `readonly_schema_connection_parameters` |
+| `autoUpdateEnabled` | `boolean` | `auto_update` |
+| `initialSize` | `int` | `pool_initial_size` |
+| `maxActive` | `int` | `pool_max_active` |
+| `validationInterval` | `long` | `pool_validation_interval` |
+| `masterPasswordHash` | `String` | `master_password_hash` |
+
+The `toString()` method returns `schemaName:schemaServer:schemaServerPort[?params]`. The static helper `toJdbcUrl(protocol, host, port, db, parameters)` assembles the JDBC URL, and `resolveProtocol(driverClassName)` maps driver class names to URL prefixes (`jdbc:postgresql`, `jdbc:mysql`, `jdbc:mariadb`).
+
+## Loading Tenants: `TenantMapper` and `JdbcTenantDetailsService`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.tenant.JdbcTenantDetailsService`
+**Class:** `org.apache.fineract.infrastructure.core.service.tenant.TenantMapper`
+
+`JdbcTenantDetailsService` executes a JOIN query against the `fineract_tenants` database using `hikariTenantDataSource`. `TenantMapper.schema()` builds the SELECT clause joining `tenants t` LEFT JOIN `tenant_server_connections ts ON t.oltp_Id = ts.id` (or `t.report_Id = ts.id` for reporting mode). Results are cached via Spring's `@Cacheable(value="tenantsById")`.
+
+## Routing Data Source
+
+### `RoutingDataSource`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.RoutingDataSource`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/RoutingDataSource.java`
+
+This is the Spring bean named `"dataSource"` annotated `@Primary`. It implements `AbstractDataSource` and delegates `getConnection()` to `determineTargetDataSource()`, which calls `RoutingDataSourceServiceFactory.determineDataSourceService().retrieveDataSource()`.
+
+`RoutingDataSourceServiceFactory` reads the `ThreadLocalContextUtil.getDataSourceContext()` value:
+- If context equals `ThreadLocalContextUtil.CONTEXT_TENANTS`, returns the `"dataSourceForTenants"` service bean (used for tenant-store operations).
+- Otherwise returns `"tomcatJdbcDataSourcePerTenantService"` (the per-tenant pool service).
+
+### `TomcatJdbcDataSourcePerTenantService`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.TomcatJdbcDataSourcePerTenantService`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/TomcatJdbcDataSourcePerTenantService.java`
+
+This service maintains a static `ConcurrentHashMap<Long, DataSource> TENANT_TO_DATA_SOURCE_MAP` keyed by `tenantConnection.getConnectionId()`. On `retrieveDataSource()`:
+1. Reads `ThreadLocalContextUtil.getTenant()` to get the current `FineractPlatformTenant`.
+2. Uses `computeIfAbsent` with the connection ID key to create a new `HikariDataSource` via `DataSourcePerTenantServiceFactory.createNewDataSourceFor()` if one doesn't exist.
+
+On `onApplicationEvent(ContextRefreshedEvent)`, the service pre-warms all tenant pools at startup by iterating `tenantDetailsService.findAllTenants()`.
+
+## JDBC URL Construction and HikariCP Pool Creation
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.DataSourcePerTenantServiceFactory`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DataSourcePerTenantServiceFactory.java`
+
+For each tenant, `createNewDataSourceFor(tenant, tenantConnection)` builds a `HikariConfig` with:
+
+```java
+String protocol = resolveProtocol(hikariConfig.getDriverClassName()); // "jdbc:postgresql" | "jdbc:mysql" | "jdbc:mariadb"
+String jdbcUrl = toJdbcUrl(protocol, schemaServer, schemaPort, schemaName, schemaConnectionParameters);
+// → e.g. "jdbc:postgresql://localhost:5432/fineract_default?serverTimezone=UTC"
+
+config.setJdbcUrl(jdbcUrl);
+config.setPoolName(schemaName + "_pool");  // e.g. "fineract_default_pool"
+config.setUsername(schemaUsername);
+config.setPassword(databasePasswordEncryptor.decrypt(schemaPassword));
+config.setMinimumIdle(getMinPoolSize(tenantConnection));   // from pool_initial_size or FINERACT_CONFIG_MIN_POOL_SIZE
+config.setMaximumPoolSize(getMaxPoolSize(tenantConnection)); // from pool_max_active or FINERACT_CONFIG_MAX_POOL_SIZE
+config.setDriverClassName(hikariConfig.getDriverClassName()); // inherits from tenant-store pool
+```
+
+Password is decrypted by `DatabasePasswordEncryptor` using the master password from `FINERACT_DEFAULT_TENANTDB_MASTER_PASSWORD`. The factory validates `masterPasswordHash` before creating the pool — an invalid hash throws `IllegalArgumentException`.
+
+## Read-Only Connections
+
+When `fineract.mode.read-enabled=true` AND `fineract.mode.write-enabled=false` (read-only mode), `DataSourcePerTenantServiceFactory` substitutes all connection parameters with the `readonly_schema_*` fields from `tenant_server_connections`, using `StringUtils.defaultIfBlank` to fall back to the primary connection if any RO field is blank.
+
+Environment variable `FINERACT_DEFAULT_TENANTDB_RO_HOSTNAME` (maps to `fineract.tenant.read-only-host`) controls the initial RO hostname seeded into `tenant_server_connections.readonly_schema_server` during first-time Liquibase migration via changeset `tenant-store/parts/0009_set_and_encrypt_ro_if_not_exists.xml`. If this env var is blank on first install, the RO fields are copied from the primary connection values.
+
+## Provisioning a New Tenant
+
+To register a new tenant, insert rows in the `fineract_tenants` database directly. Liquibase will handle the application schema creation on next startup if `auto_update=1`.
+
+**Step 1**: Insert a connection record:
+
+```sql
+INSERT INTO tenant_server_connections (
+  schema_server, schema_name, schema_server_port,
+  schema_username, schema_password, auto_update,
+  pool_initial_size, pool_max_active, pool_validation_interval,
+  pool_remove_abandoned, pool_remove_abandoned_timeout, pool_log_abandoned,
+  pool_abandon_when_percentage_full, pool_test_on_borrow,
+  pool_min_idle, pool_max_idle, pool_suspect_timeout,
+  pool_time_between_eviction_runs_millis, pool_min_evictable_idle_time_millis
+) VALUES (
+  'localhost', 'fineract_newtenant', '5432',
+  'postgres', '<aes-encrypted-password>', 1,
+  5, 40, 30000, 1, 60, 1, 50, 1, 20, 10, 60, 34000, 60000
+);
+```
+
+**Step 2**: Insert the tenant record:
+
+```sql
+INSERT INTO tenants (identifier, name, timezone_id, oltp_Id)
+VALUES ('newtenant', 'New Tenant Name', 'UTC', LAST_INSERT_ID());
+```
+
+The `master_password_hash` must be set correctly for `DatabasePasswordEncryptor.isMasterPasswordHashValid()` to pass. In practice, the recommended approach is to use the Fineract REST API (`POST /fineract-provider/api/v1/tenants`) or the Docker Compose setup which handles encryption automatically.
+
+## Legacy First-Time Install File
+
+**File:** `fineract-db/mifospltaform-tenants-first-time-install.sql`
+
+A MySQL dump from the Flyway era containing `schema_version`, `tenants`, `tenant_server_connections`, and `timezones` with the default `fineract_default` tenant pointing to `localhost:3306`. Not used in Liquibase-managed installations — superseded by `0001_initial_schema.xml` + `0002_initial_data.xml`.
+
+## Per-Tenant Application Database (`fineract_default`)
+
+The application database schema is created and maintained entirely by Liquibase's tenant track. The schema contains 220 tables established in `0001_initial_schema.xml`, with subsequent changesets adding columns, indexes, and tables up to `0236`.
+
+### Key Domain Tables
+
+| Table | Domain | Notable columns |
+|---|---|---|
+| `m_client` | Client | `id`, `account_no`, `office_id`, `firstname`, `middlename`, `lastname`, `display_name`, `status_enum`, `activation_date`, `external_id` |
+| `m_office` | Organisation hierarchy | `id`, `parent_id`, `hierarchy` (e.g. `.1.2.`), `name`, `opening_date` |
+| `m_group` | Groups / centres | `id`, `office_id`, `level_id`, `parent_id`, `hierarchy`, `status_enum` |
+| `m_loan` | Loan accounts | `id`, `account_no`, `client_id`, `group_id`, `product_id`, `loan_status_id`, `principal_amount`, `approved_principal`, `disbursed_principal`, `loan_transaction_strategy_code`, `repayment_period_frequency_enum`, `number_of_repayments`, `charge_off_on_date`, `last_cob_date` |
+| `m_product_loan` | Loan product definitions | `id`, `name`, `principal_amount`, `repayment_strategy_code`, `days_in_year_type`, `interest_methodology`, `is_progressive_schedule_loan` |
+| `m_loan_transaction` | Loan payment events | `id`, `loan_id`, `transaction_type_enum`, `transaction_date`, `amount`, `principal_portion_derived`, `interest_portion_derived`, `fee_charges_portion_derived`, `penalty_charges_portion_derived`, `is_reversed`, `external_id`, `version` |
+| `m_loan_repayment_schedule` | Repayment installments | `id`, `loan_id`, `duedate`, `principal_amount`, `interest_amount`, `fee_charges_amount`, `penalty_charges_amount`, `is_down_payment` |
+| `m_savings_account` | Savings accounts | `id`, `account_no`, `client_id`, `product_id`, `status_enum`, `account_balance_derived`, `currency_code` |
+| `m_savings_account_transaction` | Savings debit/credit events | `id`, `savings_account_id`, `transaction_type_enum`, `transaction_date`, `amount`, `is_reversed`, `submitted_on_date` |
+| `acc_gl_account` | Chart of accounts | `id`, `gl_code`, `name`, `classification_enum`, `account_usage`, `disabled` |
+| `acc_gl_journal_entry` | General ledger entries | `id`, `account_id`, `office_id`, `entry_date`, `transaction_date`, `type_enum`, `amount`, `entity_type_enum`, `entity_id`, `transaction_id`, `is_running_balance_calculated` |
+| `acc_gl_journal_entry_annual_summary` | Year-end GL aggregation | Added in `0158_create_acc_gl_journal_entry_annual_summary.xml` |
+| `m_appuser` | User accounts | `id`, `username` (UNIQUE), `office_id`, `staff_id`, `password`, `is_deleted`, `is_self_service_user` |
+| `m_permission` | Permission definitions | `id`, `grouping`, `code`, `entity_name`, `action_name` |
+| `m_role` | Roles | `id`, `name` |
+| `job` | Scheduled job definitions | `id`, `name`, `short_name` (added in `0145`), `job_key`, `next_run_time`, `currently_running` |
+| `m_loan_account_locks` | COB processing locks | `loan_id`, `version`, `lock_owner`, `lock_placed_on`, `lock_placed_on_cob_business_date` |
+
+### Notable Schema Evolution
+
+- **`0021_add_spring_batch_db_structure.xml`**: Creates all Spring Batch metadata tables (`BATCH_JOB_INSTANCE`, `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION`, etc.).
+- **`0109_spring_batch_5_upgrade.xml`**: Migrates Spring Batch 4 → 5 schema differences.
+- **`0043_add_external_event_table.xml`**: Creates `m_external_event` for outbound business events.
+- **`0039_add_loan_account_locks.xml`** + **`0048_rework_loan_account_locks.xml`**: Implements the COB loan lock mechanism.
+- **`0200_add_journal_entry_aggregation_tables.xml`**: Adds `acc_gl_journal_entry_aggregation` and related tables for high-performance GL queries.
+
+## Multi-Tenant Demo Backups
+
+**Directory:** `fineract-db/multi-tenant-demo-backups/`
+
+Contains SQL dump files for various demo tenants used in presentations and integration testing:
+
+| File / Directory | Content |
+|---|---|
+| `0001-mifos-platform-shared-tenants.sql` | Legacy tenant-store dump |
+| `bk_mifostenant_default.sql` | Default tenant application DB dump |
+| `bare-bones-demo/bk_bare_bones_demo.sql` | Minimal tenant with no sample data |
+| `default-demo/bk_mifostenant-default.sql` | Default demo with sample clients/loans |
+| `default-demo/extra-datatables-and-code-values.sql` | Supplementary datatable definitions |
+| `ceda/bk_ceda_trial.sql` | CEDA trial tenant |
+| `ceda/bk_core_with_custom_and_coa.sql` | Core + custom schema + chart of accounts |
+| `latam-demo/bk_latam.sql` | Latin America demo tenant |
+| `latam-demo/datatables-on-latam-demo.sql` | LATAM-specific datatables |
+
+These are raw MySQL dumps. To restore: `mysql -u root -p fineract_default < bk_mifostenant_default.sql`. They do not include Liquibase `DATABASECHANGELOG` records, so after restore, Liquibase will attempt to re-run changesets. Use `changeLogSync` or restore from a full Liquibase-aware dump in CI.

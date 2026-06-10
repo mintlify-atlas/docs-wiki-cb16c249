@@ -1,0 +1,331 @@
+---
+title: "Avro Schemas: Fineract Event Payload Definitions"
+sidebarTitle: Avro Schemas
+description: "Complete reference for all 84 Avro schemas in fineract-avro-schemas: root envelopes, domain schemas, BigDecimal encoding, code generation pipeline, and versioning conventions."
+---
+
+All external event payloads in Apache Fineract are serialised using Apache Avro. The `fineract-avro-schemas` module is the single source of truth for every schema definition. Generated Java classes are produced at Gradle build time and published as a library consumed by `fineract-core` and `fineract-provider`. Schema files live under `fineract-avro-schemas/src/main/avro/` and are organised into a two-level directory hierarchy: `<domain>/v1/<SchemaName>V1.avsc`.
+
+---
+
+## Module Location
+
+```
+fineract-avro-schemas/
+├── build.gradle                                  # Gradle build with preprocessAvroSchemas + buildJavaSdk tasks
+├── src/main/avro/                                 # Source .avsc files
+│   ├── MessageV1.avsc                             # Top-level envelope
+│   ├── BulkMessagePayloadV1.avsc                  # Bulk event wrapper
+│   ├── BulkMessageItemV1.avsc                     # Item inside bulk payload
+│   ├── client/v1/
+│   ├── document/v1/
+│   ├── fixeddeposit/v1/
+│   ├── generic/v1/
+│   ├── gl/v1/
+│   ├── group/v1/
+│   ├── loan/v1/
+│   ├── office/v1/
+│   ├── payment/v1/
+│   ├── portfolio/v1/
+│   ├── recurringdeposit/v1/
+│   ├── savings/v1/
+│   ├── share/v1/
+│   └── workingcapitalloan/v1/
+├── src/main/java/org/apache/fineract/avro/generator/ByteBufferSerializable.java
+└── src/main/resources/
+    ├── avro-templates/bigdecimal.avsc             # BigDecimal logical-type template
+    └── avro-generator-templates/
+        ├── enum.vm
+        ├── fixed.vm
+        ├── protocol.vm
+        └── record.vm
+```
+
+---
+
+## Root-Level Envelope Schemas
+
+These three schemas sit directly at `src/main/avro/` (no domain subdirectory). They define the wire format for all messages delivered to Kafka/JMS.
+
+### `MessageV1.avsc` — `org.apache.fineract.avro.MessageV1`
+
+Every event sent by `SendAsynchronousEventsTasklet` is wrapped in a `MessageV1`.
+
+| Field | Avro Type | Description |
+|-------|-----------|-------------|
+| `id` | `long` | Database id of the `m_external_event` row |
+| `source` | `string` | Identifies the originating service instance |
+| `type` | `string` | Event type, e.g. `"LoanApprovedBusinessEvent"` |
+| `category` | `string` | Domain category, e.g. `"Loan"`, `"Savings"` |
+| `createdAt` | `string` | ISO_LOCAL_DATE_TIME, e.g. `"2011-12-03T10:15:30"` |
+| `businessDate` | `string` | ISO_LOCAL_DATE, e.g. `"2011-12-03"` |
+| `tenantId` | `string` | Fineract tenant identifier, e.g. `"default"` |
+| `idempotencyKey` | `string` | Consumer de-duplication key |
+| `dataschema` | `string` | FQN of payload schema, e.g. `"org.apache.fineract.avro.loan.v1.LoanAccountDataV1"` |
+| `data` | `bytes` | Avro-serialised inner payload matching `dataschema` |
+
+### `BulkMessagePayloadV1.avsc` — `org.apache.fineract.avro.BulkMessagePayloadV1`
+
+Used when `BulkBusinessEvent` events are serialised. The `data` field of `MessageV1` will contain an Avro-encoded `BulkMessagePayloadV1`.
+
+| Field | Avro Type | Description |
+|-------|-----------|-------------|
+| `datas` | `array<BulkMessageItemV1>` | Ordered list of individual event items in this bulk message |
+
+### `BulkMessageItemV1.avsc` — `org.apache.fineract.avro.BulkMessageItemV1`
+
+Each item inside a `BulkMessagePayloadV1`.
+
+| Field | Avro Type | Description |
+|-------|-----------|-------------|
+| `id` | `long` | Sequential position within the bulk (1-based) |
+| `type` | `string` | Event type, e.g. `"LoanApprovedBusinessEvent"` |
+| `category` | `string` | Domain category |
+| `dataschema` | `string` | FQN of item payload schema |
+| `data` | `bytes` | Avro-serialised item payload |
+
+---
+
+## BigDecimal Encoding
+
+Because Avro does not natively support arbitrary-precision decimals, Fineract uses a Gradle pre-processing step to expand the `"bigdecimal"` placeholder string into the full logical-type descriptor defined in:
+
+```
+fineract-avro-schemas/src/main/resources/avro-templates/bigdecimal.avsc
+```
+
+Content:
+```json
+{
+    "logicalType": "decimal",
+    "precision": 27,
+    "scale": 8,
+    "type": "bytes"
+}
+```
+
+Any `.avsc` field with `"type": "bigdecimal"` is replaced at build time (`preprocessAvroSchemas` Gradle task) with this JSON fragment. The precision 27 / scale 8 combination is sufficient for all monetary amounts used in Fineract.
+
+---
+
+## Code Generation Pipeline
+
+`fineract-avro-schemas/build.gradle` defines two sequential Gradle tasks:
+
+1. **`preprocessAvroSchemas`** (`PreprocessAvroSchemasTask`): Recursively copies `src/main/avro/` to `$buildDir/generated/avro/src/main/avro/`, replacing every occurrence of the string `"bigdecimal"` with the full logical-type JSON from `bigdecimal.avsc`. This produces valid Avro schemas with no custom placeholders.
+
+2. **`buildJavaSdk`** (`GenerateAvroJavaTask` from `com.github.davidmc24.gradle.plugin.avro-base`): Reads preprocessed `.avsc` files from `$buildDir/generated/avro/src/main/avro/` and generates Java classes into `$buildDir/generated/java/src/main/java/`, using Velocity templates from `src/main/resources/avro-generator-templates/`:
+   - `record.vm` — generates Java record/builder classes
+   - `enum.vm` — generates Java enums
+   - `fixed.vm` — generates fixed-type classes
+   - `protocol.vm` — generates protocol-level classes
+
+Generated classes implement `ByteBufferSerializable` via the template, are compiled at Java 8 source/target level (the module is kept at Java 8 for maximum compatibility), and are included in the published jar.
+
+`compileJava` depends on `buildJavaSdk`. The `spotlessJsonApply` task runs before `buildJavaSdk` to normalise `.avsc` formatting.
+
+---
+
+## `ByteBufferSerializable`
+
+```java
+// fineract-avro-schemas/src/main/java/org/apache/fineract/avro/generator/ByteBufferSerializable.java
+public interface ByteBufferSerializable {
+    ByteBuffer toByteBuffer() throws IOException;
+}
+```
+
+Every generated Avro record class implements this interface. `ExternalEventService` calls `avroDto.toByteBuffer()` and then `ByteBufferConverter.convert(buffer)` to get the final `byte[]` stored in the `data` column of `m_external_event`.
+
+---
+
+## Schema Versioning
+
+All domain schemas are placed under `<domain>/v1/`. The `v1` component is part of the Avro namespace: e.g. `org.apache.fineract.avro.loan.v1.LoanAccountDataV1`. The naming convention is:
+
+- **Directory**: `fineract-avro-schemas/src/main/avro/<domain>/v1/`
+- **File**: `<SchemaName>V1.avsc`
+- **Avro namespace**: `org.apache.fineract.avro.<domain>.v1`
+- **Java class**: `org.apache.fineract.avro.<domain>.v1.<SchemaName>V1`
+
+When a breaking schema change is required (field removal or type change), a new `v2/` directory would be created following the same pattern, and a new serialiser pointing to the `V2` schema would be registered. Existing `V1` serialisers remain for backward compatibility.
+
+---
+
+## Domain Schema Inventory
+
+### `client/v1/` — 3 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `ClientDataV1.avsc` | `org.apache.fineract.avro.client.v1.ClientDataV1` | `id` (long), `accountNo`, `externalId`, `status`, `officeId`, `officeName`, `timeline` (ClientTimelineDataV1) |
+| `ClientTimelineDataV1.avsc` | `org.apache.fineract.avro.client.v1.ClientTimelineDataV1` | `submittedOnDate`, `activatedOnDate`, `closedOnDate` (all string/ISO) |
+| `ClientCollateralManagementV1.avsc` | `org.apache.fineract.avro.client.v1.ClientCollateralManagementV1` | `id` (long), `collateralId`, `clientId`, `quantity`, `total`, `totalCollateral` |
+
+### `document/v1/` — 1 schema
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `DocumentDataV1.avsc` | `org.apache.fineract.avro.document.v1.DocumentDataV1` | `id` (long), `parentEntityType`, `parentEntityId`, `name`, `description`, `fileName`, `size`, `type`, `location` |
+
+### `fixeddeposit/v1/` — 1 schema
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `FixedDepositAccountDataV1.avsc` | `org.apache.fineract.avro.fixeddeposit.v1.FixedDepositAccountDataV1` | `id` (long), `accountNo`, `externalId`, `depositType`, `clientId`, `status`, `currency`, `depositAmount`, `maturityAmount`, `maturityDate`, `depositPeriod`, `interestRate` |
+
+### `generic/v1/` — 6 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `CalendarDataV1.avsc` | `org.apache.fineract.avro.generic.v1.CalendarDataV1` | `id` (long), `entityId`, `entityType`, `title`, `startDate`, `endDate`, `frequency`, `interval` |
+| `CodeValueDataV1.avsc` | `org.apache.fineract.avro.generic.v1.CodeValueDataV1` | `id` (long), `name`, `position`, `description` |
+| `CommandProcessingResultV1.avsc` | `org.apache.fineract.avro.generic.v1.CommandProcessingResultV1` | `commandId`, `officeId`, `groupId`, `clientId`, `loanId`, `savingsId`, `resourceId`, `transactionId`, `changes` |
+| `CurrencyDataV1.avsc` | `org.apache.fineract.avro.generic.v1.CurrencyDataV1` | `code`, `name`, `decimalPlaces`, `inMultiplesOf`, `displaySymbol`, `nameCode`, `displayLabel` |
+| `EnumOptionDataV1.avsc` | `org.apache.fineract.avro.generic.v1.EnumOptionDataV1` | `id` (long), `code`, `value` |
+| `StringEnumOptionDataV1.avsc` | `org.apache.fineract.avro.generic.v1.StringEnumOptionDataV1` | `id` (string), `code`, `value` |
+
+### `gl/v1/` — 1 schema
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `GLAccountDataV1.avsc` | `org.apache.fineract.avro.gl.v1.GLAccountDataV1` | `id` (long), `name`, `parentId`, `glCode`, `disabled`, `manualEntriesAllowed`, `type`, `usage`, `description`, `nameDecorated`, `tagId` |
+
+### `group/v1/` — 2 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `GroupGeneralDataV1.avsc` | `org.apache.fineract.avro.group.v1.GroupGeneralDataV1` | `id` (long), `accountNo`, `externalId`, `name`, `status`, `officeId`, `officeName`, `centerId`, `centerName`, `staffId`, `staffName` |
+| `GroupRoleDataV1.avsc` | `org.apache.fineract.avro.group.v1.GroupRoleDataV1` | `id` (long), `clientId`, `clientName`, `role`, `roleName` |
+
+### `loan/v1/` — 30 schemas
+
+This is the largest domain. Schemas reference each other extensively via Avro namespace-qualified names.
+
+| File | Avro Class | Key Fields / Purpose |
+|------|-----------|----------------------|
+| `LoanAccountDataV1.avsc` | `LoanAccountDataV1` | Full loan state: `id`, `accountNo`, `externalId`, `externalOwnerId`, `status`, `clientId`, `loanProductId`, `principal`, `approvedPrincipal`, `currency`, `summary`, `repaymentSchedule`, `charges`, `delinquent`, `timeline`, `interestRecalculation`, `loanTermVariations` |
+| `LoanAccountSummaryDataV1.avsc` | `LoanAccountSummaryDataV1` | Lightweight account summary: `id`, `accountNo`, `externalId`, `productId`, `status`, `loanType`, `loanCycle` |
+| `LoanAccountDelinquencyRangeDataV1.avsc` | `LoanAccountDelinquencyRangeDataV1` | `delinquentDate`, `delinquentAmount`, `delinquentPrincipal`, `delinquentInterest`, `delinquentFee`, `delinquentPenalty`, `lastPaymentAmount`, `lastPaymentDate`, `delinquencyRange`, `installmentDelinquencyBuckets` |
+| `LoanAccountStayedLockedDataV1.avsc` | `LoanAccountStayedLockedDataV1` | Single locked account: `loanId`, `externalLoanId` |
+| `LoanAccountsStayedLockedDataV1.avsc` | `LoanAccountsStayedLockedDataV1` | Array of `LoanAccountStayedLockedDataV1` |
+| `LoanAmountDataV1.avsc` | `LoanAmountDataV1` | `principal`, `interest`, `fees`, `penalties`, `total` (all bigdecimal) |
+| `LoanApplicationTimelineDataV1.avsc` | `LoanApplicationTimelineDataV1` | All milestone dates: `submittedOnDate`, `approvedOnDate`, `expectedDisbursementDate`, `actualDisbursementDate`, `closedOnDate`, `expectedMaturityDate` |
+| `LoanChargeDataV1.avsc` | `LoanChargeDataV1` | `id`, `chargeId`, `name`, `chargeType`, `dueDate`, `amount`, `amountPaid`, `amountWaived`, `amountWrittenOff`, `amountOutstanding`, `currency`, `penalty`, `active` |
+| `LoanChargeDataRangeViewV1.avsc` | `LoanChargeDataRangeViewV1` | Reduced charge view for range display |
+| `LoanChargeDeletedV1.avsc` | `LoanChargeDeletedV1` | Event payload for charge deletion: `loanId`, `externalLoanId`, `chargeId`, `externalChargeId` |
+| `LoanChargePaidByDataV1.avsc` | `LoanChargePaidByDataV1` | `id`, `amount`, `installmentNumber` |
+| `LoanInstallmentChargeDataV1.avsc` | `LoanInstallmentChargeDataV1` | Per-installment charge amounts |
+| `LoanInstallmentDelinquencyBucketDataV1.avsc` | `LoanInstallmentDelinquencyBucketDataV1` | Delinquency bucket per installment |
+| `LoanInterestRecalculationDataV1.avsc` | `LoanInterestRecalculationDataV1` | `id`, `loanId`, `interestRecalculationCompoundingType`, `rescheduleStrategyType`, `recalculationRestFrequencyType`, `restFrequencyInterval` |
+| `LoanOwnershipTransferDataV1.avsc` | `LoanOwnershipTransferDataV1` | Investor transfer: `loanId`, `loanExternalId`, `type` (SALE/BUYBACK/INTERMEDIARYSALE), `transferExternalId`, `assetOwnerExternalId`, `currency`, `totalOutstandingBalanceAmount`, `outstandingPrincipalPortion`, `transferStatus`, `unpaidChargeData`, `customData` |
+| `LoanProductBorrowerCycleVariationDataV1.avsc` | `LoanProductBorrowerCycleVariationDataV1` | Cycle-based variation data |
+| `LoanProductDataV1.avsc` | `LoanProductDataV1` | Full product definition: `id`, `name`, `currency`, `principal`, `interestRatePerPeriod`, `amortizationType`, `interestType`, `transactionProcessingStrategyCode` |
+| `LoanProductGuaranteeDataV1.avsc` | `LoanProductGuaranteeDataV1` | Guarantee configuration |
+| `LoanProductInterestRecalculationDataV1.avsc` | `LoanProductInterestRecalculationDataV1` | Product-level interest recalculation settings |
+| `LoanRepaymentDueDataV1.avsc` | `LoanRepaymentDueDataV1` | Upcoming repayment notification: `loanId`, `dueDate`, `principalDue`, `interestDue`, `feeChargesDue`, `penaltyChargesDue`, `totalDue` |
+| `LoanScheduleDataV1.avsc` | `LoanScheduleDataV1` | Full repayment schedule: `periods` (array of `LoanSchedulePeriodDataV1`), `currency` |
+| `LoanSchedulePeriodDataV1.avsc` | `LoanSchedulePeriodDataV1` | One installment row: `period`, `dueDate`, `obligationsMetOnDate`, `principalOriginalDue`, `principalDue`, `principalPaid`, `interestDue`, `totalOutstandingForPeriod` |
+| `LoanStatusEnumDataV1.avsc` | `LoanStatusEnumDataV1` | `id`, `code`, `value`, `pendingApproval`, `waitingForDisbursal`, `active`, `closedObligationsMet`, `closedWrittenOff`, `closedRescheduled`, `closed`, `overpaid` |
+| `LoanSummaryDataV1.avsc` | `LoanSummaryDataV1` | Aggregate balance fields: `currency`, `principalDisbursed`, `principalPaid`, `principalWrittenOff`, `principalOutstanding`, `interestCharged`, `interestPaid`, `interestWaived`, `interestWrittenOff`, `interestOutstanding`, `totalExpectedRepayment`, `totalRepayment`, `totalOutstanding` |
+| `LoanTermVariationsDataV1.avsc` | `LoanTermVariationsDataV1` | Term variation: `termType`, `applicableFromDate`, `decimalValue`, `dateValue`, `isSpecificToInstallment` |
+| `LoanTransactionAdjustmentDataV1.avsc` | `LoanTransactionAdjustmentDataV1` | Adjust transaction: `transactionToAdjust`, `newTransactionDetail` |
+| `LoanTransactionDataV1.avsc` | `LoanTransactionDataV1` | Transaction: `id`, `loanId`, `externalLoanId`, `officeId`, `type`, `date`, `currency`, `amount`, `principalPortion`, `interestPortion`, `feeChargesPortion`, `penaltyChargesPortion`, `overpaymentPortion`, `unrecognizedIncomePortion`, `chargeRefundChargeType` |
+| `LoanTransactionEnumDataV1.avsc` | `LoanTransactionEnumDataV1` | Transaction type enum values |
+| `LoanTransactionFlagsDataV1.avsc` | `LoanTransactionFlagsDataV1` | Boolean flags on a transaction |
+| `LoanTransactionRelationDataV1.avsc` | `LoanTransactionRelationDataV1` | Relationship between transactions |
+| `CollectionDataV1.avsc` | `org.apache.fineract.avro.loan.v1.CollectionDataV1` | Collection details: `availableCredits`, `nextPaymentDueDate`, `nextRepaymentDate`, `delinquentDate`, `delinquentAmount`, `lastPaymentDate`, `lastPaymentAmount`, `delinquencyRange` |
+| `DelinquencyBucketDataV1.avsc` | `org.apache.fineract.avro.loan.v1.DelinquencyBucketDataV1` | Bucket: `id`, `name`, `ranges` |
+| `DelinquencyPausePeriodV1.avsc` | `org.apache.fineract.avro.loan.v1.DelinquencyPausePeriodV1` | Pause period: `loanId`, `active`, `pausePeriodStart`, `pausePeriodEnd` |
+| `DelinquencyRangeDataV1.avsc` | `org.apache.fineract.avro.loan.v1.DelinquencyRangeDataV1` | Range: `id`, `classification`, `minimumAgeDays`, `maximumAgeDays` |
+| `DisbursementDataV1.avsc` | `org.apache.fineract.avro.loan.v1.DisbursementDataV1` | Tranche: `id`, `expectedDisbursementDate`, `actualDisbursementDate`, `principal`, `approvedPrincipal` |
+| `OriginatorDetailsV1.avsc` | `org.apache.fineract.avro.loan.v1.OriginatorDetailsV1` | Originator for investor transfers |
+| `RepaymentDueDataV1.avsc` | `org.apache.fineract.avro.loan.v1.RepaymentDueDataV1` | Due data for notification |
+| `RepaymentPastDueDataV1.avsc` | `org.apache.fineract.avro.loan.v1.RepaymentPastDueDataV1` | Past due notification data |
+| `UnpaidChargeDataV1.avsc` | `org.apache.fineract.avro.loan.v1.UnpaidChargeDataV1` | `chargeId`, `chargeName`, `outstandingAmount` (bigdecimal) |
+
+### `office/v1/` — 1 schema
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `OfficeDataV1.avsc` | `org.apache.fineract.avro.office.v1.OfficeDataV1` | `id` (long), `name`, `nameDecorated`, `externalId`, `openingDate`, `hierarchy`, `parentId`, `parentName` |
+
+### `payment/v1/` — 2 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `PaymentDetailDataV1.avsc` | `org.apache.fineract.avro.payment.v1.PaymentDetailDataV1` | `id` (long), `paymentType`, `accountNumber`, `checkNumber`, `routingCode`, `receiptNumber`, `bankNumber` |
+| `PaymentTypeDataV1.avsc` | `org.apache.fineract.avro.payment.v1.PaymentTypeDataV1` | `id` (long), `name`, `description`, `isCashPayment`, `position` |
+
+### `portfolio/v1/` — 3 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `ChargeDataV1.avsc` | `org.apache.fineract.avro.portfolio.v1.ChargeDataV1` | `id` (long), `name`, `active`, `penalty`, `currency`, `amount`, `chargeTimeType`, `chargeAppliesTo`, `chargeCalculationType`, `chargePaymentMode`, `feeInterval` |
+| `PortfolioAccountDataV1.avsc` | `org.apache.fineract.avro.portfolio.v1.PortfolioAccountDataV1` | `id` (long), `accountNo`, `externalId`, `parentId`, `parentAccountNo`, `parentType` |
+| `RateDataV1.avsc` | `org.apache.fineract.avro.portfolio.v1.RateDataV1` | `id` (long), `name`, `percentage`, `productApply`, `active` |
+
+### `recurringdeposit/v1/` — 1 schema
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `RecurringDepositAccountDataV1.avsc` | `org.apache.fineract.avro.recurringdeposit.v1.RecurringDepositAccountDataV1` | `id` (long), `accountNo`, `externalId`, `depositType`, `clientId`, `status`, `currency`, `mandatoryRecommendedDepositAmount`, `depositAmount`, `maturityAmount`, `maturityDate`, `depositPeriod`, `interestRate`, `timeline`, `summary` |
+
+### `savings/v1/` — 12 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `SavingsAccountDataV1.avsc` | `SavingsAccountDataV1` | `id`, `accountNo`, `externalId`, `depositType`, `clientId`, `status`, `subStatus`, `currency`, `nominalAnnualInterestRate`, `summary`, `timeline`, `charges` |
+| `SavingsAccountApplicationTimelineDataV1.avsc` | `SavingsAccountApplicationTimelineDataV1` | `submittedOnDate`, `approvedOnDate`, `activatedOnDate`, `closedOnDate` |
+| `SavingsAccountChargeDataV1.avsc` | `SavingsAccountChargeDataV1` | `id`, `chargeId`, `name`, `chargeType`, `dueDate`, `amount`, `amountPaid`, `amountWaived`, `amountOutstanding`, `currency`, `penalty`, `active` |
+| `SavingsAccountChargesPaidByDataV1.avsc` | `SavingsAccountChargesPaidByDataV1` | `id`, `amount`, `name` |
+| `SavingsAccountStatusEnumDataV1.avsc` | `SavingsAccountStatusEnumDataV1` | `id`, `code`, `value`, `submittedAndPendingApproval`, `approved`, `rejected`, `withdrawn`, `active`, `closed` |
+| `SavingsAccountStayedLockedDataV1.avsc` | `SavingsAccountStayedLockedDataV1` | `savingsId`, `externalSavingsId` |
+| `SavingsAccountsStayedLockedDataV1.avsc` | `SavingsAccountsStayedLockedDataV1` | Array of `SavingsAccountStayedLockedDataV1` |
+| `SavingsAccountSubStatusEnumDataV1.avsc` | `SavingsAccountSubStatusEnumDataV1` | `id`, `code`, `value`, `none`, `inactive`, `dormant`, `escheat`, `block`, `blockCredit`, `blockDebit` |
+| `SavingsAccountSummaryDataV1.avsc` | `SavingsAccountSummaryDataV1` | `currency`, `totalDeposits`, `totalWithdrawals`, `totalInterestPosted`, `accountBalance`, `totalFeeCharge`, `totalPenaltyCharge`, `totalWithholdTax`, `totalOverdraftInterestDerived`, `interestNotPosted` |
+| `SavingsAccountTransactionDataV1.avsc` | `SavingsAccountTransactionDataV1` | `id`, `transactionType`, `accountId`, `accountNo`, `date`, `currency`, `amount`, `runningBalance`, `reversed`, `interestedPostedAsOn`, `paymentDetailData`, `chargesPaidByData` |
+| `SavingsAccountTransactionEnumDataV1.avsc` | `SavingsAccountTransactionEnumDataV1` | `id`, `code`, `value`, `deposit`, `withdrawal`, `interestPosting`, `feeDeduction`, `initiateTransfer`, `approveTransfer`, `withdrawTransfer`, `rejectTransfer` |
+| `AccountTransferDataV1.avsc` | `AccountTransferDataV1` | `id`, `fromOffice`, `toOffice`, `fromClient`, `toClient`, `fromAccountType`, `toAccountType`, `fromAccount`, `toAccount`, `date`, `currency`, `transferAmount`, `transferDescription` |
+
+### `share/v1/` — 7 schemas
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `ShareAccountDataV1.avsc` | `ShareAccountDataV1` | `id`, `accountNo`, `externalId`, `clientId`, `productId`, `status`, `currency`, `requestedShares`, `approvedShares`, `pendingForApprovalShares`, `timeline`, `summary` |
+| `ShareAccountApplicationTimelineDataV1.avsc` | `ShareAccountApplicationTimelineDataV1` | Milestone dates for share account lifecycle |
+| `ShareAccountStatusEnumDataV1.avsc` | `ShareAccountStatusEnumDataV1` | Status enum values |
+| `ShareAccountSummaryDataV1.avsc` | `ShareAccountSummaryDataV1` | `currency`, `totalApprovedShares`, `totalPendingForApprovalShares` |
+| `ShareAccountTransactionDataV1.avsc` | `ShareAccountTransactionDataV1` | `id`, `accountId`, `transactionDate`, `transactionType`, `numberOfShares`, `purchasedPrice`, `amount`, `chargeAmount` |
+| `ShareProductDataV1.avsc` | `ShareProductDataV1` | `id`, `name`, `shortName`, `currency`, `totalShares`, `totalSharesIssued`, `unitPrice`, `shareCapital`, `minimumShares`, `nomineeShares`, `maximumShares` |
+| `ShareProductMarketPriceDataV1.avsc` | `ShareProductMarketPriceDataV1` | `id`, `fromDate`, `shareValue` |
+
+### `workingcapitalloan/v1/` — 1 schema
+
+| File | Avro Class | Key Fields |
+|------|-----------|------------|
+| `WorkingCapitalLoanTransactionDataV1.avsc` | `org.apache.fineract.avro.workingcapitalloan.v1.WorkingCapitalLoanTransactionDataV1` | Extends loan transaction fields with working capital specifics: `discountFeeAmount`, `discountFeeAdjustmentAmount` |
+
+---
+
+## How Serialisers Map Java Objects to Avro
+
+Each `BusinessEventSerializer` implementation (in `fineract-provider` and `fineract-investor`) is responsible for mapping a Java domain object to the corresponding Avro generated class. The typical flow:
+
+1. `BusinessEventSerializer.toAvroDTO(event)` is called with the raw `BusinessEvent<T>`.
+2. The serialiser casts the event to its specific type (e.g. `LoanBusinessEvent`).
+3. It calls a read-platform-service (e.g. `LoanReadPlatformService.retrieveOne(loanId)`) to hydrate the full domain data object.
+4. A MapStruct mapper (e.g. `LoanAccountDataMapper`) converts the Java DTO to the Avro-generated record class.
+5. The mapper uses `AvroDateTimeMapper` (in `fineract-core/.../mapper/support/AvroDateTimeMapper.java`) to convert `OffsetDateTime`, `LocalDate`, and `LocalDateTime` to ISO strings, and `ExternalIdMapper` (same package) to convert `ExternalId` to `String`.
+6. The generated Avro record (implementing `ByteBufferSerializable`) is returned and subsequently serialised via `toByteBuffer()`.
+
+---
+
+## Gotchas & Invariants
+
+1. **Field default `null`**: almost all domain schema fields use `["null", <type>]` union with `"default": null`. Consumers must handle null values for all optional fields.
+2. **`bigdecimal` is NOT a native Avro type**: the pre-processing step is mandatory. If you add a new `.avsc` directly to the build output (bypassing `preprocessAvroSchemas`), `"bigdecimal"` fields will fail schema parsing.
+3. **Avro namespace determines Java package**: the `namespace` field in the schema is used directly as the Java package. Changing a namespace is a breaking change requiring a new version directory.
+4. **`LoanAccountDataV1` references other schemas by FQN**: e.g. `"org.apache.fineract.avro.loan.v1.LoanStatusEnumDataV1"`. Avro resolves these via namespace during schema compilation; all referenced schemas must be present in the input directory when `buildJavaSdk` runs.
+5. **`customData` map field**: `LoanOwnershipTransferDataV1` and generated loan schema classes include a `customData` field typed as `map<bytes>`. This is populated by `ExternalEventCustomDataSerializer` implementations and allows extension without schema version changes.
+6. **Java 8 target**: the `fineract-avro-schemas` module is compiled at Java 8 source/target level. Do not use Java 11+ APIs in custom Velocity templates or generator code.

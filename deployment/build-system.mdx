@@ -1,0 +1,403 @@
+---
+title: "Fineract Gradle Multi-Project Build System Guide"
+sidebarTitle: "Build System"
+description: "Deep reference for Fineract's Gradle multi-project build: subproject lists, gradle.properties tuning, plugins, Avro/OpenAPI codegen, static weaving, and common commands."
+---
+
+Apache Fineract uses a Gradle multi-project build orchestrated from the root `build.gradle`, `settings.gradle`, and `gradle.properties` files. Every Java subproject inherits a standardised plugin stack—Checkstyle, Spotless, JaCoCo, SpotBugs, Modernizer, ErrorProne, and Lombok—applied in `configure(project.fineractJavaProjects)` blocks, while custom extension modules under `custom/` receive a lighter configuration through `configure(project.fineractCustomProjects)`.
+
+---
+
+## `settings.gradle` — Project Roster
+
+`settings.gradle` is the authoritative list of every Gradle subproject. It also wires the Develocity build-scan server and the local build cache.
+
+```groovy
+// settings.gradle (abridged)
+plugins {
+    id 'com.gradle.develocity' version '3.18.2'
+    id 'com.gradle.common-custom-user-data-gradle-plugin' version '2.6.0'
+}
+
+develocity {
+    projectId = "fineract"
+    server = "https://develocity.apache.org"
+    buildScan {
+        uploadInBackground = !isCI
+        publishing.onlyIf { it.authenticated }
+    }
+}
+
+buildCache {
+    local { enabled = true }
+}
+```
+
+### Statically-declared subprojects
+
+| Subproject | Role |
+|---|---|
+| `:fineract-core` | Shared infrastructure (tenant, security helpers, domain base) |
+| `:fineract-security` | Spring Security configuration |
+| `:fineract-cob` | Close-of-Business (COB) batch engine |
+| `:fineract-validation` | JSR-303 / Jakarta Validation extensions |
+| `:fineract-command` | CQRS command bus |
+| `:fineract-command-test` | Test fixtures for command bus |
+| `:fineract-command-jdbc` | JDBC-backed command persistence |
+| `:fineract-command-audit` | Audit trail for commands |
+| `:fineract-command-async` | Async command execution |
+| `:fineract-command-disruptor` | LMAX Disruptor-based command dispatch |
+| `:fineract-accounting` | Chart of accounts, journal entries |
+| `:fineract-provider` | Spring Boot application entry point (`ServerApplication`) |
+| `:fineract-branch` | Branch management |
+| `:fineract-document` | Document storage |
+| `:fineract-investor` | Loan investor/external asset owner |
+| `:fineract-rates` | Currency exchange rates |
+| `:fineract-charge` | Loan/savings charge domain |
+| `:fineract-tax` | Tax components |
+| `:fineract-loan-origination` | Loan origination workflow |
+| `:fineract-loan` | Core loan domain |
+| `:fineract-savings` | Savings account domain |
+| `:fineract-report` | Pentaho/custom reporting |
+| `:fineract-mix` | MIX Market reporting |
+| `:fineract-war` | WAR packaging module |
+| `:integration-tests` | Cargo-based integration tests |
+| `:twofactor-tests` | Two-factor authentication integration tests |
+| `:oauth2-tests` | OAuth2 integration tests |
+| `:fineract-client` | OpenAPI-generated Java SDK (Retrofit2) |
+| `:fineract-client-feign` | OpenAPI-generated Java SDK (Feign) |
+| `:fineract-doc` | AsciiDoc documentation |
+| `:fineract-avro-schemas` | Avro schema definitions and generated POJOs |
+| `:fineract-e2e-tests-core` | End-to-end test support library |
+| `:fineract-e2e-tests-runner` | End-to-end Cucumber test runner |
+| `fineract-progressive-loan` | Progressive loan schedule engine |
+| `fineract-progressive-loan-embeddable-schedule-generator` | Embeddable schedule generator JAR |
+| `fineract-working-capital-loan` | Working capital loan type |
+| `:custom:docker` | Custom Docker image with all extension modules |
+
+### Dynamically-discovered custom subprojects
+
+Custom extension modules are auto-discovered by `settings.gradle` using a three-level traversal of `custom/<company>/<category>/<module>/`:
+
+```groovy
+file("${rootDir}/custom").eachDir { companyDir ->
+    if('build' != companyDir.name && 'docker' != companyDir.name) {
+        file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+            file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                include ":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}"
+            }
+        }
+    }
+}
+```
+
+The same traversal runs in `build.gradle` to add discovered projects to `fineractJavaProjects` and `fineractCustomProjects`.
+
+---
+
+## `gradle.properties` — Build Tuning
+
+All properties affecting Gradle daemon, JVM, parallelism, and caching live in `gradle.properties` at the repo root.
+
+| Property | Value | Effect |
+|---|---|---|
+| `org.gradle.jvmargs` | `-Xmx12g --add-exports jdk.compiler/...` | Daemon heap ceiling (12 GB) + required module exports for annotation processors and EclipseLink weaving |
+| `buildType` | `BUILD` | Used by release scripts to distinguish snapshot from release builds |
+| `org.gradle.caching` | `true` | Enables local (and remote, if authenticated) build cache |
+| `org.gradle.parallel` | `true` | Allows projects to build concurrently |
+| `org.gradle.workers.max` | _(commented out, default = CPU count)_ | Uncomment and set below CPU count to avoid heap spikes from parallel Avro codegen |
+| `org.gradle.daemon.idletimeout` | `10800000` (3 hours) | Daemon lives 3 hours between builds |
+| `org.gradle.configuration-cache` | _(commented out)_ | Disabled pending configuration-cache compatibility fixes |
+| `org.gradle.vfs.watch` | `true` | File-system watching speeds up incremental builds |
+
+The `--add-exports` and `--add-opens` entries in `org.gradle.jvmargs` are required because ErrorProne, EclipseLink static weaving, and JNDI usage all need internal JDK APIs.
+
+---
+
+## `build.gradle` — Core Build Logic
+
+### `fineractJavaProjects` and `fineractPublishProjects`
+
+Two lists defined in the `buildscript.ext` block control which projects receive the full Java plugin stack and which are published to Maven Central.
+
+**`fineractJavaProjects`** — receives `java`, `checkstyle`, `jacoco`, `spotbugs`, `modernizer`, `errorprone`, and Lombok:
+
+```
+fineract-core, fineract-security, fineract-cob, fineract-validation,
+fineract-command, fineract-command-test, fineract-command-jdbc,
+fineract-command-audit, fineract-command-async, fineract-command-disruptor,
+fineract-accounting, fineract-provider, fineract-branch, fineract-document,
+fineract-investor, fineract-charge, fineract-rates, fineract-tax,
+fineract-loan-origination, fineract-loan, fineract-savings, fineract-report,
+fineract-mix, integration-tests, twofactor-tests, oauth2-tests,
+fineract-client, fineract-client-feign, fineract-avro-schemas,
+fineract-e2e-tests-core, fineract-e2e-tests-runner, fineract-progressive-loan,
+fineract-progressive-loan-embeddable-schedule-generator,
+fineract-working-capital-loan
+```
+
+**`fineractPublishProjects`** — a subset of `fineractJavaProjects` published as Maven artifacts (excludes test modules and runner projects):
+
+```
+fineract-avro-schemas, fineract-client, fineract-client-feign, fineract-core,
+fineract-security, fineract-cob, fineract-validation, fineract-command,
+fineract-command-jdbc, fineract-command-audit, fineract-accounting,
+fineract-provider, fineract-investor, fineract-charge, fineract-rates,
+fineract-tax, fineract-loan-origination, fineract-loan, fineract-savings,
+fineract-report, fineract-mix, fineract-branch, fineract-document,
+fineract-progressive-loan, fineract-progressive-loan-embeddable-schedule-generator,
+fineract-working-capital-loan
+```
+
+**`fineractCustomProjects`** — populated dynamically, receives a lighter config (Lombok, MapStruct, Spring Boot annotation processors, Cucumber test dependencies) but **no** Checkstyle or SpotBugs.
+
+### Git Versioning
+
+The `me.qoomon.git-versioning` plugin (`version '6.4.4'`) drives version numbers from Git tags and branches:
+
+- `release/X.Y.Z` branch → `X.Y.Z`
+- `maintenance/X.Y` branch → `X.Y.Z` (from nearest tag)
+- Exact tag `X.Y.Z` → `X.Y.Z`
+- Any other rev → `X.(Y+1).0-SNAPSHOT`
+
+---
+
+## Gradle Plugins Reference
+
+| Plugin ID | Version | Scope | Purpose |
+|---|---|---|---|
+| `me.qoomon.git-versioning` | 6.4.4 | root | Derives `project.version` from Git refs |
+| `org.barfuin.gradle.taskinfo` | 2.2.1 | root | `./gradlew tiTree <task>` shows task dependency graphs |
+| `com.adarshr.test-logger` | 4.0.0 | all | Pretty test output; `logLevel 'quiet'` in `fineractJavaProjects` |
+| `com.diffplug.spotless` | 6.25.0 | all | Enforces Java formatting (Eclipse formatter config `config/fineractdev-formatter.xml`), sorts imports, trims whitespace |
+| `org.nosphere.apache.rat` | 0.8.1 | all | Apache Release Audit Tool: checks for license headers |
+| `com.github.hierynomus.license` | 0.16.1 | all | Adds/checks license headers; header template at `APACHE_LICENSETEXT.md` |
+| `com.github.jk1.dependency-license-report` | 2.9 | all | Generates `licenses/` directory with dependency license info |
+| `org.springframework.boot` | 3.5.14 | `fineract-provider`, custom docker | Spring Boot `bootJar` + `bootRun` tasks |
+| `net.ltgt.errorprone` | 4.4.0 | `fineractJavaProjects` | Compile-time bug detection; `error_prone_core:2.49.0` |
+| `io.swagger.core.v3.swagger-gradle-plugin` | 2.2.49 | `fineract-provider` | Generates `fineract.json` OpenAPI spec from annotations |
+| `com.gorylenko.gradle-git-properties` | 2.5.7 | `fineract-provider` | Generates `git.properties` resource bundled in the JAR |
+| `org.asciidoctor.jvm.convert` / `.pdf` | 4.0.5 | `fineract-doc` | AsciiDoc → HTML and PDF |
+| `com.google.cloud.tools.jib` | 3.5.3 | `fineract-provider`, `custom:docker` | Builds OCI images without Docker daemon |
+| `org.sonarqube` | 6.3.1.5724 | root | SonarQube integration (configured in CI) |
+| `com.github.andygoossens.modernizer` | 1.13.0 | `fineractJavaProjects` | Detects use of legacy Java APIs |
+| `com.github.spotbugs` | 6.5.4 | `fineractJavaProjects` | Static analysis; exclude filter at `config/spotbugs/exclude.xml` |
+| `se.thinkcode.cucumber-runner` | 0.0.14 | test runners | Runs Cucumber feature files |
+| `com.github.davidmc24.gradle.plugin.avro-base` | 1.9.1 | `fineract-avro-schemas` | Avro schema → Java class generation |
+| `org.openapi.generator` | 7.22.0 | `fineract-client`, `fineract-client-feign` | OpenAPI → Java SDK generation |
+| `com.gradleup.shadow` | 9.4.1 | selected modules | Fat JAR / shadow JAR packaging |
+| `me.champeau.jmh` | 0.7.3 | benchmarks | JMH microbenchmark support |
+| `org.cyclonedx.bom` | 3.2.4 | root | Generates CycloneDX SBOM |
+| `com.docktape.swagger-brake` | 2.7.0 | root | Detects breaking changes in OpenAPI spec |
+| `apply plugin: 'checkstyle'` | 13.4.2 | `fineractJavaProjects` | Style checks; config at `config/checkstyle/` |
+| `apply plugin: 'jacoco'` | 0.8.14 | `fineractJavaProjects` | Code coverage; reports at `build/reports/jacoco/` |
+| `apply plugin: 'war'` | Gradle built-in | `fineract-war` | Produces `fineract-provider.war` |
+| `com.bmuschko:gradle-cargo-plugin` | 2.9.0 (buildscript) | `integration-tests` | Starts embedded Tomcat for integration tests |
+
+---
+
+## `buildSrc/` — Custom Build Logic
+
+The `buildSrc/src/main/groovy/` directory contains two Groovy scripts applied with `apply from:`:
+
+| File | Applied in | Purpose |
+|---|---|---|
+| `org.apache.fineract.dependencies.gradle` | every `fineractJavaProject` | Centralises BOM imports and fixed dependency versions; applies `io.spring.dependency-management` plugin |
+| `org.apache.fineract.release.gradle` | root `build.gradle` | Maven publishing, signing, and release tasks |
+
+The `org.apache.fineract.dependencies.gradle` script imports BOMs including `spring-boot-dependencies:3.5.14`, `opentelemetry-bom:1.62.0`, `junit-bom:5.14.4`, `testcontainers-bom:1.21.4`, and `jackson-bom:2.21.3`.
+
+---
+
+## Key Gradle Tasks
+
+### Building
+
+```bash
+# Full build (compile + test + package)
+./gradlew build
+
+# Build without tests
+./gradlew build -x test
+
+# Build a single module
+./gradlew :fineract-loan:build
+
+# Produce the Spring Boot executable JAR
+./gradlew :fineract-provider:bootJar
+# Output: fineract-provider/build/libs/fineract-provider-<version>.jar
+
+# Produce the WAR file
+./gradlew :fineract-war:war
+# Output: fineract-war/build/libs/fineract-provider.war
+
+# Produce the binary distribution tarball
+./gradlew :fineract-war:binaryDistTar
+# Output: fineract-war/build/distributions/apache-fineract-bin-<version>.tar.gz
+```
+
+### Testing
+
+```bash
+# Run all unit tests
+./gradlew test
+
+# Run a single test class
+./gradlew :fineract-loan:test --tests "org.apache.fineract.portfolio.loanaccount.LoanTest"
+
+# Run integration tests (starts embedded Tomcat via Cargo)
+./gradlew :integration-tests:integrationTest
+
+# Run two-factor auth tests
+./gradlew :twofactor-tests:integrationTest
+
+# Run OAuth2 tests
+./gradlew :oauth2-tests:integrationTest
+
+# Skip all test compilation and execution
+./gradlew build -x test -x integrationTest
+```
+
+### Quality and Code Generation
+
+```bash
+# Run Spotless formatting check
+./gradlew spotlessCheck
+
+# Apply Spotless formatting
+./gradlew spotlessApply
+
+# Run Checkstyle
+./gradlew checkstyleMain
+
+# Generate the OpenAPI spec (must run before fineract-client build)
+./gradlew :fineract-provider:resolve
+
+# Generate fineract-client (Retrofit2 SDK)
+./gradlew :fineract-client:buildJavaSdk
+
+# Generate fineract-client-feign (Feign SDK)
+./gradlew :fineract-client-feign:buildJavaSdk
+
+# Generate Avro Java classes
+./gradlew :fineract-avro-schemas:generateAvroJava
+
+# Build the custom Docker image (JIB)
+./gradlew :custom:docker:jibDockerBuild
+```
+
+---
+
+## `integration-tests/` Module
+
+The `integration-tests` module uses the `com.bmuschko.cargo` Gradle plugin to deploy `fineract-war/build/libs/fineract-provider.war` to a downloaded Tomcat 10 instance before running JUnit 5 tests.
+
+Key configuration in `integration-tests/build.gradle`:
+
+```groovy
+cargo {
+    containerId "tomcat10x"
+    deployable {
+        file = file("$rootDir/fineract-war/build/libs/fineract-provider.war")
+        context = 'fineract-provider'
+    }
+    local {
+        logLevel = 'low'
+        outputFile = file("$buildDir/cargo/integration-tests-output.log")
+        installer {
+            installConfiguration = configurations.tomcat
+            downloadDir = file("$buildDir/download")
+            extractDir = file("$buildDir/tomcat-integration-tests")
+        }
+    }
+}
+```
+
+The `driver` configuration pulls `com.mysql:mysql-connector-j` and `org.mariadb.jdbc:mariadb-java-client` at test runtime to avoid GPL classpath contamination at compile time.
+
+---
+
+## Avro Code Generation
+
+`fineract-avro-schemas` contains Avro schema definitions (`.avsc` files) in `src/main/avro/`. The build applies `com.github.davidmc24.gradle.plugin.avro-base` and defines two custom tasks:
+
+1. **`preprocessAvroSchemas`** (`PreprocessAvroSchemasTask`) — expands `"bigdecimal"` type references using the template at `src/main/resources/avro-templates/bigdecimal.avsc`. Output lands in `build/generated/avro/src/main/avro/`.
+2. **`generateAvroJava`** (`GenerateAvroJavaTask`) — converts preprocessed `.avsc` files to Java POJOs in `build/generated/avro/src/main/java/`.
+
+Because `fineract-provider` (and `fineract-client`) depend on `fineract-avro-schemas`, Gradle's dependency resolution ensures Avro generation runs before downstream compilation.
+
+---
+
+## OpenAPI Client Generation
+
+`fineract-client/build.gradle` applies `org.openapi.generator` and defines `buildJavaSdk` (`GenerateTask`):
+
+```groovy
+task buildJavaSdk(type: org.openapitools.generator.gradle.plugin.tasks.GenerateTask) {
+    generatorName = 'java'
+    inputSpec = file(swaggerFile)   // fineract-provider/build/resources/main/static/fineract.json
+    outputDir = file("$buildDir/generated/temp-java")
+    templateDir = file("$projectDir/src/main/resources/templates/java")
+    apiPackage = 'org.apache.fineract.client.services'
+    invokerPackage = 'org.apache.fineract.client'
+    modelPackage = 'org.apache.fineract.client.models'
+    configOptions = [dateLibrary: 'java8', library: 'retrofit2']
+}
+```
+
+`swaggerFile` is set in root `build.gradle` as `"$rootDir/fineract-provider/build/resources/main/static/fineract.json"`. The `fineract-provider:resolve` task (from `io.swagger.core.v3.swagger-gradle-plugin`) must be run first to produce that file.
+
+`fineract-client-feign` follows the same pattern but generates a Feign client library with `library: 'feign'`.
+
+---
+
+## EclipseLink Static Weaving (`static-weaving.gradle`)
+
+`static-weaving.gradle` is applied to **every** subproject via:
+
+```groovy
+subprojects { subproject ->
+    apply from: rootProject.file('static-weaving.gradle')
+}
+```
+
+For each subproject that contains `src/main/resources/jpa/static-weaving/module/<projectName>/persistence.xml`, the script hooks into `compileJava.doLast` to:
+
+1. Copy the `persistence.xml` into a temp directory.
+2. Run `org.eclipse.persistence.tools.weaving.jpa.StaticWeave` (from `classpath 'org.eclipse.persistence:eclipselink:4.0.9'` in `buildscript.dependencies`) against the compiled classes directory.
+
+This applies EclipseLink lazy-loading enhancements at build time instead of at runtime, eliminating the need for a Java agent. The `STATIC_WEAVING.md` file in the repo root documents the rationale and trade-offs.
+
+---
+
+## Build Cache and Develocity
+
+Local build cache is enabled unconditionally (`buildCache.local.enabled = true`). Remote Develocity caching at `https://develocity.apache.org` is enabled only for authenticated builds (`publishing.onlyIf { it.authenticated }`), which in practice means Apache CI only.
+
+IP addresses in build scans are obfuscated to `0.0.0.0`. Scan uploads run in the background on developer machines and synchronously on CI (`uploadInBackground = !isCI`).
+
+To view a task's dependency graph locally:
+
+```bash
+./gradlew tiTree :fineract-provider:bootJar
+```
+
+---
+
+## Common Command Quick Reference
+
+| Goal | Command |
+|---|---|
+| Full build + tests | `./gradlew build` |
+| Build, skip tests | `./gradlew build -x test` |
+| Run single module tests | `./gradlew :fineract-loan:test` |
+| Run one test class | `./gradlew :fineract-loan:test --tests "org.apache.fineract.portfolio.loanaccount.LoanTest"` |
+| Format code | `./gradlew spotlessApply` |
+| Check licence headers | `./gradlew rat` |
+| Integration tests only | `./gradlew :integration-tests:integrationTest` |
+| Build bootJar | `./gradlew :fineract-provider:bootJar` |
+| Build WAR | `./gradlew :fineract-war:war` |
+| Generate OpenAPI spec | `./gradlew :fineract-provider:resolve` |
+| Generate Retrofit SDK | `./gradlew :fineract-client:buildJavaSdk` |
+| Publish to local Maven | `./gradlew publishToMavenLocal` |
+| Build custom Docker image | `./gradlew :custom:docker:jibDockerBuild` |

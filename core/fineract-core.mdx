@@ -1,0 +1,402 @@
+---
+title: "Fineract Core Module: Shared Kernel Reference"
+sidebarTitle: "Fineract Core"
+description: "Deep reference for fineract-core: JsonCommand, FromJsonHelper, exception hierarchy, serialization, validation DSL, pagination, ExternalId, filters, and base JPA entity."
+---
+
+The `fineract-core` module is the shared kernel that every other Fineract module depends on. It contains the canonical request/command abstraction (`JsonCommand`), the serialization and parsing utilities, the exception hierarchy that maps to HTTP status codes, the validation DSL, pagination support, the `ExternalId` value object, the multi-tenancy thread-local, the HTTP filter chain, database-routing infrastructure, and base JPA entity classes. Nothing domain-specific lives here — if a class is used by both `fineract-loan` and `fineract-savings`, it belongs here.
+
+<CardGroup cols={2}>
+  <Card title="Command Bus" href="/core/command-bus">New fineract-command module for Command/CQRS dispatch</Card>
+  <Card title="Multi-Tenancy" href="/core/multi-tenancy">Tenant resolution, ThreadLocal context, OIDC</Card>
+  <Card title="Database Routing" href="/core/database-routing">RoutingDataSource, DatabaseType, SQL utilities</Card>
+  <Card title="Event System" href="/core/event-system">BusinessEvent, external event pipeline, Avro</Card>
+</CardGroup>
+
+---
+
+## Package Inventory
+
+| Package | Purpose |
+|---|---|
+| `org.apache.fineract.infrastructure.core.api` | `JsonCommand`, `FromJsonHelper` wrappers, parameter adapters, `ApiRequestParameterHelper` |
+| `org.apache.fineract.infrastructure.core.data` | `DataValidatorBuilder`, `ApiParameterError`, `CommandProcessingResult`, `PaginationParameters`, `Page` |
+| `org.apache.fineract.infrastructure.core.domain` | `AbstractPersistableCustom`, `ExternalId`, `FineractPlatformTenant`, `FineractPlatformTenantConnection`, `JdbcSupport`, `TenantOidcConfig`, `FineractContext`, `ActionContext` |
+| `org.apache.fineract.infrastructure.core.exception` | `AbstractPlatformException` hierarchy, idempotency exceptions, `ErrorHandler` |
+| `org.apache.fineract.infrastructure.core.exceptionmapper` | JAX-RS/Spring MVC exception → HTTP response mappers |
+| `org.apache.fineract.infrastructure.core.serialization` | `FromJsonHelper`, `DefaultToApiJsonSerializer`, `ToApiJsonSerializer`, `GoogleGsonSerializerHelper`, `JsonParserHelper`, `CommandSerializer` |
+| `org.apache.fineract.infrastructure.core.filters` | `IdempotencyStoreFilter`, `CorrelationHeaderFilter`, `RequestResponseFilter`, `CallerIpTrackingFilter`, batch filters |
+| `org.apache.fineract.infrastructure.core.service` | `ThreadLocalContextUtil`, `MathUtil`, `DateUtils`, `PaginationHelper`, `ExternalIdFactory` |
+| `org.apache.fineract.infrastructure.core.service.database` | `RoutingDataSource`, `DatabaseType`, `DatabaseSpecificSQLGenerator`, `DatabaseTypeResolver`, `HikariDataSourceFactory`, `TomcatJdbcDataSourcePerTenantService` |
+| `org.apache.fineract.infrastructure.core.service.tenant` | `TenantDetailsService`, `JdbcTenantDetailsService`, `TenantMapper` |
+| `org.apache.fineract.infrastructure.core.service.migration` | `TenantDataSourceFactory`, Liquibase migration hooks |
+| `org.apache.fineract.infrastructure.core.config` | `FineractProperties` — master `@ConfigurationProperties` bean |
+| `org.apache.fineract.infrastructure.core.aop` | `FlushModeAspect`, `@WithFlushMode` annotation |
+| `org.apache.fineract.infrastructure.core.annotation` | `@WithFlushMode` annotation definition |
+| `org.apache.fineract.commands.domain` | `CommandWrapper`, `CommandSource`, `CommandWrapperConstants`, `CommandProcessingResultType` |
+| `org.apache.fineract.commands.service` | `CommandWrapperBuilder`, `SynchronousCommandProcessingService`, `CommandHandlerProvider`, `IdempotencyKeyResolver` |
+| `org.apache.fineract.commands.handler` | `NewCommandSourceHandler` interface — implemented per entity action |
+| `org.apache.fineract.infrastructure.event.business` | `BusinessEvent`, `BusinessEventListener`, `AbstractBusinessEvent`, `BusinessEventNotifierService` |
+| `org.apache.fineract.infrastructure.event.external` | External event pipeline, `ExternalEvent` entity, `ExternalEventService`, `ExternalEventProducer`, Avro serializers |
+| `org.apache.fineract.infrastructure.security.utils` | `SQLBuilder`, `SqlInjectionPreventerService` |
+| `org.apache.fineract.util` | `StreamUtil` |
+
+---
+
+## JsonCommand
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/api/JsonCommand.java`
+
+`JsonCommand` is the **immutable, type-safe wrapper** around an incoming JSON request body. Every write operation in Fineract receives a `JsonCommand` rather than a raw `String` or `Map`. It combines the raw JSON string, the parsed `JsonElement`, a reference to `FromJsonHelper` for extraction, and contextual IDs that identify which resource is being mutated.
+
+### Fields
+
+| Field | Type | Purpose |
+|---|---|---|
+| `jsonCommand` | `String` | Raw JSON body as a string |
+| `parsedCommand` | `JsonElement` | Pre-parsed Gson element |
+| `fromApiJsonHelper` | `FromJsonHelper` | Delegate for value extraction |
+| `commandId` | `Long` | Idempotency / audit trail ID from `CommandSource` |
+| `resourceId` | `Long` | Primary entity ID (loan, client, etc.) |
+| `subresourceId` | `Long` | Sub-entity ID (e.g., charge on a loan) |
+| `groupId` | `Long` | Associated group ID |
+| `clientId` | `Long` | Associated client ID |
+| `loanId` | `Long` | Associated loan ID |
+| `savingsId` | `Long` | Associated savings account ID |
+| `entityName` | `String` | Name of entity being acted on |
+| `transactionId` | `String` | Transaction reference |
+| `url` | `String` | Original request URL |
+| `productId` | `Long` | Product context |
+| `creditBureauId` | `Long` | Credit bureau context |
+| `organisationCreditBureauId` | `Long` | Organisation credit bureau context |
+| `jobName` | `String` | Scheduled job context |
+| `loanExternalId` | `ExternalId` | External ID for the loan |
+
+### Factory Methods
+
+| Method | Use Case |
+|---|---|
+| `JsonCommand.from(jsonCommand, parsedCommand, fromApiJsonHelper, entityName, resourceId, ...)` | Full construction from API request |
+| `JsonCommand.fromExistingCommand(commandId, jsonCommand, ...)` | Reconstruct from persisted `CommandSource` for idempotency replay |
+| `JsonCommand.fromExistingCommand(JsonCommand command, JsonElement parsedCommand)` | Copy with new parsed JSON |
+| `JsonCommand.fromJsonElement(resourceId, parsedCommand)` | Lightweight construction without helper |
+| `JsonCommand.from(jsonCommand)` | Bare string-only construction (rarely used) |
+
+### Key Extraction Methods
+
+```java
+// Type-safe extraction
+command.longValueOfParameterNamed("loanId")
+command.stringValueOfParameterNamed("externalId")          // empty string if null
+command.stringValueOfParameterNamedAllowingNull("externalId") // true null
+command.bigDecimalValueOfParameterNamed("amount")
+command.localDateValueOfParameterNamed("submittedOnDate")
+command.booleanObjectValueOfParameterNamed("active")       // nullable Boolean
+command.booleanPrimitiveValueOfParameterNamed("active")    // never null, defaults false
+command.integerValueOfParameterNamed("numberOfRepayments")
+command.arrayValueOfParameterNamed("charges")              // String[]
+command.arrayOfParameterNamed("charges")                   // JsonArray
+
+// Change detection (used in update handlers to build change map)
+command.isChangeInStringParameterNamed("name", existingValue)
+command.isChangeInLongParameterNamed("officeId", existingValue)
+command.isChangeInBigDecimalParameterNamed("amount", existingValue)
+command.isChangeInLocalDateParameterNamed("closureDate", existingValue)
+command.isChangeInBooleanParameterNamed("active", existingValue)
+```
+
+### Who Uses JsonCommand
+
+- Every `NewCommandSourceHandler` implementation receives a `JsonCommand`.
+- `SynchronousCommandProcessingService` constructs it from `CommandWrapper` + JSON body.
+- `FromApiJsonDeserializer` implementations validate it before passing to handlers.
+- Batch API routes build `JsonCommand` instances for each batch sub-request.
+
+---
+
+## FromJsonHelper
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/FromJsonHelper.java`
+
+`FromJsonHelper` is a Spring `@Component` that wraps Gson and `JsonParserHelper`. It is injected into `JsonCommand` and into all `FromApiJsonDeserializer` implementations.
+
+| Method | Returns | Notes |
+|---|---|---|
+| `extractStringNamed(param, element)` | `String` | Returns null if absent or null JSON |
+| `extractLongNamed(param, element)` | `Long` | |
+| `extractIntegerNamed(param, element, locale)` | `Integer` | Locale-aware |
+| `extractIntegerWithLocaleNamed(param, element)` | `Integer` | Reads `locale` field from JSON |
+| `extractIntegerSansLocaleNamed(param, element)` | `Integer` | Ignores locale |
+| `extractBigDecimalNamed(param, element, locale)` | `BigDecimal` | |
+| `extractBigDecimalWithLocaleNamed(param, element)` | `BigDecimal` | Reads `locale` field |
+| `extractBooleanNamed(param, element)` | `Boolean` | Nullable |
+| `extractLocalDateNamed(param, element)` | `LocalDate` | Reads `dateFormat`+`locale` from JSON |
+| `extractLocalTimeNamed(param, element)` | `LocalTime` | Reads `timeFormat` |
+| `extractMonthDayNamed(param, element)` | `MonthDay` | |
+| `extractJsonArrayNamed(param, element)` | `JsonArray` | |
+| `extractArrayNamed(param, element)` | `String[]` | |
+| `parameterExists(param, element)` | `boolean` | Checks key presence |
+| `parameterHasValue(param, element)` | `boolean` | Key exists and not null |
+| `checkForUnsupportedParameters(type, json, allowed)` | `void` | Throws on unknown params |
+| `parse(json)` | `JsonElement` | Parses raw JSON string |
+| `toJson(element)` | `String` | Serializes Gson element |
+| `enumValueOfParameterNamed(param, element, enumType)` | `T extends Enum<T>` | Type-safe enum extraction |
+
+**Usage pattern** — deserializers call `fromJsonHelper.parse(json)` then chain extractions, and finally throw `PlatformApiDataValidationException` if errors accumulate.
+
+---
+
+## DefaultToApiJsonSerializer
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/serialization/DefaultToApiJsonSerializer.java`
+
+Generic Spring component `DefaultToApiJsonSerializer<T>` implements `ToApiJsonSerializer<T>`. It uses `GoogleGsonSerializerHelper` to configure a Gson instance with custom adapters (`LocalDateAdapter`, `ExternalIdAdapter`, etc.) and serializes data objects to JSON strings for REST responses.
+
+The serialization pipeline:
+1. API resource calls `toApiJsonSerializer.serialize(settings, data, responseParameters)`.
+2. `settings` (`ApiRequestJsonSerializationSettings`) carries the set of fields the client requested via `?fields=` query param.
+3. If a whitelist of `responseParameters` is provided, Gson serializes only those fields.
+4. The `@JsonExclude` annotation (`gson/JsonExclude.java`) triggers `JsonExcludeAnnotationBasedExclusionStrategy` to skip annotated fields.
+
+---
+
+## Exception Hierarchy
+
+All platform exceptions extend `AbstractPlatformException` in
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exception/AbstractPlatformException.java`.
+
+```
+RuntimeException
+└── AbstractPlatformException                     (globalisationMessageCode + defaultUserMessage + args)
+    ├── AbstractPlatformDomainRuleException       → HTTP 403
+    │   └── GeneralPlatformDomainRuleException
+    ├── AbstractPlatformResourceNotFoundException → HTTP 404
+    │   └── (e.g., LoanNotFoundException, ClientNotFoundException)
+    ├── AbstractPlatformServiceUnavailableException → HTTP 503
+    │   └── PlatformServiceUnavailableException
+    ├── PlatformApiDataValidationException        → HTTP 400
+    ├── PlatformDataIntegrityException            → HTTP 403
+    ├── PlatformInternalServerException           → HTTP 500
+    ├── InvalidJsonException                      → HTTP 400
+    ├── AbstractIdempotentCommandException
+    │   ├── IdempotentCommandProcessSucceedException   → HTTP 200 (replay)
+    │   ├── IdempotentCommandProcessUnderProcessingException → HTTP 429
+    │   └── IdempotentCommandProcessFailedException   → HTTP 409
+    └── UnrecognizedQueryParamException           → HTTP 400
+```
+
+### ExceptionMapper Classes
+
+Located in `org.apache.fineract.infrastructure.core.exceptionmapper`:
+
+| Mapper | Handles | HTTP Code |
+|---|---|---|
+| `PlatformApiDataValidationExceptionMapper` | `PlatformApiDataValidationException` | 400 |
+| `PlatformDataIntegrityExceptionMapper` | `PlatformDataIntegrityException` | 403 |
+| `AccessDeniedExceptionMapper` | Spring's `AccessDeniedException` | 403 |
+| `BadCredentialsExceptionMapper` | Spring's `BadCredentialsException` | 401 |
+| `NoAuthorizationExceptionMapper` | `NoAuthorizationException` | 403 |
+| `InvalidJsonExceptionMapper` | `InvalidJsonException` | 400 |
+| `InvalidTenantIdentifierExceptionMapper` | `InvalidTenantIdentifierException` | 400 |
+| `JpaOptimisticLockExceptionMapper` | JPA `OptimisticLockException` | 409 |
+| `ConcurrencyFailureExceptionMapper` | Spring `ConcurrencyFailureException` | 409 |
+| `DefaultExceptionMapper` | Anything else | 500 |
+| `IdempotentCommandExceptionMapper` | `AbstractIdempotentCommandException` | varies |
+
+The `ErrorHandler` class in `exception/ErrorHandler.java` acts as the central `@ControllerAdvice` that delegates to these mappers.
+
+---
+
+## DataValidatorBuilder
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/DataValidatorBuilder.java`
+
+`DataValidatorBuilder` is the **fluent validation DSL** used in all `FromApiJsonDeserializer` implementations. It accumulates `ApiParameterError` objects and throws `PlatformApiDataValidationException` at the end.
+
+```java
+final List<ApiParameterError> errors = new ArrayList<>();
+DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(errors)
+    .resource("loan");
+
+// Chain: .parameter() sets context, .value() sets input, then assertion
+baseDataValidator.reset().parameter("principal").value(principal)
+    .notNull()
+    .positiveAmount();
+
+baseDataValidator.reset().parameter("loanTermFrequency").value(loanTermFrequency)
+    .notNull()
+    .integerGreaterThanZero();
+
+baseDataValidator.reset().parameter("submittedOnDate").value(submittedOnDate)
+    .notNull();
+
+// Throw if any errors
+if (!errors.isEmpty()) {
+    throw new PlatformApiDataValidationException(errors);
+}
+```
+
+Key assertion methods (all return `this` for chaining):
+
+| Method | Validation |
+|---|---|
+| `.notNull()` | Value must not be null |
+| `.notBlank()` | String must not be blank |
+| `.positiveAmount()` | `BigDecimal > 0` |
+| `.notNegative()` | `BigDecimal >= 0` |
+| `.integerGreaterThanZero()` | `Integer > 0` |
+| `.integerZeroOrGreater()` | `Integer >= 0` |
+| `.inMinMaxRange(min, max)` | Numeric range |
+| `.matchesRegularExpression(pattern)` | Regex |
+| `.notExceedingLengthOf(max)` | String max length |
+| `.isOneOfEnumValues(enumClass)` | Enum membership |
+| `.ignoreIfNull()` | Skip assertion if value is null |
+| `.andNotBlank(otherParam, otherValue)` | Conditional cross-field |
+
+---
+
+## PaginationParameters / PaginationHelper
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/data/PaginationParameters.java`
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/PaginationHelper.java`
+
+`PaginationParameters` is a `@Builder` value class:
+
+| Field | Default | Notes |
+|---|---|---|
+| `paged` | — | Whether pagination was requested |
+| `offset` | — | Row offset |
+| `limit` | `DEFAULT_MAX_LIMIT = 200` | 0 or negative = unlimited |
+| `orderBy` | — | Column name |
+| `sortOrder` | — | `ASC` / `DESC` |
+
+`PaginationHelper.fetchPage(JdbcTemplate, sql, args, rowMapper)` executes the query and follows with a `COUNT(*)` query using `DatabaseSpecificSQLGenerator.countLastExecutedQueryResult(sql)`. On MySQL this uses `FOUND_ROWS()`; on PostgreSQL it wraps the query in a count subquery.
+
+Returns `Page<E>` with `items` list and `totalFilteredRecords` integer.
+
+---
+
+## ExternalId
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/ExternalId.java`
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/ExternalIdFactory.java`
+
+`ExternalId` is an immutable value object wrapping a nullable `String`. It enforces the invariant that if a value is set it must not be blank.
+
+```java
+ExternalId.empty()           // singleton with null value; isEmpty() == true
+ExternalId.generate()        // new random UUID
+new ExternalId("my-key-123") // explicit value, throws if blank
+id.throwExceptionIfEmpty()   // PlatformInternalServerException if value is null
+```
+
+`ExternalIdFactory` (Spring `@Component`) handles the creation logic depending on whether auto-generation is configured:
+
+```java
+// Auto-generates if config says so, otherwise returns empty
+externalIdFactory.create(null)
+
+// Reads from JsonCommand parameter, auto-generates if blank and config enables it
+externalIdFactory.createFromCommand(command, "externalId")
+
+// Static, no config dependency
+ExternalIdFactory.produce("my-value")   // blank → empty(), else new ExternalId
+ExternalIdFactory.produce(listOfStrings) // maps the list
+```
+
+The global configuration key `enable-auto-generated-external-id` in `GlobalConfigurationProperty` controls auto-generation.
+
+---
+
+## HTTP Filter Classes
+
+Located in `org.apache.fineract.infrastructure.core.filters`:
+
+| Filter Class | Superclass | Order | Purpose |
+|---|---|---|---|
+| `RequestResponseFilter` | `OncePerRequestFilter` | Low | Debug-level request/response logging |
+| `CorrelationHeaderFilter` | `OncePerRequestFilter` | Early | Reads `fineract.correlation.headerName` header, puts into MDC as `correlationId`; propagates to response |
+| `IdempotencyStoreFilter` | `OncePerRequestFilter` | After auth | Extracts idempotency key header, stores in `FineractRequestContextHolder`; on success stores command result keyed by idempotency key |
+| `CallerIpTrackingFilter` | `OncePerRequestFilter` | — | Tracks caller IP for audit |
+| `IdempotencyStoreBatchFilter` | `BatchFilter` | — | Same as `IdempotencyStoreFilter` but for batch API sub-requests |
+
+<Warning>
+`IdempotencyStoreFilter` wraps the response with a `ContentCachingResponseWrapper` so it can read the body after the filter chain executes. If a handler throws, the idempotency key is **not** stored. Only successful responses (2xx) are cached. The key header name is read from `FineractProperties.idempotencyKeyHeaderName`.
+</Warning>
+
+`CorrelationHeaderFilter` is controlled by `fineractProperties.getCorrelation().isEnabled()`. When disabled, the filter is a no-op pass-through.
+
+---
+
+## Utility Classes
+
+### MathUtil
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/MathUtil.java`
+
+Provides null-safe, scale-aware `BigDecimal` arithmetic used across the codebase. Key methods: `isEqualTo(a, b)` (uses `compareTo`, not `equals`), `add`, `subtract`, `multiply`, `negate`, `isGreaterThan`, `isLessThan`, `isZero`, `nullToDefault`.
+
+### DateUtils
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/DateUtils.java`
+
+Provides tenant-timezone-aware date operations. Key methods:
+- `DateUtils.getBusinessLocalDate()` — business date from `ThreadLocalContextUtil`
+- `DateUtils.getLocalDateOfTenant()` — current date in tenant's timezone
+- `DateUtils.getLocalDateTimeOfSystem()` — system time
+- `DateUtils.DEFAULT_DATE_FORMATTER` — `DateTimeFormatter` for `yyyy-MM-dd`
+- `DateUtils.DEFAULT_DATETIME_FORMATTER` — formatter for timestamps
+
+### StreamUtil
+**File:** `fineract-core/src/main/java/org/apache/fineract/util/StreamUtil.java`
+
+Provides stream utilities for null-safe operations.
+
+---
+
+## AbstractPersistableCustom
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/AbstractPersistableCustom.java`
+
+`@MappedSuperclass` base class for all JPA entities. It:
+- Declares `@Id @GeneratedValue(strategy = GenerationType.IDENTITY) T id`.
+- Implements `Persistable<T>` to allow Spring Data to distinguish new vs existing entities without a separate `@Version` field.
+- Uses `@PrePersist @PostLoad` callback `markNotNew()` to set `isNew = false` after first persist or load.
+- Does **not** implement `equals`/`hashCode` (by design — avoids OpenJPA issues).
+
+<Warning>
+Because `equals`/`hashCode` are not implemented on the ID, entities in `Set` collections must **never** rely on entity equality. Use ID comparison explicitly.
+</Warning>
+
+Entities that need `Long` as their ID extend `AbstractPersistableCustom<Long>`. The same class definition exists verbatim in `fineract-investor` and similar sub-modules — changes must be replicated.
+
+---
+
+## CommandWrapper and CommandWrapperBuilder
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandWrapper.java`
+**File:** `fineract-core/src/main/java/org/apache/fineract/commands/service/CommandWrapperBuilder.java`
+
+`CommandWrapper` is the **routing key** for the legacy command processing system. It carries `actionName` + `entityName` (e.g., `"CREATE"` + `"LOAN"`) which `CommandHandlerProvider` uses to look up the right `NewCommandSourceHandler` bean annotated with `@CommandType`.
+
+`CommandWrapperBuilder` is a fluent builder with hundreds of pre-built factory methods like `createLoanApplication()`, `loanRepayment(loanId)`, `updateClientIdentifier(clientId, id)`. Every REST resource constructs a `CommandWrapper` and passes it to `PortfolioCommandSourceWritePlatformService.logCommandSource(wrapper)`.
+
+`CommandSource` (table `m_portfolio_command_source`) persists every command with its JSON, maker, timestamps, and result for audit and idempotency.
+
+---
+
+## Key Invariants and Gotchas
+
+<Note>
+`ThreadLocalContextUtil.reset()` is called in `TenantAwareBasicAuthenticationFilter` in the `finally` block of every request. Asynchronous jobs that need tenant context must call `ThreadLocalContextUtil.init(FineractContext)` before touching any data source or service.
+</Note>
+
+<Warning>
+`JsonCommand.stringValueOfParameterNamed` returns an **empty string** (not null) when the JSON field is absent. Use `stringValueOfParameterNamedAllowingNull` when you need to distinguish absent from explicitly-set-empty.
+</Warning>
+
+<Tip>
+`DataValidatorBuilder` collects all validation errors before throwing. Never throw from inside a deserializer loop; always accumulate into the shared `List<ApiParameterError>` and throw once at the end.
+</Tip>
+
+<Warning>
+`AbstractPersistableCustom.isNew` is set by `@PrePersist` / `@PostLoad`. If you construct an entity manually and call `save()`, Spring Data uses `isNew == true` (the transient flag), which means it calls `persist` (INSERT) not `merge` (UPDATE). This is intentional but can surprise if you construct an entity with an existing ID.
+</Warning>

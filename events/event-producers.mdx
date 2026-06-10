@@ -1,0 +1,368 @@
+---
+title: "Event Producers: Kafka, JMS, and Serialisers"
+sidebarTitle: Event Producers
+description: "All ExternalEventProducer implementations, Kafka/JMS configuration env-vars, BusinessEventSerializer classes per domain, and how to register a new serialiser for a custom event."
+---
+
+The producer layer is the final step in the external events pipeline. After `SendAsynchronousEventsTasklet` reads `TO_BE_SENT` rows from `m_external_event` and assembles `MessageV1` Avro payloads, it delegates to an `ExternalEventProducer` implementation that physically transmits messages to the downstream broker. Serialisation (converting domain objects to Avro) happens earlier in `ExternalEventService` via `BusinessEventSerializer`s, and is completely decoupled from the transport layer.
+
+---
+
+## `ExternalEventProducer` Interface
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/producer/ExternalEventProducer.java
+public interface ExternalEventProducer {
+    /**
+     * Sends the created ExternalEvents.
+     * @param partitions  Map keyed by aggregateRootId (or -1L for null);
+     *                    value is the ordered list of byte[] messages for that key.
+     */
+    void sendEvents(Map<Long, List<byte[]>> partitions) throws AcknowledgementTimeoutException;
+}
+```
+
+The `partitions` map groups serialised `MessageV1` byte arrays by `aggregateRootId`. This enables the Kafka producer to use the aggregate root id as the partition key, guaranteeing per-aggregate ordering. The JMS producer uses a consistent-hash of the key to distribute messages across parallel producers.
+
+---
+
+## Concrete Producer Implementations
+
+### 1. `NoopExternalEventProducer` (dev / disabled)
+
+```
+fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/producer/NoopExternalEventProducer.java
+```
+
+Active when **neither** `fineract.events.external.producer.kafka.enabled` nor `fineract.events.external.producer.jms.enabled` is `true`. Controlled by `NoopExternalEventEnabled` condition class (same package). The implementation is a complete no-op — `sendEvents` does nothing. Events accumulate in `TO_BE_SENT` indefinitely.
+
+```java
+@Component
+@Conditional(NoopExternalEventEnabled.class)
+public class NoopExternalEventProducer implements ExternalEventProducer {
+    @Override
+    public void sendEvents(Map<Long, List<byte[]>> messages) throws AcknowledgementTimeoutException {}
+}
+```
+
+### 2. `KafkaExternalEventProducer` (production)
+
+```
+fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/producer/kafka/KafkaExternalEventProducer.java
+```
+
+Activated by `@ConditionalOnProperty(value = "fineract.events.external.producer.kafka.enabled", havingValue = "true")`.
+
+Uses a Spring `KafkaTemplate<Long, byte[]>` bean named `externalEventsKafkaTemplate`. For each partition entry, iterates every `byte[]` in the list and calls `kafkaTemplate.send(topicName, key, message)`. Collects all `CompletableFuture<SendResult<Long, byte[]>>` results and waits for all with a configurable timeout via `CompletableFuture.allOf(...).get(timeoutInSeconds, SECONDS)`. Throws `RuntimeException` (wrapping the original exception) if the wait is interrupted or times out.
+
+**Key behaviour**: uses the `aggregateRootId` as the Kafka message key (`Long`). This ensures all events for the same loan/savings account land on the same partition, preserving ordering. Null `aggregateRootId` maps to key `-1L`, which is assigned to a single partition.
+
+Auto-topic creation is managed by `KafkaExternalEventTopicConfig`:
+
+```
+fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/config/KafkaExternalEventTopicConfig.java
+```
+
+Activated by `ExternalEventsKafkaTopicAutoCreateCondition`. Creates a `KafkaAdmin` bean and a `NewTopic` bean from `fineractProperties.events.external.producer.kafka.topic`.
+
+### 3. `JMSMultiExternalEventProducer` (production)
+
+```
+fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/producer/jms/JMSMultiExternalEventProducer.java
+```
+
+Activated by `@ConditionalOnProperty(value = "fineract.events.external.producer.jms.enabled", havingValue = "true")`.
+
+Uses a pooled JMS `ConnectionFactory` (`externalEventConnectionFactory` bean qualifier) and a `Destination` (`externalEventDestination` qualifier). Creates `producerCount` parallel `MessageProducer` instances (one per JMS session) and distributes message partitions across them using `HashingService.consistentHash(aggregateRootId, producerCount)`. Messages are submitted to an `AsyncTaskExecutor` (`EVENT_TASK_EXECUTOR_BEAN_NAME`) for concurrent dispatch. After all futures complete, sessions are explicitly closed to avoid leaking pooled sessions.
+
+**Queue vs. Topic**: the JMS destination is determined by which of `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_QUEUE_NAME` or `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME` is non-blank. `EnableExternalEventQueueCondition` and `EnableExternalEventTopicCondition` (both in `fineract-core/.../config/`) gate the respective destination beans.
+
+---
+
+## Producer Configuration Reference
+
+<Tabs>
+<Tab title="Kafka">
+
+| Property (application.properties) | Env Var | Default | Description |
+|------------------------------------|---------|---------|-------------|
+| `fineract.events.external.producer.kafka.enabled` | `FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED` | `false` | Master switch for Kafka producer |
+| `fineract.events.external.producer.kafka.bootstrap-servers` | `FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka bootstrap servers |
+| `fineract.events.external.producer.kafka.topic.name` | `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_NAME` | `external-events` | Target topic name |
+| `fineract.events.external.producer.kafka.topic.auto-create` | `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_AUTO_CREATE` | `true` | Auto-create topic via KafkaAdmin |
+| `fineract.events.external.producer.kafka.topic.partitions` | `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_PARTITIONS` | `10` | Number of topic partitions |
+| `fineract.events.external.producer.kafka.topic.replicas` | `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_REPLICAS` | `1` | Replication factor |
+| `fineract.events.external.producer.kafka.timeout-in-seconds` | `FINERACT_EXTERNAL_EVENTS_KAFKA_TIMEOUT_IN_SECONDS` | `10` | Ack wait timeout |
+| `fineract.events.external.producer.kafka.producer.extra-properties` | `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES` | `linger.ms=10\|batch.size=16384` | Additional producer KV pairs (separator `\|`, KV sep `=`) |
+| `fineract.events.external.producer.kafka.admin.extra-properties` | `FINERACT_EXTERNAL_EVENTS_KAFKA_ADMIN_EXTRA_PROPERTIES` | _(empty)_ | Additional admin KV pairs |
+
+</Tab>
+<Tab title="JMS / ActiveMQ">
+
+| Property (application.properties) | Env Var | Default | Description |
+|------------------------------------|---------|---------|-------------|
+| `fineract.events.external.producer.jms.enabled` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED` | `false` | Master switch for JMS producer |
+| `fineract.events.external.producer.jms.broker-url` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_URL` | `tcp://127.0.0.1:61616` | ActiveMQ broker URL |
+| `fineract.events.external.producer.jms.broker-username` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_USERNAME` | _(empty)_ | Broker username (optional) |
+| `fineract.events.external.producer.jms.broker-password` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_PASSWORD` | _(empty)_ | Broker password (optional) |
+| `fineract.events.external.producer.jms.event-queue-name` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_QUEUE_NAME` | _(empty)_ | JMS queue name (use queue **or** topic) |
+| `fineract.events.external.producer.jms.event-topic-name` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME` | _(empty)_ | JMS topic name |
+| `fineract.events.external.producer.jms.producer-count` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_PRODUCER_COUNT` | `1` | Number of parallel JMS message producers |
+| `fineract.events.external.producer.jms.async-send-enabled` | `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ASYNC_SEND_ENABLED` | `false` | Enable async send on the ActiveMQ connection |
+| `fineract.events.external.producer.jms.thread-pool-task-executor-core-pool-size` | `FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE` | `10` | JMS task executor core threads |
+| `fineract.events.external.producer.jms.thread-pool-task-executor-max-pool-size` | `FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE` | `100` | JMS task executor max threads |
+
+</Tab>
+<Tab title="Global">
+
+| Property (application.properties) | Env Var | Default | Description |
+|------------------------------------|---------|---------|-------------|
+| `fineract.events.external.enabled` | `FINERACT_EXTERNAL_EVENTS_ENABLED` | `false` | Global external events switch |
+| `fineract.events.external.partition-size` | `FINERACT_EXTERNAL_EVENTS_PARTITION_SIZE` | `5000` | Max IDs per `markEventsSent` DB batch |
+| `fineract.events.external.thread-pool-core-pool-size` | `FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE` | `2` | Core threads for mark-sent executor |
+| `fineract.events.external.thread-pool-max-pool-size` | `FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE` | `25` | Max threads for mark-sent executor |
+| `fineract.events.external.thread-pool-queue-capacity` | `FINERACT_EVENT_TASK_EXECUTOR_QUEUE_CAPACITY` | `500` | Queue capacity for mark-sent executor |
+
+</Tab>
+</Tabs>
+
+All properties are mapped to `FineractProperties.FineractExternalEventsProperties` (and its nested classes) in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java`.
+
+---
+
+## `BusinessEventSerializer` Interface
+
+```java
+// fineract-core/.../service/serialization/serializer/BusinessEventSerializer.java
+public interface BusinessEventSerializer {
+    <T> boolean canSerialize(BusinessEvent<T> event);
+    Class<? extends GenericContainer> getSupportedSchema();
+    <T> ByteBufferSerializable toAvroDTO(BusinessEvent<T> rawEvent);
+}
+```
+
+- `canSerialize` — called by `BusinessEventSerializerFactory` in priority order (Spring bean list order); first serialiser returning `true` wins.
+- `getSupportedSchema` — returns the Avro-generated class (e.g. `LoanAccountDataV1.class`); used to set the `schema` column in `m_external_event`.
+- `toAvroDTO` — does the actual domain→Avro mapping; must cast `rawEvent` to the specific `BusinessEvent` subtype.
+
+### `BusinessEventSerializerFactory`
+
+```
+fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/serialization/serializer/BusinessEventSerializerFactory.java
+```
+
+Holds a Spring-injected `List<BusinessEventSerializer> serializers`. The `create(event)` method iterates the list and returns the first serialiser for which `canSerialize(event)` is `true`. If none matches, throws `IllegalStateException`. The list order is determined by Spring's standard `@Order`/`@Primary` mechanisms; most serialisers do not specify ordering, so the effective order is injection order.
+
+### `AbstractBusinessEventWithCustomDataSerializer`
+
+```
+fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/serialization/serializer/AbstractBusinessEventWithCustomDataSerializer.java
+```
+
+Base class for serialisers that support the `customData` extension mechanism. Subclasses inject a `List<ExternalEventCustomDataSerializer<T>>` and call `collectCustomData(event)` to populate the `customData: map<bytes>` field present in several Avro schemas. This allows third-party modules to inject additional fields into existing event payloads without schema changes.
+
+---
+
+## Serialiser Inventory (Exhaustive)
+
+All serialiser files are in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/service/serialization/serializer/` unless otherwise stated.
+
+### Loan Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `LoanBusinessEventSerializer` | `loan/LoanBusinessEventSerializer.java` | Any `LoanBusinessEvent` | `LoanAccountDataV1` |
+| `LoanTransactionBusinessEventSerializer` | `loan/LoanTransactionBusinessEventSerializer.java` | Any `LoanTransactionBusinessEvent` | `LoanTransactionDataV1` |
+| `LoanRepaymentBusinessEventSerializer` | `loan/LoanRepaymentBusinessEventSerializer.java` | `LoanRepaymentBusinessEvent`, `LoanRepaymentDueBusinessEvent`, `LoanRepaymentOverdueBusinessEvent` | `LoanRepaymentDueDataV1` |
+| `LoanAdjustTransactionBusinessEventSerializer` | `loan/LoanAdjustTransactionBusinessEventSerializer.java` | `LoanAdjustTransactionBusinessEvent` | `LoanTransactionAdjustmentDataV1` |
+| `LoanChargeBusinessEventSerializer` | `loan/LoanChargeBusinessEventSerializer.java` | `LoanAddChargeBusinessEvent`, `LoanUpdateChargeBusinessEvent`, `LoanWaiveChargeBusinessEvent`, `LoanWaiveChargeUndoBusinessEvent` | `LoanChargeDataV1` |
+| `LoanChargeDeletedBusinessEventSerializer` | `loan/LoanChargeDeletedBusinessEventSerializer.java` | `LoanDeleteChargeBusinessEvent` | `LoanChargeDeletedV1` |
+| `LoanDelinquencyRangeChangeBusinessEventSerializer` | `loan/LoanDelinquencyRangeChangeBusinessEventSerializer.java` | `LoanDelinquencyRangeChangeBusinessEvent` | `LoanAccountDelinquencyRangeDataV1` |
+| `LoanAccountsStayedLockedBusinessEventSerializer` | `loan/LoanAccountsStayedLockedBusinessEventSerializer.java` | `LoanAccountsStayedLockedBusinessEvent` | `LoanAccountsStayedLockedDataV1` |
+| `LoanChargeOffBusinessEventSerializer` | `loan/LoanChargeOffBusinessEventSerializer.java` | `LoanChargeOffPostBusinessEvent`, `LoanUndoChargeOffBusinessEvent` | `LoanAccountDataV1` |
+| `LoanProductBusinessEventSerializer` | `loan/LoanProductBusinessEventSerializer.java` | `LoanProductBusinessEvent` (incl. `LoanProductCreateBusinessEvent`) | `LoanProductDataV1` |
+
+### Savings Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `SavingsAccountBusinessEventSerializer` | `savings/SavingsAccountBusinessEventSerializer.java` | Any `SavingsAccountBusinessEvent` | `SavingsAccountDataV1` |
+| `SavingsAccountTransactionBusinessEventSerializer` | `savings/SavingsAccountTransactionBusinessEventSerializer.java` | Any `SavingsAccountTransactionBusinessEvent` | `SavingsAccountTransactionDataV1` |
+| `SavingsAccountsStayedLockedBusinessEventSerializer` | `savings/SavingsAccountsStayedLockedBusinessEventSerializer.java` | `SavingsAccountsStayedLockedBusinessEvent` | `SavingsAccountsStayedLockedDataV1` |
+
+### Fixed & Recurring Deposit Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `FixedDepositAccountBusinessEventSerializer` | `fixeddeposit/FixedDepositAccountBusinessEventSerializer.java` | `FixedDepositAccountBusinessEvent` | `FixedDepositAccountDataV1` |
+| `RecurringDepositAccountBusinessEventSerializer` | `recurringdeposit/RecurringDepositAccountBusinessEventSerializer.java` | `RecurringDepositAccountBusinessEvent` | `RecurringDepositAccountDataV1` |
+
+### Client Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `ClientBusinessEventSerializer` | `client/ClientBusinessEventSerializer.java` | Any `ClientBusinessEvent` | `ClientDataV1` |
+
+### Group / Center Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `GroupsBusinessEventSerializer` | `group/GroupsBusinessEventSerializer.java` | `GroupsBusinessEvent` (incl. `GroupsCreateBusinessEvent`, `CentersCreateBusinessEvent`) | `GroupGeneralDataV1` |
+
+### Document Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `DocumentBusinessEventSerializer` | `document/DocumentBusinessEventSerializer.java` | `DocumentBusinessEvent` (incl. `DocumentCreatedBusinessEvent`, `DocumentDeletedBusinessEvent`) | `DocumentDataV1` |
+
+### Share Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `ShareAccountBusinessEventSerializer` | `share/ShareAccountBusinessEventSerializer.java` | Any `ShareAccountBusinessEvent` | `ShareAccountDataV1` |
+| `ShareProductDividentsCreateBusinessEventSerializer` | `share/ShareProductDividentsCreateBusinessEventSerializer.java` | `ShareProductDividentsCreateBusinessEvent` | `ShareProductDataV1` |
+
+### Working Capital Loan Domain
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `WorkingCapitalLoanTransactionBusinessEventSerializer` | `workingcapitalloan/WorkingCapitalLoanTransactionBusinessEventSerializer.java` | Working capital loan transaction events | `WorkingCapitalLoanTransactionDataV1` |
+
+### Investor Domain (fineract-investor module)
+
+| Serialiser Class | File | Handles | Avro Schema |
+|----------------|------|---------|-------------|
+| `InvestorBusinessEventSerializer` | `fineract-investor/src/main/java/org/apache/fineract/investor/service/serialization/serializer/investor/InvestorBusinessEventSerializer.java` | Any `InvestorBusinessEvent` | `LoanOwnershipTransferDataV1` |
+
+`InvestorBusinessEventSerializer` extends `AbstractBusinessEventWithCustomDataSerializer<InvestorBusinessEvent>`. It reads the full `ExternalTransferData` via `ExternalAssetOwnersReadService.retrieveTransferData(transferId)`, maps transfer status to `SALE`, `BUYBACK`, or `INTERMEDIARYSALE` string values, populates `unpaidChargeData` from the loan's active charges with outstanding amounts, and supports `customData` extension via injected `List<ExternalEventCustomDataSerializer<InvestorBusinessEvent>>`.
+
+---
+
+## Utility Mappers
+
+### `AvroDateTimeMapper`
+
+```
+fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/serialization/mapper/support/AvroDateTimeMapper.java
+```
+
+A Spring `@Component` injected into MapStruct mapper interfaces. Methods:
+
+| Method | Java Input | Avro Output | Format |
+|--------|-----------|-------------|--------|
+| `mapOffsetDateTime(OffsetDateTime)` | `OffsetDateTime` | `String` | `ISO_OFFSET_DATE_TIME` (e.g. `2023-01-15T10:30:00+00:00`) |
+| `mapLocalDateTime(LocalDateTime)` | `LocalDateTime` | `String` | `ISO_LOCAL_DATE_TIME` (e.g. `2023-01-15T10:30:00`) |
+| `mapLocalDate(LocalDate)` | `LocalDate` | `String` | `ISO_LOCAL_DATE` (e.g. `2023-01-15`) |
+
+All methods return `null` for null input.
+
+### `ExternalIdMapper`
+
+```
+fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/serialization/mapper/support/ExternalIdMapper.java
+```
+
+A Spring `@Component` that converts `ExternalId` domain objects (value objects wrapping a UUID string) to plain `String` for Avro serialisation. Returns `null` for null input. Used by all MapStruct mapper interfaces that deal with entities carrying an `ExternalId` field.
+
+---
+
+## How to Add a Serialiser for a Custom Event Type
+
+Follow these steps to wire a new business event into the external events pipeline:
+
+**1. Define your event class** in the appropriate module:
+
+```java
+// Example: fineract-provider/src/main/java/.../MyCustomBusinessEvent.java
+public class MyCustomBusinessEvent extends AbstractBusinessEvent<MyDomainObject> {
+    private static final String CATEGORY = "MyDomain";
+    public MyCustomBusinessEvent(MyDomainObject value) { super(value); }
+    @Override public String getType() { return "MyCustomBusinessEvent"; }
+    @Override public String getCategory() { return CATEGORY; }
+    @Override public Long getAggregateRootId() { return get().getId(); }
+}
+```
+
+**2. Create an Avro schema** at `fineract-avro-schemas/src/main/avro/mydomain/v1/MyCustomDataV1.avsc`:
+
+```json
+{
+    "name": "MyCustomDataV1",
+    "namespace": "org.apache.fineract.avro.mydomain.v1",
+    "type": "record",
+    "fields": [
+        { "name": "id", "type": ["null", "long"], "default": null },
+        { "name": "name", "type": ["null", "string"], "default": null }
+    ]
+}
+```
+
+Run `./gradlew :fineract-avro-schemas:buildJavaSdk` to generate `MyCustomDataV1.java`.
+
+**3. Create a MapStruct mapper** (optional but recommended):
+
+```java
+@Mapper(componentModel = "spring", uses = { AvroDateTimeMapper.class, ExternalIdMapper.class })
+public interface MyCustomDataMapper {
+    MyCustomDataV1 map(MyDomainData data);
+}
+```
+
+**4. Implement `BusinessEventSerializer`**:
+
+```java
+// fineract-provider/src/main/java/.../serializer/mydomain/MyCustomBusinessEventSerializer.java
+@Component
+@RequiredArgsConstructor
+public class MyCustomBusinessEventSerializer implements BusinessEventSerializer {
+    private final MyCustomDataMapper mapper;
+    private final MyDomainReadService readService;
+
+    @Override
+    public <T> boolean canSerialize(BusinessEvent<T> event) {
+        return event instanceof MyCustomBusinessEvent;
+    }
+
+    @Override
+    public Class<? extends GenericContainer> getSupportedSchema() {
+        return MyCustomDataV1.class;
+    }
+
+    @Override
+    public <T> ByteBufferSerializable toAvroDTO(BusinessEvent<T> rawEvent) {
+        MyCustomBusinessEvent event = (MyCustomBusinessEvent) rawEvent;
+        MyDomainData data = readService.retrieve(event.get().getId());
+        return mapper.map(data);
+    }
+}
+```
+
+Spring's component scan picks up the `@Component`, and `BusinessEventSerializerFactory` automatically includes it in its list via `List<BusinessEventSerializer>` injection.
+
+**5. Enable the event** in the `ExternalEventConfiguration` table (via REST API `PUT /externalevents/configuration`) or ensure it defaults to enabled in `ExternalBusinessEventConfigurationServiceImpl`.
+
+**6. Fire the event** from a service:
+
+```java
+businessEventNotifierService.notifyPostBusinessEvent(new MyCustomBusinessEvent(domainObject));
+```
+
+---
+
+## Connections
+
+- `BusinessEventSerializerFactory` → serialiser list: all `@Component` beans implementing `BusinessEventSerializer` are injected into the factory's `List<BusinessEventSerializer>`. Order matters for type hierarchy — more specific serialisers should be listed before broad base-class serialisers, or use `canSerialize` with `instanceof` checks on the concrete class.
+- `KafkaExternalEventProducer` → `KafkaTemplate<Long, byte[]>` bean: the template must be configured in `fineract-provider`. The `KafkaExternalEventTopicConfig` auto-creates the topic. SSL/SASL config is passed via `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES` (pipe-separated `key=value` pairs).
+- `JMSMultiExternalEventProducer` → `externalEventConnectionFactory` / `externalEventDestination` beans: these are created conditionally by `EnableExternalEventQueueCondition` / `EnableExternalEventTopicCondition` based on the configured queue/topic name. Password-protected brokers are detected by `FineractExternalEventsProducerJmsProperties.isBrokerPasswordProtected()`.
+- `InvestorBusinessEventSerializer` lives in `fineract-investor` — a separate Gradle module. It is only active when `fineract-investor` is on the classpath. Its `canSerialize` checks `event instanceof InvestorBusinessEvent` (from `fineract-investor/src/main/java/org/apache/fineract/investor/domain/InvestorBusinessEvent.java`).
+
+---
+
+## Gotchas & Invariants
+
+1. **`canSerialize` uses class hierarchy**: `LoanBusinessEventSerializer.canSerialize` checks `event instanceof LoanBusinessEvent`. Since dozens of loan events extend `LoanBusinessEvent`, this serialiser acts as the default for all of them unless a more specific serialiser matches first. `LoanTransactionBusinessEventSerializer` also checks `instanceof LoanTransactionBusinessEvent`; the Spring list order determines which one wins for a `LoanTransactionMakeRepaymentPostBusinessEvent` (both could match). Verify the list order in your deployment if you add new serialisers that extend existing base types.
+2. **JMS session leak**: `JMSMultiExternalEventProducer.obtainProducers()` creates sessions via `connectionFactory.createConnection()`. The connection is pooled (not closed), but sessions **must** be explicitly closed (done in `closeSessions()`). If the method throws before `closeSessions` is reached, sessions are leaked. The `measure()` wrapper does not catch exceptions before the close call.
+3. **Kafka timeout is synchronous**: `KafkaExternalEventProducer` blocks the tasklet thread for up to `FINERACT_EXTERNAL_EVENTS_KAFKA_TIMEOUT_IN_SECONDS` waiting for all acks. With a large `batchSize` and high partition count, this can stall the Spring Batch job thread. Tune `linger.ms` and `batch.size` via `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES` for throughput.
+4. **`AcknowledgementTimeoutException` is declared but not thrown by current implementations**: both `KafkaExternalEventProducer` and `JMSMultiExternalEventProducer` throw `RuntimeException` on failure, not `AcknowledgementTimeoutException`. The interface declares it for future use.
+5. **Custom data extension without schema change**: use `ExternalEventCustomDataSerializer<T>` and register a bean implementing it. The `AbstractBusinessEventWithCustomDataSerializer.collectCustomData(event)` method collects all `byte[]` values into the `customData: map<bytes>` field. This only works for schemas that include the `customData` field (currently `LoanAccountDataV1`, `LoanOwnershipTransferDataV1`, and a subset of others).
+6. **Serialiser must be in `fineract-provider` classpath**: `BusinessEventSerializerFactory` only sees serialisers registered as Spring beans in the running application context. Module-specific serialisers (e.g. `InvestorBusinessEventSerializer` in `fineract-investor`) require that module to be in the classpath and its `@ComponentScan` to be active.

@@ -1,0 +1,509 @@
+---
+title: "Fineract Loan Schedule Generation: Algorithms & Flow"
+sidebarTitle: "Loan Schedule"
+description: "Deep reference for LoanScheduleGenerator, AbstractCumulativeLoanScheduleGenerator, flat/declining-balance generators, LoanApplicationTerms, LoanScheduleModel, and the full schedule generation pipeline."
+---
+
+The loan schedule subsystem converts a set of loan terms (principal, interest rate, repayment frequency, grace periods) into a concrete list of installments with exact due dates and component amounts. It lives entirely in `fineract-loan` under `org.apache.fineract.portfolio.loanaccount.loanschedule`. The same infrastructure handles initial origination, recalculation after prepayments, and rescheduling — the entry point is always `LoanScheduleGenerator.generate()` or one of its sibling methods.
+
+---
+
+## File Inventory
+
+| File (relative to `fineract-loan/src/main/java/`) | Role |
+|---|---|
+| `…/loanschedule/domain/LoanScheduleGenerator.java` | Interface defining all schedule operations |
+| `…/loanschedule/domain/AbstractCumulativeLoanScheduleGenerator.java` | Template implementation for cumulative loans |
+| `…/loanschedule/domain/CumulativeDecliningBalanceInterestLoanScheduleGenerator.java` | Declining-balance concrete generator (`@Component`) |
+| `…/loanschedule/domain/CumulativeFlatInterestLoanScheduleGenerator.java` | Flat-interest concrete generator (`@Component`) |
+| `…/loanschedule/domain/LoanScheduleGeneratorFactory.java` | Interface: `create(LoanScheduleType, InterestMethod)` |
+| `…/loanschedule/domain/LoanApplicationTerms.java` | All parameters required to generate a schedule |
+| `…/loanschedule/domain/LoanScheduleModel.java` | Immutable output model (not persisted directly) |
+| `…/loanschedule/domain/LoanScheduleModelPeriod.java` | Interface for a single period in the model |
+| `…/loanschedule/domain/LoanScheduleModelRepaymentPeriod.java` | Concrete repayment period implementation |
+| `…/loanschedule/domain/LoanScheduleModelDisbursementPeriod.java` | Disbursement period |
+| `…/loanschedule/data/LoanScheduleModelDownPaymentPeriod.java` | Down payment period |
+| `…/loanschedule/domain/ScheduledDateGenerator.java` | Interface: due date generation |
+| `…/loanschedule/domain/DefaultScheduledDateGenerator.java` | Default implementation (`@Component`) |
+| `…/loanschedule/domain/PaymentPeriodsInOneYearCalculator.java` | Interface: periods per year |
+| `…/loanschedule/domain/DefaultPaymentPeriodsInOneYearCalculator.java` | Default implementation |
+| `…/loanschedule/domain/AprCalculator.java` | Converts nominal rate to APR (`@Component`) |
+| `…/loanschedule/domain/PrincipalInterest.java` | Record: principal + interest pair for one period |
+| `…/loanschedule/domain/LoanScheduleType.java` | Enum: CUMULATIVE, PROGRESSIVE |
+| `…/loanschedule/domain/LoanScheduleProcessingType.java` | Enum: HORIZONTAL, VERTICAL |
+| `…/loanschedule/domain/FinanicalFunctions.java` | PMT / financial math utilities |
+| `…/loanschedule/domain/LoanScheduleParams.java` | Mutable working state during generation |
+| `…/loanschedule/domain/ScheduleCurrentPeriodParams.java` | Per-period state during generation loop |
+| `…/loanschedule/domain/LoanTermVariationParams.java` | Term variation inputs |
+| `…/loanschedule/domain/RecalculationDetail.java` | Holds a transaction for recalculation |
+| `…/loanschedule/domain/RecalculatedSchedule.java` | Result of a recalculation pass |
+| `…/loanschedule/domain/LoanRepaymentScheduleHistory.java` | JPA entity for `m_loan_repayment_schedule_history` |
+| `…/loanschedule/domain/LoanRepaymentScheduleModelData.java` | DTO for schedule model data |
+| `…/loanschedule/data/LoanScheduleDTO.java` | DTO: model + installments result |
+| `…/loanschedule/data/LoanScheduleData.java` | Read-side DTO for API responses |
+| `…/loanschedule/data/LoanSchedulePeriodData.java` | Single period for API response |
+| `…/loanschedule/data/LoanScheduleParams.java` | Internal state bag for generation |
+| `…/loanschedule/service/LoanScheduleCalculationPlatformService.java` | Service interface |
+| `…/loanschedule/service/LoanScheduleHistoryReadPlatformService.java` | Read past schedules |
+| `…/loanschedule/service/LoanScheduleHistoryWritePlatformService.java` | Write schedule history |
+| `…/loanschedule/service/LoanScheduleWritePlatformService.java` | Schedule write interface |
+| `…/api/LoanScheduleApiResource.java` | JAX-RS resource at `/v1/loans/{loanId}/schedule` |
+
+---
+
+## `LoanScheduleGenerator` Interface
+
+File: `…/loanschedule/domain/LoanScheduleGenerator.java`
+
+```java
+public interface LoanScheduleGenerator {
+
+    LoanScheduleModel generate(
+        MathContext mc,
+        LoanApplicationTerms loanApplicationTerms,
+        Set<LoanCharge> loanCharges,
+        HolidayDetailDTO holidayDetailDTO
+    );
+
+    LoanScheduleDTO rescheduleNextInstallments(
+        MathContext mc, LoanApplicationTerms loanApplicationTerms,
+        Loan loan, HolidayDetailDTO holidayDetailDTO,
+        LoanRepaymentScheduleTransactionProcessor processor,
+        LocalDate rescheduleFrom
+    );
+
+    LoanScheduleDTO rescheduleNextInstallments(
+        MathContext mc, LoanApplicationTerms loanApplicationTerms,
+        Loan loan, HolidayDetailDTO holidayDetailDTO,
+        LoanRepaymentScheduleTransactionProcessor processor,
+        LocalDate rescheduleFrom, LocalDate rescheduleTill
+    );
+
+    OutstandingAmountsDTO calculatePrepaymentAmount(
+        MonetaryCurrency currency, LocalDate onDate,
+        LoanApplicationTerms loanApplicationTerms,
+        MathContext mc, Loan loan,
+        HolidayDetailDTO holidayDetailDTO,
+        LoanRepaymentScheduleTransactionProcessor processor
+    );
+
+    Money getPeriodInterestTillDate(
+        @NotNull LoanRepaymentScheduleInstallment installment,
+        @NotNull LocalDate targetDate
+    );
+}
+```
+
+`generate()` is called at origination and whenever terms change. `rescheduleNextInstallments()` is called when a transaction falls before the end of the existing schedule, requiring forward-recalculation. `calculatePrepaymentAmount()` computes the full closure amount at a given date.
+
+---
+
+## `AbstractCumulativeLoanScheduleGenerator`
+
+File: `…/loanschedule/domain/AbstractCumulativeLoanScheduleGenerator.java`
+
+Annotated `@RequiredArgsConstructor`. Implements `LoanScheduleGenerator`. Delegates date generation and interest/principal splitting to subclasses via two abstract methods:
+
+```java
+protected abstract ScheduledDateGenerator getScheduledDateGenerator();
+protected abstract PaymentPeriodsInOneYearCalculator getPaymentPeriodsInOneYearCalculator();
+protected abstract PrincipalInterest calculatePrincipalInterestComponentsForPeriod(
+    PaymentPeriodsInOneYearCalculator calculator,
+    BigDecimal interestCalculationGraceOnRepaymentPeriodFraction,
+    Money totalCumulativePrincipal,
+    Money totalCumulativeInterest,
+    Money totalInterestDueForLoan,
+    Money cumulatingInterestPaymentDueToGrace,
+    Money outstandingBalance,
+    LoanApplicationTerms loanApplicationTerms,
+    int periodNumber,
+    MathContext mc,
+    TreeMap<LocalDate, Money> principalVariation,
+    Map<LocalDate, Money> compoundingMap,
+    LocalDate periodStartDate,
+    LocalDate periodEndDate,
+    Collection<LoanTermVariationsData> termVariations
+);
+```
+
+### `generate()` execution path
+
+1. `getScheduledDateGenerator().getLastRepaymentDate(loanApplicationTerms, holidayDetailDTO)` → `loanEndDate`.
+2. Apply any `LoanTermVariationsData` end-date overrides.
+3. Compute `chargesDueAtTimeOfDisbursement` from `loanCharges` set.
+4. Initialise `LoanScheduleParams` (tracks cumulative principal, interest, period number, outstanding balance).
+5. Emit one `LoanScheduleModelDisbursementPeriod` per disbursement.
+6. Optionally emit a `LoanScheduleModelDownPaymentPeriod` if `enableDownPayment` is true.
+7. Loop over repayment periods until `loanEndDate`:
+   - Call `getScheduledDateGenerator().generateNextRepaymentDate(...)` → `dueDate`.
+   - Call `calculatePrincipalInterestComponentsForPeriod(...)` → `PrincipalInterest`.
+   - Add charges due in this period.
+   - Create `LoanScheduleModelRepaymentPeriod` and append to `periods` list.
+8. Return `LoanScheduleModel.from(periods, ...)`.
+
+For **interest recalculation** scenarios, the method accepts an optional `loanScheduleParams` that carries `List<RecalculationDetail>` (previously posted transactions). When present, the loop replays actual payments against the prospective schedule, adjusting interest and principal splits for each future period.
+
+---
+
+## `CumulativeDecliningBalanceInterestLoanScheduleGenerator`
+
+File: `…/loanschedule/domain/CumulativeDecliningBalanceInterestLoanScheduleGenerator.java`
+
+`@Component`. Extends `AbstractCumulativeLoanScheduleGenerator`.
+
+```java
+@Override
+public ScheduledDateGenerator getScheduledDateGenerator() { return scheduledDateGenerator; }
+
+@Override
+public PaymentPeriodsInOneYearCalculator getPaymentPeriodsInOneYearCalculator() { return paymentPeriodsInOneYearCalculator; }
+```
+
+`calculatePrincipalInterestComponentsForPeriod()` delegates to `loanApplicationTerms.calculateTotalInterestForPeriod(...)` which computes interest on the **current outstanding balance** for the period. For `EQUAL_INSTALLMENTS` amortization, it calls `FinanicalFunctions.pmt(rate, nper, pv)` to compute the fixed EMI, then derives principal as `EMI - interest`. For `EQUAL_PRINCIPAL`, principal is fixed as `totalPrincipal / numberOfRepayments` and interest varies.
+
+---
+
+## `CumulativeFlatInterestLoanScheduleGenerator`
+
+File: `…/loanschedule/domain/CumulativeFlatInterestLoanScheduleGenerator.java`
+
+`@Component`. Extends `AbstractCumulativeLoanScheduleGenerator`.
+
+`calculatePrincipalInterestComponentsForPeriod()` calls:
+```java
+final PrincipalInterest result = loanApplicationTerms.calculateTotalInterestForPeriod(
+    calculator, graceOnFraction, periodNumber, mc, cumulatingInterestDueToGrace,
+    outstandingBalance, periodStartDate, periodEndDate
+);
+Money interestForThisInstallment = result.interest();
+
+Money principalForThisInstallment = loanApplicationTerms.calculateTotalPrincipalForPeriod(
+    calculator, outstandingBalance, periodNumber, mc, interestForThisInstallment
+);
+```
+
+Flat interest is calculated once on the full principal and divided equally, so `outstandingBalance` does not actually decrease the interest charge. The method then adjusts the last period to absorb any principal rounding residual.
+
+---
+
+## `LoanApplicationTerms`
+
+File: `…/loanschedule/domain/LoanApplicationTerms.java`
+
+`public final class LoanApplicationTerms` — not a JPA entity; a rich value object built by `LoanAssembler` or `ScheduleGeneratorDTO` before calling the schedule generator. All fields have `@Getter`; only some have `@Setter`.
+
+### Core schedule parameters
+
+| Field | Type | Description |
+|---|---|---|
+| `currency` | `CurrencyData` | Currency with precision |
+| `loanTermFrequency` | `Integer` | Total term length in units of `loanTermPeriodFrequencyType` |
+| `loanTermPeriodFrequencyType` | `PeriodFrequencyType` | DAYS, WEEKS, MONTHS, YEARS |
+| `numberOfRepayments` | `Integer` | Scheduled installment count |
+| `repaymentEvery` | `Integer` | Frequency multiplier |
+| `repaymentPeriodFrequencyType` | `PeriodFrequencyType` | DAYS, WEEKS, MONTHS, YEARS |
+| `fixedLength` | `Integer` | Fixed term length override |
+| `amortizationMethod` | `AmortizationMethod` | EQUAL_PRINCIPAL or EQUAL_INSTALLMENTS |
+| `interestMethod` | `InterestMethod` | FLAT or DECLINING_BALANCE |
+| `interestRatePerPeriod` | `BigDecimal` | Rate per period (private, accessed via method) |
+| `interestRatePeriodFrequencyType` | `PeriodFrequencyType` | Frequency of rate |
+| `annualNominalInterestRate` | `BigDecimal` | Annual rate |
+| `interestCalculationPeriodMethod` | `InterestCalculationPeriodMethod` | DAILY or SAME_AS_REPAYMENT_PERIOD |
+| `allowPartialPeriodInterestCalculation` | `boolean` | Allow fractional period interest |
+| `principal` | `Money` | (settable) Amount being scheduled |
+| `expectedDisbursementDate` | `LocalDate` | First disbursement |
+| `repaymentsStartingFromDate` | `LocalDate` | Override first repayment date |
+| `interestChargedFromDate` | `LocalDate` | Start date for interest accrual |
+
+### Grace periods
+
+| Field | Description |
+|---|---|
+| `principalGrace` | Number of periods with no principal payment |
+| `recurringMoratoriumOnPrincipalPeriods` | Repeating moratorium on principal |
+| `interestPaymentGrace` | Periods where interest is deferred (not waived) |
+| `interestChargingGrace` | Interest-free periods |
+
+### Multi-disburse and EMI overrides
+
+| Field | Description |
+|---|---|
+| `disbursementDatas` | List of `DisbursementData` for multi-tranche loans |
+| `multiDisburseLoan` | `true` if tranche loan |
+| `fixedEmiAmount` | Override EMI (settable) |
+| `fixedPrincipalAmount` | Override principal per period (settable) |
+| `currentPeriodFixedEmiAmount` | Per-period override |
+| `maxOutstandingBalance` | Maximum principal outstanding constraint |
+
+### Recalculation parameters
+
+| Field | Type | Description |
+|---|---|---|
+| `interestRecalculationEnabled` | `boolean` | Drive interest recalculation loop |
+| `rescheduleStrategyMethod` | `LoanRescheduleStrategyMethod` | REDUCE_EMI or REDUCE_NUMBER_OF_INSTALLMENTS etc. |
+| `interestRecalculationCompoundingMethod` | `InterestRecalculationCompoundingMethod` | NONE, FEE, INTEREST, FEE_AND_INTEREST |
+| `recalculationFrequencyType` | `RecalculationFrequencyType` | Frequency of rest period |
+
+---
+
+## `LoanScheduleModel`
+
+File: `…/loanschedule/domain/LoanScheduleModel.java`
+
+Immutable output. Created via static factory `LoanScheduleModel.from(...)`. Not a JPA entity — it lives in memory and is either converted to `LoanScheduleData` for API responses or materialized into `LoanRepaymentScheduleInstallment` rows by `LoanAssembler`.
+
+```java
+public final class LoanScheduleModel {
+    private final List<LoanScheduleModelPeriod> periods;
+    private final CurrencyData currency;
+    private final int loanTermInDays;
+    private final Money totalPrincipalDisbursed;
+    private final BigDecimal totalPrincipalExpected;
+    private final BigDecimal totalPrincipalPaid;
+    private final BigDecimal totalInterestCharged;
+    private final BigDecimal totalFeeChargesCharged;
+    private final BigDecimal totalPenaltyChargesCharged;
+    private final BigDecimal totalRepaymentExpected;
+    private final BigDecimal totalOutstanding;
+}
+```
+
+Additional factory overloads:
+- `LoanScheduleModel.withOverdueChargeUpdation(periods, model, newPenaltyTotal)` — rebuild with updated penalty totals after overdue charge application.
+- `LoanScheduleModel.withLoanScheduleModelPeriods(periods, model)` — rebuild with different period list, keeping all totals.
+
+---
+
+## `LoanScheduleModelPeriod` Interface
+
+File: `…/loanschedule/domain/LoanScheduleModelPeriod.java`
+
+```java
+public interface LoanScheduleModelPeriod {
+    LoanSchedulePeriodData toData();
+    boolean isRepaymentPeriod();
+    boolean isDownPaymentPeriod();
+    Integer periodNumber();
+    LocalDate periodFromDate();
+    LocalDate periodDueDate();
+    BigDecimal principalDue();
+    BigDecimal interestDue();
+    BigDecimal feeChargesDue();
+    BigDecimal penaltyChargesDue();
+    void addLoanCharges(BigDecimal feeCharge, BigDecimal penaltyCharge);
+    boolean isRecalculatedInterestComponent();
+    void addPrincipalAmount(Money principalDue);
+    void addInterestAmount(Money interestDue);
+    Set<InterestRecalculationAdditionalDetailData> getLoanCompoundingDetails();
+    void setEMIFixedSpecificToInstallmentTrue();
+    boolean isEMIFixedSpecificToInstallment();
+    BigDecimal rescheduleInterestPortion();
+    void setRescheduleInterestPortion(BigDecimal rescheduleInterestPortion);
+}
+```
+
+Concrete implementations:
+- `LoanScheduleModelRepaymentPeriod` — standard repayment installment.
+- `LoanScheduleModelDisbursementPeriod` — disbursement entry (no principal/interest due).
+- `LoanScheduleModelDownPaymentPeriod` (in `data/` package) — down payment immediately after disbursement.
+
+---
+
+## `ScheduledDateGenerator` Interface
+
+File: `…/loanschedule/domain/ScheduledDateGenerator.java`
+
+```java
+public interface ScheduledDateGenerator {
+
+    List<LoanScheduleModelRepaymentPeriod> generateRepaymentPeriods(
+        MathContext mc, LocalDate scheduledDueDate,
+        LoanApplicationTerms loanApplicationTerms,
+        HolidayDetailDTO holidayDetailDTO
+    );
+
+    LocalDate getLastRepaymentDate(
+        LoanApplicationTerms loanApplicationTerms,
+        HolidayDetailDTO holidayDetailDTO
+    );
+
+    LocalDate idealDisbursementDateBasedOnFirstRepaymentDate(
+        PeriodFrequencyType repaymentPeriodFrequencyType,
+        int repaidEvery, LocalDate firstRepaymentDate,
+        Calendar loanCalendar, HolidayDetailDTO holidayDetailDTO,
+        LoanApplicationTerms loanApplicationTerms
+    );
+
+    LocalDate generateNextRepaymentDate(
+        LocalDate lastRepaymentDate,
+        LoanApplicationTerms loanApplicationTerms,
+        boolean isFirstRepayment
+    );
+
+    LocalDate generateNextRepaymentDate(
+        LocalDate lastRepaymentDate,
+        LoanApplicationTerms loanApplicationTerms,
+        boolean isFirstRepayment,
+        Integer periodNumber
+    );
+
+    AdjustedDateDetailsDTO adjustRepaymentDate(
+        LocalDate dueRepaymentPeriodDate,
+        LoanApplicationTerms loanApplicationTerms,
+        HolidayDetailDTO holidayDetailDTO
+    );
+
+    LocalDate getRepaymentPeriodDate(
+        PeriodFrequencyType frequency, int repaidEvery, LocalDate startDate
+    );
+
+    Boolean isDateFallsInSchedule(
+        PeriodFrequencyType frequency, int repaidEvery,
+        LocalDate startDate, LocalDate date
+    );
+
+    LocalDate generateNextScheduleDateStartingFromDisburseDate(...);
+    LocalDate generateNextScheduleDateStartingFromDisburseDateOrRescheduleDate(...);
+}
+```
+
+`DefaultScheduledDateGenerator` (`@Component`) implements this interface. It handles holiday shifting (uses `HolidayDetailDTO`), calendar-based meeting schedules (`CalendarUtils`), and `RepaymentStartDateType` (DISBURSEMENT_DATE vs SUBMITTED_ON_DATE).
+
+---
+
+## `AprCalculator`
+
+File: `…/loanschedule/domain/AprCalculator.java`
+
+`@Component @RequiredArgsConstructor`. Converts a per-period nominal rate to an annual nominal rate:
+
+```java
+BigDecimal calculateFrom(
+    PeriodFrequencyType interestPeriodFrequencyType,
+    BigDecimal interestRatePerPeriod,
+    Integer numberOfRepayments,
+    Integer repaymentEvery,
+    PeriodFrequencyType repaymentPeriodFrequencyType,
+    DaysInYearType daysInYearType
+);
+```
+
+Multiplies by 365/360, 52, 12, or 1 depending on `interestPeriodFrequencyType`. For `WHOLE_TERM`, it first normalises to a per-period rate then annualises. Used by `LoanProductWritePlatformService` when saving `annualNominalInterestRate` on the product.
+
+---
+
+## `LoanScheduleCalculationPlatformService`
+
+File: `…/loanschedule/service/LoanScheduleCalculationPlatformService.java`
+
+```java
+public interface LoanScheduleCalculationPlatformService {
+    LoanScheduleModel calculateLoanSchedule(JsonQuery query, Boolean validateParams);
+    void updateFutureSchedule(LoanScheduleData loanScheduleData, Long loanId);
+    LoanScheduleData generateLoanScheduleForVariableInstallmentRequest(Long loanId, String json);
+}
+```
+
+`calculateLoanSchedule(JsonQuery, Boolean)` is the main entry point for the schedule preview API (`POST /v1/loans/calculateLoanSchedule`). It:
+1. Parses and validates the JSON query.
+2. Constructs `LoanApplicationTerms` from query parameters.
+3. Resolves the appropriate `LoanScheduleGenerator` via `LoanScheduleGeneratorFactory.create(scheduleType, interestMethod)`.
+4. Calls `generator.generate(mc, terms, charges, holidayDTO)`.
+5. Returns the `LoanScheduleModel`.
+
+---
+
+## `LoanScheduleGeneratorFactory`
+
+File: `…/loanschedule/domain/LoanScheduleGeneratorFactory.java`
+
+```java
+public interface LoanScheduleGeneratorFactory {
+    LoanScheduleGenerator create(LoanScheduleType loanScheduleType, InterestMethod interestMethod);
+}
+```
+
+The implementation (in `fineract-provider` or `fineract-progressive-loan` configuration) maps:
+- `CUMULATIVE + DECLINING_BALANCE` → `CumulativeDecliningBalanceInterestLoanScheduleGenerator`
+- `CUMULATIVE + FLAT` → `CumulativeFlatInterestLoanScheduleGenerator`
+- `PROGRESSIVE` (any interest method) → `ProgressiveLoanScheduleGenerator` (from `fineract-progressive-loan`)
+
+---
+
+## `LoanScheduleApiResource`
+
+File: `…/loanaccount/api/LoanScheduleApiResource.java`  
+Base path: `@Path("/v1/loans/{loanId}/schedule")`
+
+| HTTP | Query Param `command` | Description |
+|---|---|---|
+| `POST` | `calculateLoanSchedule` | Preview schedule without persisting |
+| `POST` | `addVariations` | Add term variations to the schedule |
+| `POST` | `deleteVariations` | Remove term variations |
+
+Delegates to `LoanScheduleCalculationPlatformService.calculateLoanSchedule()` for the preview command, and to `PortfolioCommandSourceWritePlatformService` for the variation commands.
+
+---
+
+## Full Schedule Generation Flow
+
+```mermaid
+sequenceDiagram
+    participant API as LoanScheduleApiResource
+    participant SVC as LoanScheduleCalculationPlatformService
+    participant FAC as LoanScheduleGeneratorFactory
+    participant GEN as AbstractCumulativeLoanScheduleGenerator
+    participant DDG as DefaultScheduledDateGenerator
+    participant TERMS as LoanApplicationTerms
+
+    API->>SVC: calculateLoanSchedule(JsonQuery, true)
+    SVC->>TERMS: build from JSON (principal, rate, repayments, ...)
+    SVC->>FAC: create(CUMULATIVE, DECLINING_BALANCE)
+    FAC-->>SVC: CumulativeDecliningBalanceInterestLoanScheduleGenerator
+    SVC->>GEN: generate(mc, terms, charges, holidayDTO)
+    GEN->>DDG: getLastRepaymentDate(terms, holidayDTO)
+    DDG-->>GEN: loanEndDate
+    GEN->>GEN: emitDisbursementPeriod()
+    loop for each repayment period
+        GEN->>DDG: generateNextRepaymentDate(lastDate, terms, isFirst)
+        DDG-->>GEN: dueDate (holiday-adjusted)
+        GEN->>GEN: calculatePrincipalInterestComponentsForPeriod(...)
+        GEN->>GEN: addChargesForPeriod(loanCharges, dueDate)
+        GEN->>GEN: append LoanScheduleModelRepaymentPeriod
+    end
+    GEN-->>SVC: LoanScheduleModel
+    SVC-->>API: LoanScheduleModel
+```
+
+---
+
+## How Progressive Loans Differ
+
+For `LoanScheduleType.PROGRESSIVE` products:
+- `LoanScheduleGeneratorFactory.create(PROGRESSIVE, ...)` returns a generator from `fineract-progressive-loan` — `ProgressiveLoanScheduleGenerator`.
+- The `AdvancedPaymentScheduleTransactionProcessor` (file: `fineract-progressive-loan/…/impl/AdvancedPaymentScheduleTransactionProcessor.java`) replaces the cumulative processor entirely.
+- `LoanScheduleProcessingType.HORIZONTAL` vs `VERTICAL` controls the order in which the advanced processor applies transactions across installments.
+- Interest is computed per-installment using an actuarial model rather than the cumulative approach; this requires `interestRecognitionOnDisbursementDate` and exact day counting.
+- Re-age (`REAGE`) and re-amortize (`REAMORTIZE`) transactions are exclusive to progressive loans and modify the installment list directly.
+
+See the transaction processors page for details on `AdvancedPaymentScheduleTransactionProcessor`.
+
+---
+
+## Connections
+
+- `LoanApplicationTerms` is constructed by `LoanAssembler.assembleFrom(JsonCommand)` (for new loans) and by `LoanScheduleGeneratorService.buildLoanApplicationTerms(Loan, ScheduleGeneratorDTO)` (for existing loans during recalculation).
+- `LoanScheduleModel` is materialized into `LoanRepaymentScheduleInstallment` rows by the `Loan.generateRepaymentScheduleInstallments()` method, which iterates `model.getPeriods()`.
+- `LoanScheduleHistoryWritePlatformService` archives the old `m_loan_repayment_schedule` rows into `m_loan_repayment_schedule_history` before rescheduling.
+- `LoanScheduleCalculationPlatformService.updateFutureSchedule()` is called after every transaction to update the `LoanScheduleData` cache for the UI.
+
+---
+
+## Gotchas & Invariants
+
+- **`MathContext` threading**: Every `generate()` call receives a `MathContext mc` (typically `MathContext.DECIMAL64`). All `Money.of()` and `BigDecimal` arithmetic inside the generator must use this context. Mixing `DECIMAL32` and `DECIMAL64` produces rounding inconsistencies.
+- **Grace period interaction**: `principalGrace` and `interestChargingGrace` are applied only in `calculatePrincipalInterestComponentsForPeriod()`. If you modify grace logic, test with `recurringMoratoriumOnPrincipalPeriods` as well — it re-applies principal grace on every nth period.
+- **`multiDisburseLoan` and partial updates**: When `loanScheduleParams.isPartialUpdate() = true`, the generator resumes mid-schedule. The `scheduleParams.getOutstandingBalance()` is the balance at `rescheduleFrom`, not the original principal. Resetting it to the original will produce a wrong schedule.
+- **Holiday shifting**: `DefaultScheduledDateGenerator.adjustRepaymentDate()` can push a due date forward or backward. If the adjusted date falls in the next period window, installment count may not match `numberOfRepayments`. The generator compensates by extending the last period.
+- **`WHOLE_TERM` interest period frequency**: `AprCalculator` treats `WHOLE_TERM` as flat interest on the whole term divided by the number of periods. Avoid mixing this with `interestRecalculationEnabled = true` — recalculation is undefined for `WHOLE_TERM` interest.
+- **`LoanScheduleHistoryReadPlatformService`**: Returns schedule snapshots at each reschedule event. Do not confuse with `LoanRepaymentScheduleInstallment` which represents the *current* schedule.

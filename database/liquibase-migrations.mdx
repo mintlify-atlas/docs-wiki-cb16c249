@@ -1,0 +1,275 @@
+---
+title: "Liquibase Migrations: Changelog Tracks and Structure"
+sidebarTitle: "Liquibase Migrations"
+description: "Deep reference for Fineract's two Liquibase changelog tracks, all tenant-store changesets (0001-0012), 236 tenant changesets, custom modules, and runtime trigger points."
+---
+
+Fineract uses Liquibase 4.x for all database schema management. Every schema change — from initial table creation to incremental column additions — is expressed as a versioned XML changeset file. There are two independent changelog tracks: one for the **tenant-store database** (`fineract_tenants`) that holds the tenant registry, and one for each **tenant application database** (e.g. `fineract_default`) that holds the actual financial data. Both tracks are orchestrated by a single master file that is read at Spring Boot startup.
+
+## Master Changelog
+
+**File:** `fineract-provider/src/main/resources/db/changelog/db.changelog-master.xml`
+
+This is the root Liquibase entry point. `application.properties` sets `spring.liquibase.changeLog=classpath:/db/changelog/db.changelog-master.xml`. The master file declares two Liquibase property aliases used across child changesets:
+
+```xml
+<property name="uuid" value="uuid()"           context="mysql"/>
+<property name="uuid" value="uuid_generate_v4()" context="postgresql"/>
+<property name="current_date" value="CURDATE()"   context="mysql"/>
+<property name="current_date" value="CURRENT_DATE" context="postgresql"/>
+```
+
+The master changelog uses Liquibase **contexts** to activate or skip entire sub-changelogs depending on which database is being migrated and whether this is a first-time ("initial switch") migration from Flyway. The full include order is:
+
+| Include order | File (relative to master) | Context expression |
+|---|---|---|
+| 1 | `tenant-store/initial-switch-changelog-tenant-store.xml` | `tenant_store_db AND initial_switch` |
+| 2 | `tenant-store/changelog-tenant-store.xml` | `tenant_store_db AND !initial_switch` |
+| 3 | `tenant/initial-switch-changelog-tenant.xml` | `tenant_db AND initial_switch` |
+| 4 | `tenant/changelog-tenant.xml` | `tenant_db AND !initial_switch` |
+| 5 | `db/changelog/tenant/module/loan/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 6 | `db/changelog/tenant/module/investor/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 7 | `db/changelog/tenant/module/savings/parts/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 8 | `db/custom-changelog` (includeAll) | `tenant_db AND !initial_switch AND custom_changelog` |
+| 9 | `db/changelog/tenant/module/progressiveloan/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 10 | `db/changelog/tenant/module/loanorigination/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 11 | `db/changelog/tenant/module/command/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 12 | `db/changelog/tenant/module/workingcapitalloan/module-changelog-master.xml` | `tenant_db AND !initial_switch` |
+| 13 | `tenant/final-changelog-tenant.xml` | `tenant_db AND !initial_switch` |
+
+The `includeAll` on line 8 loads every file under the classpath path `db/custom-changelog` — this is the extension point for custom modules.
+
+## Context Constants
+
+The Liquibase context strings used in `TenantDatabaseUpgradeService` are defined as Java constants:
+
+| Constant | Value |
+|---|---|
+| `TenantDatabaseUpgradeService.TENANT_STORE_DB_CONTEXT` | `"tenant_store_db"` |
+| `TenantDatabaseUpgradeService.TENANT_DB_CONTEXT` | `"tenant_db"` |
+| `TenantDatabaseUpgradeService.INITIAL_SWITCH_CONTEXT` | `"initial_switch"` |
+| `TenantDatabaseUpgradeService.CUSTOM_CHANGELOG_CONTEXT` | `"custom_changelog"` |
+
+## Tenant-Store Changelog Track
+
+**Root file:** `fineract-provider/src/main/resources/db/changelog/tenant-store/changelog-tenant-store.xml`
+
+This changelog is applied against the `fineract_tenants` database (the tenant registry DB), using the `tenant_store_db` Liquibase context. It manages the `tenants`, `tenant_server_connections`, `timezones`, and `m_tenant_oidc_config` tables.
+
+### Initial Switch File
+
+**File:** `fineract-provider/src/main/resources/db/changelog/tenant-store/initial-switch-changelog-tenant-store.xml`
+
+Used only during the first Liquibase migration on a database previously managed by Flyway (Fineract ≤ 1.6). It includes only `parts/0001_initial_schema.xml` and `parts/0002_initial_data.xml` with the `initial_switch` context, meaning Liquibase will call `changeLogSync()` on these entries rather than executing them — their SQL already exists from Flyway.
+
+### Tenant-Store Changesets (Exhaustive)
+
+All changeset files live in `fineract-provider/src/main/resources/db/changelog/tenant-store/parts/`:
+
+| File | Changeset ID(s) | What it does |
+|---|---|---|
+| `0001_initial_schema.xml` | `1`, `2`, `3` | Creates `tenant_server_connections` (JDBC pool params), `tenants` (registry), `timezones` tables. The `tenant_server_connections.id` is the FK used by `tenants.oltp_Id` and `tenants.report_Id`. |
+| `0002_initial_data.xml` | `1`, `2`, `3` | Inserts the default `tenant_server_connections` row (id=1) using Liquibase properties `${fineract.tenant.host}`, `${fineract.tenant.schema-name}`, `${fineract.tenant.port}`, etc. Inserts the default tenant row using `${fineract.tenant.identifier}` and `${fineract.tenant.description}`. Inserts timezone seed data. |
+| `0003_reset_postgresql_sequences.xml` | `1-postgresql` | **PostgreSQL only** (`context="postgresql"`). Resets `tenant_server_connections_id_seq`, `tenants_id_seq`, and `timezones_id_seq` to `MAX(id)+1` after the data insert in 0002, preventing sequence conflicts. |
+| `0004_readonly_database_connection.xml` | `add-readonly-database-connection-properties` | Adds five read-only connection columns to `tenant_server_connections`: `readonly_schema_server`, `readonly_schema_name`, `readonly_schema_server_port`, `readonly_schema_username`, `readonly_schema_password`. |
+| `0005_jdbc_connection_string.xml` | `1` | Adds `schema_connection_parameters` (`TEXT`) to `tenant_server_connections` for storing JDBC query-string parameters (e.g. `serverTimezone=UTC`). Also performs a data UPDATE to ensure existing rows carry `serverTimezone=UTC&useLegacyDatetimeCode=false` in their connection parameters. |
+| `0006_drop_retry_parameter_columns.xml` | `1` | Drops `deadlock_max_retries` and `deadlock_max_retry_interval` columns from `tenant_server_connections`. |
+| `0007_encrypt_existing_tenant_passwords.xml` | `1` | Modifies `schema_password` column from `VARCHAR(100)` to `VARCHAR(255)`. Adds `master_password_hash VARCHAR(255)` to `tenant_server_connections`. |
+| `0007_x_extend_tenant_ro_passwords.xml` | `1` | Extends `readonly_schema_password` from its original type to `VARCHAR(255)` to accommodate encrypted password values. |
+| `0008_encrypt_existing_ro_tenant_passwords.xml` | `1` | Runs the `TenantReadOnlyPasswordEncryptionTask` Liquibase `CustomTaskChange` to AES-encrypt existing plaintext read-only passwords in `tenant_server_connections`. |
+| `0009_set_and_encrypt_ro_if_not_exists.xml` | `1` | Uses a `<preConditions onFail="CONTINUE">` check: if `id=1` has null `readonly_schema_*` fields, copies the primary connection details into the read-only columns and encrypts them. Ensures the RO connection is always populated. |
+| `0010_set_datetime_precision.xml` | `1` | Modifies `tenants.created_date` and `tenants.lastmodified_date` to `DATETIME(6)` (6-digit microsecond precision). |
+| `0011_standardize_character_set_and_collation.xml` | `1` | **MySQL/MariaDB only** (`dbms="mysql,mariadb"`). Executes `ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci` on the tenant-store database. |
+| `0012_m_tenant_oidc_config.xml` | `1` | Creates the `m_tenant_oidc_config` table for per-tenant OpenID Connect configuration: `tenant_id`, `provider_type` (`KEYCLOAK\|GOOGLE\|AZURE\|OKTA\|AUTH0\|GENERIC`), `issuer_uri` (used as JWT `iss` resolution key), `client_id`, `client_secret` (AES-256-GCM encrypted), `jwks_uri`, `username_claim`, `scopes`, `post_logout_redirect_uri`, `enabled`, `created_at DATETIME(6)`. |
+
+### Upgrades Directory
+
+**Directory:** `fineract-provider/src/main/resources/db/changelog/tenant-store/upgrades/`
+
+Contains `0000_upgrade_to_1.6.xml`. This file holds the Flyway-era changeset `5` that adds `schema_connection_parameters TEXT` to `tenant_server_connections` — it is replayed via `changeLogSync` when upgrading from a Flyway-managed Fineract 1.6 installation to the Liquibase-managed schema.
+
+## Tenant Changelog Track
+
+**Root file:** `fineract-provider/src/main/resources/db/changelog/tenant/changelog-tenant.xml`
+
+This changelog is applied once per tenant application database (e.g. `fineract_default`), using the `tenant_db` context. It references 234 individual part files in sequence (0003 through 0236 — 0001 and 0002 are handled by the initial-switch path).
+
+### Initial Switch File
+
+**File:** `fineract-provider/src/main/resources/db/changelog/tenant/initial-switch-changelog-tenant.xml`
+
+Mirrors the tenant-store pattern: includes only `parts/0001_initial_schema.xml` and `parts/0002_initial_data.xml` with the `initial_switch` context. On first Liquibase migration from a Flyway-managed database, `TenantDatabaseUpgradeService.applyInitialLiquibase()` calls `changeLogSync()` on these two entries so Liquibase marks them as applied without re-running the DDL.
+
+### Final Changelog File
+
+**File:** `fineract-provider/src/main/resources/db/changelog/tenant/final-changelog-tenant.xml`
+
+Executed after all module changelogs. Contains only one include: `parts/0146_add_final_constraints.xml`. This ordering ensures that all module tables exist before cross-module foreign key constraints are added.
+
+### Tenant Changeset Numbering
+
+The `parts/` directory under `fineract-provider/src/main/resources/db/changelog/tenant/parts/` contains **236 numbered files** (0001 through 0236). Each file name follows the pattern `NNNN_description.xml`. The `changelog-tenant.xml` root includes files starting from `0003` (since 0001 and 0002 belong to the initial-switch path). Selected changesets by domain:
+
+| Range | Domain / Theme |
+|---|---|
+| 0001–0002 | Initial schema (220 tables) and seed data — initial-switch only |
+| 0003 | PostgreSQL-specific initial data (sequences, enum casts) |
+| 0004 | CamelCase column renaming migration |
+| 0005–0010 | Savings transaction reversals, loan product flags, loan charge `external_id` |
+| 0011–0014 | Credit balance refund permissions, remove Kafka topics, remove unused batch jobs |
+| 0015–0018 | Business date table, reference number unique constraint, report SQL fixes, Pentaho reports |
+| 0019–0026 | Loan transaction refactoring, Spring Batch DB structure, audit columns on multiple tables |
+| 0029–0040 | Delinquency buckets, COB job data, loan account locks, external event infrastructure |
+| 0043–0053 | External events table, schema info, category info, COB purge jobs |
+| 0059–0075 | Spring Batch loan ID list, idempotency keys, fraud flag, command result/status columns |
+| 0079–0086 | Charge-off details, COB bulk event config, aggregate root IDs for external events |
+| 0100–0109 | Progressive repayment strategy, COB account lock precondition, Spring Batch 5 upgrade |
+| 0109 | Spring Batch 5 schema upgrade — renames `BATCH_JOB_EXECUTION_PARAMS` columns |
+| 0114–0117 | COB performance indexes, `DATETIME` precision fix |
+| 0119–0123 | Down-payment product configuration, repayment schedule `is_down_payment` flag |
+| 0126 | Installment-level delinquency on loan products |
+| 0136 | `m_loan_reaging_parameters` table for loan re-aging |
+| 0145 | Job `short_name` column |
+| 0146 | Final constraints (FK) — referenced by `final-changelog-tenant.xml` |
+| 0158 | `acc_gl_journal_entry_annual_summary` table for year-end aggregation |
+| 0170 | Custom `days_in_year` strategy on loan products |
+| 0171–0181 | Capitalized income: balance tables, transaction types, amortization, adjustment types |
+| 0185–0197 | Buy-down fee: loan product field, balance table, amortization, deleted/closed flags |
+| 0192 | `m_loan_approved_amount_history` table |
+| 0200–0201 | Journal entry aggregation tables and job |
+| 0218 | Character set and collation standardization (mirrors tenant-store 0011) |
+| 0219 | Remove self-service feature tables |
+| 0230 | Forgot-password token support |
+| 0232–0233 | Repayment start date column and backfill |
+| 0236 | Transaction summary report fix for capitalized income amortization duplicates |
+
+### Upgrades Directory
+
+**Directory:** `fineract-provider/src/main/resources/db/changelog/tenant/upgrades/`
+
+Contains two files:
+- `0000_upgrade_to_1.5.xml` — Flyway V362 changeset adding `reschedule_interest_portion` to `m_loan_repayment_schedule`.
+- `0000_upgrade_to_1.6.xml` — Flyway V366 changeset trimming leading/trailing spaces in `stretchy_report.report_name`.
+
+These are applied via `changeLogSync` for databases upgrading from Flyway-managed Fineract 1.5 or 1.6 that need these changesets marked as already run.
+
+## Module Changelogs
+
+Each Fineract sub-module owns its own changelog master. These are included by `db.changelog-master.xml` after `changelog-tenant.xml`. Module changelog masters live at:
+
+| Module | Master file |
+|---|---|
+| Loan | `fineract-loan/src/main/resources/db/changelog/tenant/module/loan/module-changelog-master.xml` |
+| Investor / Asset Externalization | `fineract-investor/src/main/resources/db/changelog/tenant/module/investor/module-changelog-master.xml` |
+| Savings | `fineract-savings/src/main/resources/db/changelog/tenant/module/savings/parts/module-changelog-master.xml` |
+| Progressive Loan | `fineract-progressive-loan/src/main/resources/db/changelog/tenant/module/progressiveloan/module-changelog-master.xml` |
+| Loan Origination | `fineract-loan-origination/src/main/resources/db/changelog/tenant/module/loanorigination/module-changelog-master.xml` |
+| Command JDBC | `fineract-command-jdbc/src/main/resources/db/changelog/tenant/module/command/module-changelog-master.xml` |
+| Working Capital Loan | `fineract-working-capital-loan/src/main/resources/db/changelog/tenant/module/workingcapitalloan/module-changelog-master.xml` |
+
+The comment in `db.changelog-master.xml` reads: _"Add new module to the end of this modules list (to keep the existing auto-increment identifiers)"_ — this ordering constraint matters for `r_enum_value` and permission table inserts that rely on auto-increment IDs.
+
+## Custom Module Changelogs
+
+The `<includeAll path="db/custom-changelog" errorIfMissingOrEmpty="false" context="tenant_db AND !initial_switch AND custom_changelog"/>` entry loads every XML file found anywhere on the classpath under the path `db/custom-changelog`. Custom modules place their files at:
+
+```
+custom/acme/<domain>/<module>/src/main/resources/db/custom-changelog/
+```
+
+Example files present in the repository:
+- `custom/acme/event/externalevent/src/main/resources/db/custom-changelog/0001_acme_external_event_configuration.xml`
+- `custom/acme/loan/cob/src/main/resources/db/custom-changelog/0001_acme_loan_cob.xml`
+- `custom/acme/loan/job/src/main/resources/db/custom-changelog/0001_acme_loan_job.xml`
+- `custom/acme/note/starter/src/main/resources/db/custom-changelog/0001_acme_note_initial.xml`
+
+The `custom_changelog` Liquibase context must be active for these to run — `TenantDatabaseUpgradeService` passes it explicitly when calling `liquibaseFactory.create(...)`.
+
+## How Liquibase Is Triggered at Runtime
+
+### Spring Boot auto-configuration
+
+`application.properties` contains:
+
+```properties
+spring.liquibase.enabled=${FINERACT_LIQUIBASE_ENABLED:true}
+spring.liquibase.changeLog=classpath:/db/changelog/db.changelog-master.xml
+```
+
+Setting `FINERACT_LIQUIBASE_ENABLED=false` disables the Spring Boot Liquibase auto-configuration entirely. This is distinct from the per-tenant migration in `TenantDatabaseUpgradeService` — turning off the Spring Boot Liquibase bean only affects the tenant-store migration; the per-tenant upgrade logic is driven separately by `TenantDatabaseUpgradeService.afterPropertiesSet()`.
+
+### Per-tenant migration via `TenantDatabaseUpgradeService`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.migration.TenantDatabaseUpgradeService` in `fineract-provider`
+
+This `InitializingBean` runs on startup. It queries all tenant records from `fineract_tenants.tenants`, then for each tenant with `auto_update=1` in `tenant_server_connections`:
+1. Creates a `HikariDataSource` for the tenant via `TenantDataSourceFactory`.
+2. Checks `TenantDatabaseStateVerifier.isFirstLiquibaseMigration()`.
+3. If first migration and a Flyway `schema_version` table exists (upgrade path), calls `changeLogSync` via `ExtendedSpringLiquibase.changeLogSync()` to mark pre-existing Flyway changesets as applied.
+4. Runs `SpringLiquibase.afterPropertiesSet()` to execute any pending changesets.
+
+`TenantDatabaseUpgradeService` creates a `ThreadPoolTaskExecutor` for parallel tenant upgrades; pool sizes are configured via `fineract.task-executor.tenant-upgrade-task-executor-core-pool-size` (default `1`, intentionally single-threaded due to a Liquibase thread-safety issue tracked at https://github.com/liquibase/liquibase/pull/7227).
+
+### `ExtendedSpringLiquibase`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.migration.ExtendedSpringLiquibase`
+
+Extends Spring's `SpringLiquibase` with one additional method: `changeLogSync()`, which calls `liquibase.changeLogSync(getContexts())`. This is used exclusively during the Flyway→Liquibase upgrade path.
+
+## The `liquibase-only` Spring Profile
+
+**Profile constant:** `FineractProfiles.LIQUIBASE_ONLY = "liquibase-only"` (in `org.apache.fineract.infrastructure.core.boot.FineractProfiles`)
+
+When the application starts with `-Dspring.profiles.active=liquibase-only`, the `FineractLiquibaseOnlyApplicationCondition` activates `FineractLiquibaseOnlyApplicationConfiguration` instead of the full application context.
+
+**Class:** `org.apache.fineract.infrastructure.core.boot.FineractLiquibaseOnlyApplicationConfiguration`
+
+This configuration:
+- Is annotated `@Conditional(FineractLiquibaseOnlyApplicationCondition.class)`.
+- Imports only `HikariCpConfig`, `JdbcConfig`, and component scans `org.apache.fineract.infrastructure.core.service.migration`, `...service.database`, and `...service.tenant`.
+- Logs `"Fineract is running in Liquibase only mode"` via `afterPropertiesSet()`.
+- Does **not** start the REST API, security layer, or Spring Batch infrastructure.
+
+The `JdbcConfig` bean in `fineract-provider` is annotated `@Profile("!liquibase-only")`, so the full JDBC wiring is skipped in this mode. `TenantDatabaseUpgradeService` also checks `!activeProfiles.contains(FineractProfiles.LIQUIBASE_ONLY)` to short-circuit in this mode.
+
+Use case: run database migrations in a CI pipeline or Kubernetes init-container before starting the main application pod.
+
+## First-Time Install
+
+**File:** `fineract-db/mifospltaform-tenants-first-time-install.sql`
+
+A legacy MySQL dump of the `fineract_tenants` database (the tenant-store DB) created before Liquibase was adopted. Contains the `schema_version` Flyway table with two records (V1 and V2), plus `tenants`, `tenant_server_connections`, and `timezones` data. This file should only be used when setting up a development environment that does not use Docker Compose (which auto-runs Liquibase). In production, Liquibase handles first-time install automatically.
+
+## How to Add a New Changeset
+
+### Tenant-store changeset
+
+1. Create `fineract-provider/src/main/resources/db/changelog/tenant-store/parts/NNNN_your_description.xml` where `NNNN` is the next number (currently `0013`).
+2. Use `context="tenant_store_db"` on every `<changeSet>`.
+3. Add `<include file="parts/NNNN_your_description.xml" relativeToChangelogFile="true"/>` to `tenant-store/changelog-tenant-store.xml`.
+
+### Tenant application changeset
+
+1. Create `fineract-provider/src/main/resources/db/changelog/tenant/parts/NNNN_your_description.xml` (currently at `0237`).
+2. No context required on the changeset — the parent changelog already gates it with `tenant_db`.
+3. Add the `<include>` line to `tenant/changelog-tenant.xml` in order.
+
+### Module changeset
+
+Add a new file to the module's `db/changelog/tenant/module/<module>/` directory and reference it from that module's `module-changelog-master.xml`. The module changelog is included after all core parts.
+
+### XML skeleton
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                     http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.1.xsd">
+    <changeSet author="fineract" id="1">
+        <!-- your DDL/DML here -->
+    </changeSet>
+</databaseChangeLog>
+```
+
+Use `<preConditions onFail="MARK_RAN">` if a change must be idempotent across databases that may already have the column/index (common in upgrade scenarios).

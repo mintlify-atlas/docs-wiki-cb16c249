@@ -1,0 +1,340 @@
+---
+title: "Journal Entries: Entity, API, Write Path & Mappings"
+sidebarTitle: "Journal Entries"
+description: "Exhaustive reference for JournalEntry entity, acc_gl_journal_entry table, JournalEntryType, all API endpoints, write/read services, running balance, and product-to-GL account mappings in Apache Fineract."
+---
+
+Journal entries are the atomic unit of double-entry bookkeeping in Fineract. Every loan disbursement, repayment, savings deposit, provisioning event, and manual teller operation ultimately produces one or more `JournalEntry` rows in `acc_gl_journal_entry`. This page covers the full lifecycle from entity definition through automated creation by loan/savings processors, manual reversal, running balance maintenance, and the product-to-GL account mapping layer that drives automated posting.
+
+---
+
+## Responsibility
+
+The `fineract-accounting` module owns the domain entity, read service interface, and product-to-GL mapping infrastructure. The `fineract-provider` module contains the write service implementation, accounting processors for each product type, the running balance update service, and the JAX-RS API resource.
+
+---
+
+## File Inventory
+
+| File | Module | Purpose |
+|---|---|---|
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/domain/JournalEntry.java` | fineract-accounting | JPA entity; `acc_gl_journal_entry` table |
+| `fineract-core/src/main/java/org/apache/fineract/accounting/journalentry/domain/JournalEntryType.java` | fineract-core | Enum: CREDIT(1) / DEBIT(2) |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/api/JournalEntriesApiResource.java` | fineract-provider | JAX-RS resource `/v1/journalentries` |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryReadPlatformService.java` | fineract-accounting | Read service interface |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryReadPlatformServiceImpl.java` | fineract-provider | JDBC read implementation |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryWritePlatformService.java` | fineract-provider | Write service interface |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryWritePlatformServiceJpaRepositoryImpl.java` | fineract-provider | JPA/JDBC write implementation |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryRunningBalanceUpdateService.java` | fineract-accounting | Running balance update service interface |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryRunningBalanceUpdateServiceImpl.java` | fineract-provider | Running balance implementation |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/jobs/accountrunningbalanceupdate/AccountRunningBalanceUpdateTasklet.java` | fineract-provider | Batch job tasklet for balance recalc |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/domain/ProductToGLAccountMapping.java` | fineract-accounting | `acc_product_mapping` entity |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ProductToGLAccountMappingHelper.java` | fineract-accounting | Core helper for persisting mappings |
+| `fineract-loan/src/main/java/org/apache/fineract/accounting/productaccountmapping/service/LoanProductToGLAccountMappingHelper.java` | fineract-loan | Loan-specific mapping helper |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/SavingsProductToGLAccountMappingHelper.java` | fineract-accounting | Savings-specific mapping helper |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ShareProductToGLAccountMappingHelper.java` | fineract-accounting | Share-specific mapping helper |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ProductToGLAccountMappingReadPlatformService.java` | fineract-accounting | Read mappings interface |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ProductToGLAccountMappingWritePlatformService.java` | fineract-accounting | Write mappings interface |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/productaccountmapping/service/ProductToGLAccountMappingWritePlatformServiceImpl.java` | fineract-provider | Write mappings implementation |
+| `fineract-accounting/src/main/java/org/apache/fineract/infrastructure/event/business/domain/journalentry/JournalEntryBusinessEvent.java` | fineract-accounting | Abstract base for journal entry events |
+| `fineract-loan/src/main/java/org/apache/fineract/infrastructure/event/business/domain/journalentry/LoanJournalEntryCreatedBusinessEvent.java` | fineract-loan | Concrete event fired when a loan journal entry is created |
+
+---
+
+## `JournalEntry` Entity
+
+**Table:** `acc_gl_journal_entry`  
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/domain/JournalEntry.java`  
+**Extends:** `AbstractAuditableWithUTCDateTimeCustom<Long>` (provides `created_date`, `created_by`, etc.)
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `id` | (inherited) | `Long` | PK |
+| `office_id` | `office` | `Office` (FK) | Not nullable |
+| `payment_details_id` | `paymentDetail` | `PaymentDetail` (FK) | Optional; from `m_payment_detail` |
+| `account_id` | `glAccount` | `GLAccount` (FK) | Not nullable |
+| `currency_code` | `currencyCode` | `String(3)` | ISO 4217; not nullable |
+| `reversal_id` | `reversalJournalEntry` | `JournalEntry` (FK) | Self-referential; points to the reversal row |
+| `transaction_id` | `transactionId` | `String(50)` | Groups debits & credits for a single transaction; not nullable |
+| `loan_transaction_id` | `loanTransactionId` | `Long` | FK to `m_loan_transaction.id`; nullable |
+| `savings_transaction_id` | `savingsTransactionId` | `Long` | FK to `m_savings_account_transaction.id`; nullable |
+| `client_transaction_id` | `clientTransactionId` | `Long` | FK to `m_client_transaction.id`; nullable |
+| `share_transaction_id` | `shareTransactionId` | `Long` | FK to `m_share_account_transactions.id`; nullable |
+| `reversed` | `reversed` | `boolean` | `true` after a reversal is applied |
+| `manual_entry` | `manualEntry` | `boolean` | `true` for user-initiated entries via the API |
+| `entry_date` | `transactionDate` | `LocalDate` | Effective date of the entry |
+| `type_enum` | `type` | `Integer` | 1=CREDIT, 2=DEBIT (see `JournalEntryType`) |
+| `amount` | `amount` | `BigDecimal(19,6)` | Absolute amount |
+| `description` | `description` | `String(500)` | Optional free-text |
+| `entity_type_enum` | `entityType` | `Integer` | Maps to `PortfolioProductType.value` |
+| `entity_id` | `entityId` | `Long` | The owning entity (loan ID, savings account ID, etc.) |
+| `ref_num` | `referenceNumber` | `String` | Optional external reference |
+| `submitted_on_date` | `submittedOnDate` | `LocalDate` | Business date when the entry was submitted (from `DateUtils.getBusinessLocalDate()`) |
+
+### Factory Method
+
+```java
+JournalEntry.createNew(office, paymentDetail, glAccount, currencyCode,
+    transactionId, manualEntry, transactionDate,
+    journalEntryType,   // JournalEntryType enum
+    amount, description,
+    entityType, entityId, referenceNumber,
+    loanTransaction, savingsTransaction,
+    clientTransaction, shareTransactionId)
+```
+
+### `JournalEntryType` Enum
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/accounting/journalentry/domain/JournalEntryType.java`
+
+| Constant | `value` | Code |
+|---|---|---|
+| `CREDIT` | 1 | `journalEntryType.credit` |
+| `DEBIT` | 2 | `journalEntrytType.debit` |
+
+Key helpers: `isDebitType()`, `isCreditType()`, `fromInt(Integer)`.
+
+---
+
+## `JournalEntriesApiResource` — `/v1/journalentries`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/api/JournalEntriesApiResource.java`
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/v1/journalentries` | Paginated list. Query params: `officeId`, `glAccountId`, `manualEntriesOnly`, `fromDate`, `toDate`, `submittedOnDateFrom`, `submittedOnDateTo`, `transactionId`, `entityType`, `offset`, `limit`, `orderBy`, `sortOrder`, `locale`, `dateFormat`, `loanId`, `savingsId`, `runningBalance`, `transactionDetails`. |
+| `GET` | `/v1/journalentries/{journalEntryId}` | Single entry. Optional: `runningBalance=true`, `transactionDetails=true`. |
+| `POST` | `/v1/journalentries` | Creates a balanced journal entry. Without `?command=`: creates manual entry (must balance). `?command=updateRunningBalance`: triggers `UpdateRunningBalanceCommandHandler`. `?command=defineOpeningBalance`: sets office opening balances. |
+| `POST` | `/v1/journalentries/{transactionId}` | With `?command=reverse`: reverses all entries sharing `transactionId`. |
+| `GET` | `/v1/journalentries/provisioning` | Returns journal entries for a provisioning entry (filter by `?entryId=`; `transactionId` prefix is `"P" + entryId`). |
+| `GET` | `/v1/journalentries/openingbalance` | Returns office opening balances for a given `officeId` and `currencyCode`. |
+| `GET` | `/v1/journalentries/downloadtemplate` | Excel template for bulk journal entry import. |
+| `POST` | `/v1/journalentries/uploadtemplate` | Uploads bulk import workbook. |
+
+---
+
+## `JournalEntryReadPlatformService` — All Query Methods
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryReadPlatformService.java`
+
+| Method | Description |
+|---|---|
+| `retrieveGLJournalEntryById(long, JournalEntryAssociationParametersData)` | Returns a single `JournalEntryData` DTO, optionally with running balance and transaction details embedded. |
+| `retrieveAll(SearchParameters, Long, Boolean, LocalDate, LocalDate, LocalDate, LocalDate, String, Integer, JournalEntryAssociationParametersData)` | Paginated query with full filter set. `SearchParameters` carries limit, offset, orderBy, sortOrder, officeId, loanId, savingsId. |
+| `retrieveOfficeOpeningBalances(Long, String)` | Returns `OfficeOpeningBalancesData` for a given office and currency — used by the opening balance form. |
+| `retrieveJournalEntriesByEntityId(String, Long, Integer)` | Retrieves all journal entries linked to a specific entity (loan, savings, etc.) by `transactionId`, `entityId`, and `entityType`. |
+
+---
+
+## `JournalEntryWritePlatformService` — All Write Methods
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryWritePlatformService.java`
+
+| Method | Description |
+|---|---|
+| `createJournalEntry(JsonCommand)` | Creates a manual balanced journal entry. Validates GL closure, validates debit == credit sum, fires `LoanJournalEntryCreatedBusinessEvent` per row. |
+| `revertJournalEntry(JsonCommand)` | Marks all entries with the given `transactionId` as `reversed=true`, creates a mirror set with amounts negated and a new `transactionId`. |
+| `createJournalEntriesForLoan(AccountingBridgeDataDTO)` | Entry point called by the loan accounting event listener. Routes to `AccountingProcessorForLoanFactory` which picks `CashBasedAccountingProcessorForLoan` or `AccrualBasedAccountingProcessorForLoan`. |
+| `createJournalEntriesForSavings(Map<String, Object>)` | Routes to `AccountingProcessorForSavingsFactory`. |
+| `createJournalEntriesForClientTransactions(Map<String, Object>)` | Routes to `AccountingProcessorForClientTransactions`. |
+| `createJournalEntriesForShares(Map<String, Object>)` | Routes to `AccountingProcessorForSharesFactory`. |
+| `defineOpeningBalance(JsonCommand)` | Persists opening-balance journal entries for an office/currency — used once per office on initial setup. |
+| `createJournalEntryForReversedLoanTransaction(LocalDate, String, Long)` | Creates reversal entries for a single loan transaction given its string ID and office. |
+| `revertProvisioningJournalEntries(LocalDate, Long, Integer)` | Reverses the provisioning journal entries for a provisioning history entry (`entityType = PROVISIONING`). |
+| `createProvisioningJournalEntries(ProvisioningEntry)` | Creates debit/credit entries for a `ProvisioningEntry` — one pair per `LoanProductProvisioningEntry`. |
+| `createJournalEntriesForLoanTransaction(LoanTransaction, boolean, boolean)` | Immediate (non-async) creation for a single loan transaction — used in COB and direct service calls. |
+| `createJournalEntriesForExternalOwnerTransfer(Loan, ExternalAssetOwnerTransfer, ExternalAssetOwner)` | Records journal entries when a loan is transferred to/from an external asset owner. |
+
+---
+
+## Running Balance
+
+### `JournalEntryRunningBalanceUpdateService`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/journalentry/service/JournalEntryRunningBalanceUpdateService.java`
+
+| Method | Description |
+|---|---|
+| `updateRunningBalance()` | Recomputes running balance for ALL offices across ALL accounts. Called by the batch job. |
+| `updateOfficeRunningBalance(JsonCommand)` | Recomputes running balance for a single office. Called from the API (`POST /v1/journalentries?command=updateRunningBalance`). |
+
+The running balance is stored directly on each `JournalEntry` row via an `organization_running_balance` column (maintained by the implementation) and is not part of the core `JournalEntry` entity itself — it is computed and stored separately by `JournalEntryRunningBalanceUpdateServiceImpl`.
+
+### `AccountRunningBalanceUpdateTasklet`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/accounting/jobs/accountrunningbalanceupdate/AccountRunningBalanceUpdateTasklet.java`
+
+This Spring Batch `Tasklet` is the batch job wrapper. It delegates entirely to `JournalEntryRunningBalanceUpdateService.updateRunningBalance()` and returns `RepeatStatus.FINISHED`. It is configured by `AccountRunningBalanceUpdateConfig` in the same package.
+
+---
+
+## `ProductToGLAccountMapping` Entity
+
+**Table:** `acc_product_mapping`  
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/domain/ProductToGLAccountMapping.java`  
+**Unique constraint:** `(product_id, product_type, financial_account_type, payment_type)` named `financial_action`
+
+This is the core join table between financial products and GL accounts.
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `gl_account_id` | `glAccount` | `GLAccount` FK; nullable (some optional mappings) |
+| `product_id` | `productId` | ID of the loan/savings/share product |
+| `payment_type` | `paymentType` | `PaymentType` FK; used for fund-source per payment channel |
+| `charge_id` | `charge` | `Charge` FK; used for charge-to-income mappings |
+| `product_type` | `productType` | `PortfolioProductType.value` |
+| `financial_account_type` | `financialAccountType` | Ordinal from `CashAccountsForLoan`, `AccrualAccountsForLoan`, etc. |
+| `charge_off_reason_id` | `chargeOffReason` | `CodeValue` FK; advanced mapping for charge-off reasons |
+| `write_off_reason_id` | `writeOffReason` | `CodeValue` FK; advanced mapping for write-off reasons |
+| `capitalized_income_classification_id` | `capitalizedIncomeClassification` | `CodeValue` FK; progressive loan income capitalization |
+| `buydown_fee_classification_id` | `buydownFeeClassification` | `CodeValue` FK; buy-down fee classification |
+
+### `PortfolioProductType` Enum
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/portfolio/PortfolioProductType.java`
+
+| Constant | `value` | Notes |
+|---|---|---|
+| `LOAN` | 1 | Loan products |
+| `SAVING` | 2 | Savings/deposit products |
+| `PROVISIONING` | 3 | Provisioning journal entries use this type |
+| `SHARES` | 4 | Share products |
+| `CLIENT` | 5 | Client-level transactions |
+| `WORKING_CAPITAL_LOAN` | 6 | Working capital loan products |
+
+---
+
+## Product-to-GL Mapping Helpers
+
+### `ProductToGLAccountMappingHelper`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ProductToGLAccountMappingHelper.java`
+
+The base helper component. Core methods:
+
+- `saveProductToAccountMapping(element, paramName, productId, placeHolderTypeId, expectedAccountType, portfolioProductType)` — persists a new `ProductToGLAccountMapping` after validating the GL account type.
+- `mergeProductToAccountMappingChanges(...)` — updates an existing mapping; handles optional entries (e.g., `GOODWILL_CREDIT`, `INCOME_FROM_CHARGE_OFF_INTEREST`, `DEFERRED_INCOME_LIABILITY`, `INCOME_FROM_CAPITALIZATION`) by creating them if missing.
+- `savePaymentChannelToFundSourceMappings(...)` — one mapping per payment type to a fund source account.
+- `saveChargesToGLAccountMappings(...)` — one mapping per charge to an income account.
+
+### `LoanProductToGLAccountMappingHelper`
+
+**File:** `fineract-loan/src/main/java/org/apache/fineract/accounting/productaccountmapping/service/LoanProductToGLAccountMappingHelper.java`  
+Extends `ProductToGLAccountMappingHelper`.
+
+Loan-specific helpers like `saveLoanToAssetAccountMapping`, `saveLoanToIncomeAccountMapping`, `saveLoanToExpenseAccountMapping`, `saveLoanToLiabilityAccountMapping`, and their `merge*` counterparts. Also handles charge-off reason mappings and capitalized income classification mappings.
+
+### `SavingsProductToGLAccountMappingHelper`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/SavingsProductToGLAccountMappingHelper.java`  
+Extends `ProductToGLAccountMappingHelper`. Savings-specific save/merge methods for liability (savings control), income (interest income), expense (interest expense), and transfer accounts.
+
+### `ShareProductToGLAccountMappingHelper`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ShareProductToGLAccountMappingHelper.java`  
+Extends `ProductToGLAccountMappingHelper`. Handles share equity, income, and expense mappings.
+
+---
+
+## `ProductToGLAccountMappingReadPlatformService`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ProductToGLAccountMappingReadPlatformService.java`
+
+| Method | Returns | Description |
+|---|---|---|
+| `fetchAccountMappingDetailsForLoanProduct(Long, Integer)` | `Map<String, Object>` | All GL account mappings for a loan product, keyed by `LoanProductAccountingParams` names |
+| `fetchPaymentTypeToFundSourceMappingsForLoanProduct(Long)` | `List<PaymentTypeToGLAccountMapper>` | Per-payment-type fund source accounts |
+| `fetchFeeToGLAccountMappingsForLoanProduct(Long)` | `List<ChargeToGLAccountMapper>` | Fee charge → income account mappings |
+| `fetchPenaltyToIncomeAccountMappingsForLoanProduct(Long)` | `List<ChargeToGLAccountMapper>` | Penalty charge → income account mappings |
+| `fetchAccountMappingDetailsForSavingsProduct(Long, Integer)` | `Map<String, Object>` | All savings product account mappings |
+| `fetchPaymentTypeToFundSourceMappingsForSavingsProduct(Long)` | `List<PaymentTypeToGLAccountMapper>` | Savings fund source per payment type |
+| `fetchFeeToIncomeAccountMappingsForSavingsProduct(Long)` | `List<ChargeToGLAccountMapper>` | |
+| `fetchPenaltyToIncomeAccountMappingsForSavingsProduct(Long)` | `List<ChargeToGLAccountMapper>` | |
+| `fetchAccountMappingDetailsForShareProduct(Long, Integer)` | `Map<String, Object>` | Share product account mappings |
+| `fetchChargeOffReasonMappingsForLoanProduct(Long)` | `List<AdvancedMappingToExpenseAccountData>` | Charge-off reason → expense account mappings |
+| `fetchWriteOffReasonMappingsForLoanProduct(Long)` | `List<AdvancedMappingToExpenseAccountData>` | Write-off reason → expense account mappings |
+| `fetchClassificationMappingsForLoanProduct(Long, LoanProductAccountingParams)` | `List<ClassificationToGLAccountData>` | Capitalized income / buy-down fee classification mappings |
+
+---
+
+## `ProductToGLAccountMappingWritePlatformService`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/producttoaccountmapping/service/ProductToGLAccountMappingWritePlatformService.java`
+
+| Method | Description |
+|---|---|
+| `createLoanProductToGLAccountMapping(Long, JsonCommand)` | Called on loan product creation; persists all required and optional account mappings. |
+| `createSavingProductToGLAccountMapping(Long, JsonCommand, DepositAccountType)` | Called on savings product creation. |
+| `updateLoanProductToGLAccountMapping(Long, JsonCommand, boolean, AccountingRuleType, boolean, boolean, boolean)` | Called on loan product update. Returns map of changed fields. The `accountingRuleChanged` flag triggers cleanup and re-creation of all mappings when switching between Cash/Accrual. |
+| `updateSavingsProductToGLAccountMapping(Long, JsonCommand, boolean, int, DepositAccountType)` | Called on savings product update. |
+| `createShareProductToGLAccountMapping(Long, JsonCommand)` | Called on share product creation. |
+| `updateShareProductToGLAccountMapping(Long, JsonCommand, boolean, int)` | Called on share product update. |
+
+---
+
+## How Journal Entries Are Created by Loan Transactions
+
+When a loan transaction (disbursement, repayment, charge-off, etc.) is posted:
+
+1. `LoanWritePlatformServiceJpaRepositoryImpl` fires a `LoanTransactionCreatedBusinessEvent` or calls `JournalEntryWritePlatformService.createJournalEntriesForLoanTransaction(loanTransaction, ...)` directly.
+2. `createJournalEntriesForLoan(AccountingBridgeDataDTO)` is called with a DTO carrying the loan's `accountingType` (1=NONE, 2=CASH, 3=ACCRUAL_PERIODIC, 4=ACCRUAL_UPFRONT).
+3. `AccountingProcessorForLoanFactory` selects:
+   - `CashBasedAccountingProcessorForLoan` for cash basis
+   - `AccrualBasedAccountingProcessorForLoan` for both accrual modes
+   - `CashBasedAccountingProcessorForWorkingCapitalLoan` for working capital loans
+4. The processor calls `AccountingProcessorHelper.createDebitJournalEntryOrReversalForLoan(...)` and `createCreditJournalEntryOrReversalForLoan(...)` which build and persist `JournalEntry` rows.
+5. For each persisted `JournalEntry`, `LoanJournalEntryCreatedBusinessEvent` is fired (from `fineract-loan/...JournalEntryBusinessEvent.java`). This is a `NoExternalEvent`, so it does not get published to the external message bus but is consumed internally.
+
+---
+
+## Reversal of Journal Entries
+
+**Manual reversal via API:**
+`POST /v1/journalentries/{transactionId}?command=reverse`
+
+The `ReverseJournalEntryCommandHandler` handles this. It delegates to `JournalEntryWritePlatformService.revertJournalEntry(command)`. All entries matching `transactionId` are marked `reversed=true` and a mirror set (same amounts, same accounts, but with debits and credits swapped) is created with a new `transactionId`.
+
+**Automated reversal on loan transaction reversal:**
+`JournalEntryWritePlatformService.createJournalEntryForReversedLoanTransaction(transactionDate, loanTransactionId, officeId)` locates all non-reversed journal entries for a `loanTransactionId`, marks them reversed, and creates mirror entries.
+
+---
+
+## `JournalEntryBusinessEvent`
+
+**Base class:** `fineract-accounting/src/main/java/org/apache/fineract/infrastructure/event/business/domain/journalentry/JournalEntryBusinessEvent.java`  
+**Category:** `"Accounting"` (returned by `getCategory()`)
+
+**Concrete implementation:**  
+`fineract-loan/src/main/java/org/apache/fineract/infrastructure/event/business/domain/journalentry/LoanJournalEntryCreatedBusinessEvent.java`
+
+- **Type string:** `"JournalEntryCreatedBusinessEvent"`
+- **Implements:** `NoExternalEvent` — this event is only used for in-process listeners; it is not published to external brokers.
+- **`getAggregateRootId()`:** Returns `journalEntry.getLoanTransactionId()`.
+
+Fired once per `JournalEntry` row created for a loan transaction.
+
+---
+
+## Transaction Reference / Linking
+
+The `transactionId` field on `JournalEntry` is a string identifier shared by all debit and credit rows in a single balanced journal entry. It is set by:
+
+- **Manual entry:** user-provided or auto-generated in `JournalEntryWritePlatformServiceJpaRepositoryImpl`.
+- **Loan transactions:** formatted as `"L" + loanTransactionId` by `AccountingProcessorHelper`.
+- **Savings transactions:** formatted as `"S" + savingsTransactionId`.
+- **Provisioning:** formatted as `"P" + provisioningHistoryId`.
+- **Opening balances:** prefixed with `"O"`.
+
+The columns `loan_transaction_id`, `savings_transaction_id`, `client_transaction_id`, `share_transaction_id`, and `entity_id` / `entity_type_enum` provide typed cross-references back to the originating domain object. `entity_type_enum` maps to `PortfolioProductType.value`.
+
+---
+
+## Gotchas & Invariants
+
+1. **Balance enforcement.** Manual journal entries submitted via the API must have total debits equal to total credits. `JournalEntryCommandFromApiJsonDeserializer` validates this before command processing.
+2. **Closure check.** Every write path calls `GLClosureRepository` to verify the `transactionDate` is not within a closed period for the relevant office.
+3. **Manual entries flag.** Only entries created via `POST /v1/journalentries` have `manual_entry=true`. All automated (loan/savings) entries have `manual_entry=false`. The `?manualEntriesOnly=true` query param on the list API filters on this flag.
+4. **Running balance staleness.** The `organization_running_balance` on journal entry rows is not updated in real time; it is recomputed by the `AccountRunningBalanceUpdateTasklet` batch job. The `?runningBalance=true` query param on the read API will return the last computed value.
+5. **Reversal does not delete.** Reversals never delete rows; they only set `reversed=true` on original rows and insert new mirror rows. Always filter `reversed=false` when summing balances.
+6. **`ProductToGLAccountMapping` optional entries.** Several mapping types are optional (e.g., `GOODWILL_CREDIT`, `INCOME_FROM_CAPITALIZATION`, `DEFERRED_INCOME_LIABILITY`). `ProductToGLAccountMappingHelper.mergeProductToAccountMappingChanges` handles creating them on first update rather than requiring them at product creation time.
+7. **`WorkingCapitalLoanProductAdvancedAccountingReadHelper`** (`fineract-accounting/.../service/WorkingCapitalLoanProductAdvancedAccountingReadHelper.java`) is a specialized read helper for advanced accounting configurations on working capital loans.

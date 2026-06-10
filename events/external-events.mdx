@@ -1,0 +1,412 @@
+---
+title: "External Events: Async Business Event Streaming"
+sidebarTitle: External Events
+description: "Deep dive into Apache Fineract's external event pipeline — from BusinessEvent through ExternalEventService, m_external_event persistence, and SendAsynchronousEventsTasklet dispatch."
+---
+
+Apache Fineract exposes every significant domain operation as an **external event** that can be consumed by downstream systems via Kafka or JMS/ActiveMQ. Events are first persisted to the `m_external_event` database table (acting as an outbox), then a Spring Batch tasklet reads them in order and forwards them through the configured `ExternalEventProducer`. This decoupled, outbox-pattern design guarantees at-least-once delivery and survives application restarts without data loss.
+
+---
+
+## Responsibility
+
+The external events subsystem translates in-process `BusinessEvent<T>` notifications into durable, serialised messages that external microservices or data pipelines can consume. It handles:
+
+- Gating which events are eligible (feature flag + per-event configuration table).
+- Serialising the domain payload to an Avro `byte[]` via `BusinessEventSerializerFactory`.
+- Persisting the serialised envelope to the `m_external_event` outbox table.
+- Reading the outbox in business-date + id order and forwarding to the configured broker via `ExternalEventProducer`.
+- Bulk-recording mode: grouping several events from a single request into one `BulkBusinessEvent` envelope.
+
+---
+
+## File Inventory
+
+| File | Module | Role |
+|------|--------|------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/domain/BusinessEvent.java` | fineract-core | Root interface for all business events |
+| `fineract-core/.../domain/AbstractBusinessEvent.java` | fineract-core | Base implementation holding the aggregate value |
+| `fineract-core/.../domain/BulkBusinessEvent.java` | fineract-core | Wraps multiple events into a single outbox row |
+| `fineract-core/.../domain/NoExternalEvent.java` | fineract-core | Marker interface — implementing events are never externalised |
+| `fineract-core/.../service/BusinessEventNotifierService.java` | fineract-core | Interface: pre/post notification, recording control |
+| `fineract-core/.../service/BusinessEventNotifierServiceImpl.java` | fineract-core | Core dispatcher + `TransactionExecutionListener` |
+| `fineract-core/.../external/service/ExternalEventService.java` | fineract-core | Serialises events and persists to the outbox |
+| `fineract-core/.../external/repository/ExternalEventRepository.java` | fineract-core | JPA repository for `m_external_event` |
+| `fineract-core/.../external/repository/domain/ExternalEvent.java` | fineract-core | JPA entity mapping `m_external_event` |
+| `fineract-core/.../external/repository/domain/ExternalEventStatus.java` | fineract-core | Enum: `TO_BE_SENT`, `SENT` |
+| `fineract-core/.../external/repository/domain/ExternalEventView.java` | fineract-core | Projection interface used by the tasklet |
+| `fineract-core/.../external/jobs/SendAsynchronousEventsTasklet.java` | fineract-core | Spring Batch tasklet — reads outbox and dispatches |
+| `fineract-core/.../external/jobs/PurgeExternalEventsTasklet.java` | fineract-core | Batch tasklet — deletes old `SENT` rows |
+| `fineract-core/.../external/producer/ExternalEventProducer.java` | fineract-core | Output interface: `sendEvents(Map<Long,List<byte[]>>)` |
+| `fineract-core/.../external/producer/NoopExternalEventProducer.java` | fineract-core | No-op producer when neither Kafka nor JMS is enabled |
+| `fineract-provider/.../producer/kafka/KafkaExternalEventProducer.java` | fineract-provider | Kafka implementation of `ExternalEventProducer` |
+| `fineract-provider/.../producer/jms/JMSMultiExternalEventProducer.java` | fineract-provider | JMS/ActiveMQ implementation |
+| `fineract-core/.../service/serialization/serializer/BusinessEventSerializer.java` | fineract-core | Per-domain serialiser interface |
+| `fineract-core/.../service/serialization/serializer/BusinessEventSerializerFactory.java` | fineract-core | Selects first matching serialiser for a given event |
+| `fineract-core/.../service/serialization/mapper/support/AvroDateTimeMapper.java` | fineract-core | Maps Java date/time types to ISO strings for Avro |
+| `fineract-core/.../service/serialization/mapper/support/ExternalIdMapper.java` | fineract-core | Maps `ExternalId` domain objects to `String` |
+| `fineract-provider/src/main/resources/application.properties` | fineract-provider | All `fineract.events.*` env-var defaults |
+
+---
+
+## Key Abstractions
+
+### `BusinessEvent<T>`
+
+```java
+// fineract-core/src/main/java/org/apache/fineract/infrastructure/event/business/domain/BusinessEvent.java
+public interface BusinessEvent<T> {
+    T get();             // domain aggregate (Loan, SavingsAccount, …)
+    String getType();    // e.g. "LoanApprovedBusinessEvent"
+    String getCategory();// e.g. "Loan", "Savings"
+    Long getAggregateRootId(); // used for Kafka/JMS partitioning
+}
+```
+
+`AbstractBusinessEvent<T>` (same package) is the base class holding the aggregate value. All concrete events extend it.
+
+### `NoExternalEvent`
+
+```java
+// fineract-core/.../domain/NoExternalEvent.java
+public interface NoExternalEvent {}
+```
+
+Any `BusinessEvent` implementation that also implements `NoExternalEvent` is **skipped** by `BusinessEventNotifierServiceImpl.notifyPostBusinessEvent()`. Example use-cases: pre-events (`LoanRefundPreBusinessEvent`), internal accrual events, or journal entry events (`LoanJournalEntryCreatedBusinessEvent`).
+
+### `BulkBusinessEvent`
+
+When `startExternalEventRecording()` is active, individual events accumulate in a thread-local list. On `stopExternalEventRecording()`, if more than one event was recorded they are wrapped in a `BulkBusinessEvent` (category `"Bulk"`, type `"BulkBusinessEvent"`) and persisted as a single outbox row with schema `BulkMessagePayloadV1`. `BulkBusinessEvent` enforces that all contained events reference the same aggregate root.
+
+### `ExternalEvent` JPA Entity
+
+Table: **`m_external_event`**
+
+| Column | Java Field | Type | Nullable | Notes |
+|--------|-----------|------|----------|-------|
+| `id` | (inherited) | `Long` | No | Primary key |
+| `type` | `type` | `String` | No | `BusinessEvent.getType()` value |
+| `category` | `category` | `String` | No | `BusinessEvent.getCategory()` value |
+| `schema` | `schema` | `String` | No | Fully-qualified Avro class name |
+| `data` | `data` | `byte[]` | No | Avro-serialised payload; `LAZY` fetch |
+| `created_at` | `createdAt` | `OffsetDateTime` | No | Audit timestamp set on construction |
+| `status` | `status` | `ExternalEventStatus` | No | `TO_BE_SENT` → `SENT` |
+| `sent_at` | `sentAt` | `OffsetDateTime` | Yes | Set by tasklet after dispatch |
+| `idempotency_key` | `idempotencyKey` | `String` | No | Generated by `DefaultExternalEventIdempotencyKeyGenerator` |
+| `business_date` | `businessDate` | `LocalDate` | No | Current business date at creation time |
+| `aggregate_root_id` | `aggregateRootId` | `Long` | Yes | Loan id, SavingsAccount id, etc. |
+
+### `ExternalEventService`
+
+Located at `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/service/ExternalEventService.java`.
+
+- `postEvent(BusinessEvent<T>)` — entry point; calls `entityManager.flush()` first to ensure FK consistency, then routes to `handleRegularBusinessEvent` or `handleBulkBusinessEvent`.
+- For regular events: resolves a `BusinessEventSerializer` via `BusinessEventSerializerFactory`, invokes `dataEnricherProcessor.enrich(serializer.toAvroDTO(event))`, converts to `byte[]` via `ByteBufferConverter`, and saves an `ExternalEvent` row.
+- For bulk events: iterates contained events, builds `BulkMessageItemV1` per item via `BulkMessageItemFactory`, assembles `BulkMessagePayloadV1`, serialises, and saves one row.
+
+### `SendAsynchronousEventsTasklet`
+
+Located at `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/jobs/SendAsynchronousEventsTasklet.java`.
+
+- Activated by Spring Batch on the **"Send Asynchronous Events"** scheduled job.
+- **Only runs** when `fineractProperties.events.external.producer.jms.isEnabled()` or `kafka.isEnabled()` returns `true`.
+- **Read batch size**: retrieved via `ConfigurationDomainService.retrieveExternalEventBatchSize()` (global configuration, tunable at runtime).
+- **Ordering**: `findByStatusOrderByBusinessDateAscIdAsc(TO_BE_SENT, PageRequest.ofSize(batchSize))` — events are dispatched in strict business-date + id order.
+- **Partition creation**: events are grouped by `aggregateRootId` (null → `-1L`) into `Map<Long, List<byte[]>>`. Each entry in the map becomes a Kafka partition key or a JMS producer assignment, preserving per-aggregate ordering.
+- **Marking sent**: after `eventProducer.sendEvents(partitions)` succeeds, the tasklet updates rows with `status = SENT` and `sent_at = now()`. Updates are batched in chunks of `FINERACT_EXTERNAL_EVENTS_PARTITION_SIZE` (default 5000) to avoid exceeding the 65,535 prepared statement parameter limit. Each chunk is submitted to `ThreadPoolTaskExecutor` (`EVENT_MARKS_AS_SENT_EXECUTOR_BEAN_NAME`) in parallel.
+- **No built-in retry**: if `sendEvents` throws, the exception is caught, logged, and the tasklet returns `FINISHED`. The rows remain in `TO_BE_SENT` status and will be picked up on the next execution.
+
+### `PurgeExternalEventsTasklet`
+
+Located at `fineract-core/src/main/java/org/apache/fineract/infrastructure/event/external/jobs/PurgeExternalEventsTasklet.java`. Deletes rows where `status = SENT` and `business_date <= (today − purge_days)`. The retention period is configured via `ConfigurationDomainService.retrieveExternalEventsPurgeDaysCriteria()`.
+
+---
+
+## Feature Flag
+
+The global on/off switch is:
+
+```properties
+# fineract-provider/src/main/resources/application.properties
+fineract.events.external.enabled=${FINERACT_EXTERNAL_EVENTS_ENABLED:false}
+```
+
+Mapped to `FineractProperties.FineractExternalEventsProperties.enabled`. `BusinessEventNotifierServiceImpl.isExternalEventPostingEnabled()` reads this flag; if `false`, `postEvent` is never called regardless of per-event configuration.
+
+---
+
+## Per-Event Enable/Disable Configuration
+
+In addition to the global flag, each event type can be individually enabled or disabled via the `ExternalEventConfiguration` table, managed by `ExternalEventConfigurationReadPlatformService` and `ExternalEventConfigurationWritePlatformServiceImpl`. The REST API is exposed by `ExternalEventConfigurationApiResource`. The `ExternalBusinessEventConfigurationService.isExternalEventConfiguredForPosting(event)` gate is checked in `notifyPostBusinessEvent`.
+
+---
+
+## Bulk Recording Mode
+
+`BusinessEventNotifierService` exposes three recording-control methods:
+
+```java
+void startExternalEventRecording();  // sets thread-local flag to true
+void stopExternalEventRecording();   // posts BulkBusinessEvent (or single) and clears
+void resetEventRecording();          // clears without posting (use on rollback)
+```
+
+Callers (e.g. batch processors) wrap a transaction with `startExternalEventRecording()` / `stopExternalEventRecording()` to collapse multiple events from a single operation into one outbox row. If only one event was recorded, a plain `postEvent` is used (no bulk wrapper overhead).
+
+---
+
+## Full Pipeline — Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant Caller as Service / Batch
+    participant BENS as BusinessEventNotifierServiceImpl
+    participant Conf as ExternalBusinessEventConfigurationService
+    participant EES as ExternalEventService
+    participant BSF as BusinessEventSerializerFactory
+    participant Ser as BusinessEventSerializer (domain)
+    participant Repo as ExternalEventRepository
+    participant DB as m_external_event table
+    participant Tasklet as SendAsynchronousEventsTasklet
+    participant Prod as ExternalEventProducer (Kafka/JMS)
+    participant Broker as Kafka / ActiveMQ
+
+    Caller->>BENS: notifyPostBusinessEvent(event)
+    BENS->>Conf: isExternalEventConfiguredForPosting(event)
+    Conf-->>BENS: true/false
+    alt Event enabled & not NoExternalEvent
+        BENS->>EES: postEvent(event)
+        EES->>EES: entityManager.flush()
+        EES->>BSF: create(event)
+        BSF-->>EES: BusinessEventSerializer
+        EES->>Ser: toAvroDTO(event)
+        Ser-->>EES: ByteBufferSerializable (Avro DTO)
+        EES->>Repo: save(ExternalEvent)
+        Repo->>DB: INSERT INTO m_external_event
+    end
+
+    Note over Tasklet: Spring Batch schedule fires
+    Tasklet->>DB: findByStatusOrderByBusinessDateAscIdAsc(TO_BE_SENT, batchSize)
+    DB-->>Tasklet: List<ExternalEventView>
+    Tasklet->>Tasklet: generatePartitions (group by aggregateRootId)
+    Tasklet->>Prod: sendEvents(Map<Long,List<byte[]>>)
+    Prod->>Broker: publish messages
+    Broker-->>Prod: ack
+    Tasklet->>DB: markEventsSent(ids, sentAt)
+```
+
+---
+
+## Loan Business Events (Exhaustive)
+
+All classes are in `fineract-loan/src/main/java/org/apache/fineract/infrastructure/event/business/domain/loan/` unless noted otherwise.
+
+### Core Loan Lifecycle
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanCreatedBusinessEvent` | `loan/` | Application submitted |
+| `LoanApplicationModifiedBusinessEvent` | `loan/` | Application modified before approval |
+| `LoanApprovedBusinessEvent` | `loan/` | Loan approved |
+| `LoanApprovedAmountChangedBusinessEvent` | `loan/` | Approved amount changed |
+| `LoanUndoApprovalBusinessEvent` | `loan/` | Approval reversed |
+| `LoanRejectedBusinessEvent` | `loan/` | Loan rejected |
+| `LoanWithdrawnByApplicantBusinessEvent` | `loan/` | Applicant withdraws |
+| `LoanDisbursalBusinessEvent` | `loan/` | First or subsequent disbursement |
+| `LoanUndoDisbursalBusinessEvent` | `loan/` | Disbursement reversed |
+| `LoanUndoLastDisbursalBusinessEvent` | `loan/` | Last tranche disbursement reversed |
+| `LoanUpdateDisbursementDataBusinessEvent` | `loan/` | Disbursement schedule data updated |
+| `LoanCloseBusinessEvent` | `loan/` | Loan closed (fully repaid) |
+| `LoanCloseAsRescheduleBusinessEvent` | `loan/` | Closed as rescheduled |
+| `LoanStatusChangedBusinessEvent` | `loan/` | Any state transition |
+| `LoanBalanceChangedBusinessEvent` | `loan/` | Recalculated balance change |
+| `LoanAccountSnapshotBusinessEvent` | `loan/` | Full loan snapshot persisted |
+| `LoanAccountCustomSnapshotBusinessEvent` | `loan/` | Custom-triggered snapshot |
+| `LoanInterestRecalculationBusinessEvent` | `loan/` | Interest recalculation run |
+| `LoanReassignOfficerBusinessEvent` | `loan/` | Loan officer reassigned |
+| `LoanRemoveOfficerBusinessEvent` | `loan/` | Loan officer removed |
+| `LoanDelinquencyRangeChangeBusinessEvent` | `loan/` | Delinquency bucket changed |
+| `LoanAccountDelinquencyPauseChangedBusinessEvent` | `loan/` | Pause periods modified |
+| `LoanApplyOverdueChargeBusinessEvent` | `loan/` | Overdue charge applied by COB |
+| `LoanScheduleVariationsAddedBusinessEvent` | `loan/` | Term variation added |
+| `LoanScheduleVariationsDeletedBusinessEvent` | `loan/` | Term variation removed |
+
+### Loan Transfer
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanInitiateTransferBusinessEvent` | `loan/` | Transfer initiated |
+| `LoanAcceptTransferBusinessEvent` | `loan/` | Transfer accepted |
+| `LoanRejectTransferBusinessEvent` | `loan/` | Transfer rejected |
+| `LoanWithdrawTransferBusinessEvent` | `loan/` | Transfer withdrawn |
+
+### Loan Rescheduling
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanRescheduledDueAdjustScheduleBusinessEvent` | `loan/` | Rescheduled via adjust schedule |
+| `LoanRescheduledDueCalendarChangeBusinessEvent` | `loan/` | Rescheduled due to calendar change |
+| `LoanRescheduledDueHolidayBusinessEvent` | `loan/` | Rescheduled due to holiday |
+
+### Loan Transactions
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanTransactionBusinessEvent` | `loan/transaction/` | Base for all transaction events |
+| `LoanDisbursalTransactionBusinessEvent` | `loan/transaction/` | Disbursement posted as transaction |
+| `LoanTransactionMakeRepaymentPreBusinessEvent` | `loan/transaction/` | Before repayment posted |
+| `LoanTransactionMakeRepaymentPostBusinessEvent` | `loan/transaction/` | After repayment posted |
+| `LoanRepaymentDueBusinessEvent` | `loan/repayment/` | Installment due (COB) |
+| `LoanRepaymentOverdueBusinessEvent` | `loan/repayment/` | Installment overdue (COB) |
+| `LoanChargebackTransactionBusinessEvent` | `loan/` | Chargeback applied |
+| `LoanAccrualTransactionCreatedBusinessEvent` | `loan/transaction/` | Accrual transaction created |
+| `LoanAccrualAdjustmentTransactionBusinessEvent` | `loan/transaction/` | Accrual adjusted |
+| `LoanWaiveInterestBusinessEvent` | `loan/transaction/` | Interest waived |
+| `LoanWrittenOffPreBusinessEvent` | `loan/transaction/` | Before write-off |
+| `LoanWrittenOffPostBusinessEvent` | `loan/transaction/` | After write-off |
+| `LoanUndoWrittenOffBusinessEvent` | `loan/transaction/` | Write-off reversed |
+| `LoanChargeOffPreBusinessEvent` | `loan/transaction/` | Before charge-off |
+| `LoanChargeOffPostBusinessEvent` | `loan/transaction/` | After charge-off |
+| `LoanUndoChargeOffBusinessEvent` | `loan/transaction/` | Charge-off reversed |
+| `LoanForeClosurePreBusinessEvent` | `loan/transaction/` | Before foreclosure |
+| `LoanForeClosurePostBusinessEvent` | `loan/transaction/` | After foreclosure |
+| `LoanRefundPreBusinessEvent` | `loan/transaction/` | Before refund (implements `NoExternalEvent`) |
+| `LoanRefundPostBusinessEvent` | `loan/transaction/` | After refund |
+| `LoanCreditBalanceRefundPreBusinessEvent` | `loan/transaction/` | Before credit balance refund |
+| `LoanTransactionMerchantIssuedRefundPreBusinessEvent` | `loan/transaction/` | Before merchant refund |
+| `LoanTransactionMerchantIssuedRefundPostBusinessEvent` | `loan/transaction/` | After merchant refund |
+| `LoanTransactionPayoutRefundPreBusinessEvent` | `loan/transaction/` | Before payout refund |
+| `LoanTransactionPayoutRefundPostBusinessEvent` | `loan/transaction/` | After payout refund |
+| `LoanTransactionGoodwillCreditPreBusinessEvent` | `loan/transaction/` | Before goodwill credit |
+| `LoanTransactionGoodwillCreditPostBusinessEvent` | `loan/transaction/` | After goodwill credit |
+| `LoanTransactionInterestPaymentWaiverPreBusinessEvent` | `loan/transaction/` | Before interest waiver |
+| `LoanTransactionInterestPaymentWaiverPostBusinessEvent` | `loan/transaction/` | After interest waiver |
+| `LoanTransactionInterestRefundPreBusinessEvent` | `loan/transaction/` | Before interest refund |
+| `LoanTransactionInterestRefundPostBusinessEvent` | `loan/transaction/` | After interest refund |
+| `LoanTransactionRecoveryPaymentPreBusinessEvent` | `loan/transaction/` | Before recovery payment |
+| `LoanTransactionRecoveryPaymentPostBusinessEvent` | `loan/transaction/` | After recovery payment |
+| `LoanTransactionDownPaymentPreBusinessEvent` | `loan/transaction/` | Before down payment |
+| `LoanTransactionDownPaymentPostBusinessEvent` | `loan/transaction/` | After down payment |
+| `LoanTransactionAccrualActivityPreBusinessEvent` | `loan/transaction/` | Before accrual activity |
+| `LoanTransactionAccrualActivityPostBusinessEvent` | `loan/transaction/` | After accrual activity |
+| `LoanTransactionContractTerminationPostBusinessEvent` | `loan/transaction/` | After contract termination |
+| `LoanUndoContractTerminationBusinessEvent` | `loan/transaction/` | Contract termination reversed |
+| `LoanAdjustTransactionBusinessEvent` | `loan/` | Transaction adjusted |
+| `LoanRepaymentBusinessEvent` | `loan/repayment/` | Generic repayment event |
+
+### Loan Charges
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanAddChargeBusinessEvent` | `loan/charge/` | Charge added to loan |
+| `LoanUpdateChargeBusinessEvent` | `loan/charge/` | Charge updated |
+| `LoanDeleteChargeBusinessEvent` | `loan/charge/` | Charge deleted |
+| `LoanWaiveChargeBusinessEvent` | `loan/charge/` | Charge waived |
+| `LoanWaiveChargeUndoBusinessEvent` | `loan/charge/` | Charge waiver reversed |
+
+### Re-aging & Re-amortization
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanReAgeBusinessEvent` | `loan/reaging/` | Loan re-aged |
+| `LoanUndoReAgeBusinessEvent` | `loan/reaging/` | Re-age reversed |
+| `LoanReAmortizeBusinessEvent` | `loan/reamortization/` | Loan re-amortised |
+| `LoanUndoReAmortizeBusinessEvent` | `loan/reamortization/` | Re-amortisation reversed |
+| `LoanReAgeTransactionBusinessEvent` | `loan/transaction/reaging/` | Re-age transaction created |
+| `LoanUndoReAgeTransactionBusinessEvent` | `loan/transaction/reaging/` | Re-age transaction reversed |
+| `LoanReAmortizeTransactionBusinessEvent` | `loan/transaction/reamortization/` | Re-amortisation transaction |
+| `LoanUndoReAmortizeTransactionBusinessEvent` | `loan/transaction/reamortization/` | Re-amortisation transaction reversed |
+
+### Buy-Down & Capitalized Income
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `LoanBuyDownFeeTransactionCreatedBusinessEvent` | `loan/transaction/` | Buy-down fee created |
+| `LoanBuyDownFeeAdjustmentTransactionCreatedBusinessEvent` | `loan/transaction/` | Buy-down fee adjusted |
+| `LoanBuyDownFeeAmortizationTransactionCreatedBusinessEvent` | `loan/transaction/` | Buy-down amortisation |
+| `LoanBuyDownFeeAmortizationAdjustmentTransactionCreatedBusinessEvent` | `loan/transaction/` | Buy-down amortisation adjusted |
+| `LoanCapitalizedIncomeTransactionCreatedBusinessEvent` | `loan/transaction/` | Capitalised income created |
+| `LoanCapitalizedIncomeAdjustmentTransactionCreatedBusinessEvent` | `loan/transaction/` | Capitalised income adjusted |
+| `LoanCapitalizedIncomeAmortizationTransactionCreatedBusinessEvent` | `loan/transaction/` | Capitalised income amortised |
+| `LoanCapitalizedIncomeAmortizationAdjustmentTransactionCreatedBusinessEvent` | `loan/transaction/` | Capitalised income amortisation adjusted |
+
+### Other Loan Events
+
+| Class | Module / Path | When Fired |
+|-------|--------------|------------|
+| `LoanChargeAdjustmentPostBusinessEvent` | `fineract-loan/.../loan/transaction/` | Charge adjustment posted |
+| `LoanJournalEntryCreatedBusinessEvent` | `fineract-loan/.../journalentry/` | Journal entry created (implements `NoExternalEvent`) |
+| `LoanAccountsStayedLockedBusinessEvent` | `fineract-provider/src/main/java/org/apache/fineract/cob/loan/` | COB: loans stayed locked past window |
+
+---
+
+## Savings Business Events (Exhaustive)
+
+All classes are in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/business/domain/savings/` unless noted.
+
+| Class | Subpackage | When Fired |
+|-------|-----------|------------|
+| `SavingsCreateBusinessEvent` | `savings/` | Savings application submitted |
+| `SavingsApproveBusinessEvent` | `savings/` | Account approved |
+| `SavingsActivateBusinessEvent` | `savings/` | Account activated |
+| `SavingsRejectBusinessEvent` | `savings/` | Application rejected |
+| `SavingsCloseBusinessEvent` | `savings/` | Account closed |
+| `SavingsPostInterestBusinessEvent` | `savings/` | Interest posted |
+| `SavingsDepositBusinessEvent` | `savings/transaction/` | Deposit transaction |
+| `SavingsWithdrawalBusinessEvent` | `savings/transaction/` | Withdrawal transaction |
+| `SavingsAccountForceWithdrawalBusinessEvent` | `savings/transaction/` | Forced withdrawal |
+| `SavingsAccountsStayedLockedBusinessEvent` | `fineract-savings/src/main/java/org/apache/fineract/cob/savings/` | COB: savings accounts stayed locked |
+
+### Deposit Account Events (in `fineract-provider`)
+
+| Class | Package | When Fired |
+|-------|---------|------------|
+| `FixedDepositAccountCreateBusinessEvent` | `domain/deposit/` | Fixed deposit account created |
+| `RecurringDepositAccountCreateBusinessEvent` | `domain/deposit/` | Recurring deposit account created |
+
+---
+
+## Other Business Events
+
+| Class | Module | When Fired |
+|-------|--------|------------|
+| `ClientCreateBusinessEvent` | fineract-provider | Client created |
+| `ClientActivateBusinessEvent` | fineract-provider | Client activated |
+| `ClientRejectBusinessEvent` | fineract-provider | Client application rejected |
+| `ShareAccountCreateBusinessEvent` | fineract-provider | Share account created |
+| `ShareAccountApproveBusinessEvent` | fineract-provider | Share account approved |
+| `ShareProductDividentsCreateBusinessEvent` | fineract-provider | Dividends distributed |
+| `GroupsCreateBusinessEvent` | fineract-provider | Group created |
+| `CentersCreateBusinessEvent` | fineract-provider | Center created |
+| `DocumentCreatedBusinessEvent` | fineract-document | Document uploaded |
+| `DocumentDeletedBusinessEvent` | fineract-document | Document deleted |
+| `LoanProductCreateBusinessEvent` | fineract-provider | Loan product created |
+| `DatatableEntryCreatedBusinessEvent` | fineract-core | Custom datatable row created |
+| `DatatableEntryUpdatedBusinessEvent` | fineract-core | Custom datatable row updated |
+| `DatatableEntryDeletedBusinessEvent` | fineract-core | Custom datatable row deleted |
+| `WorkingCapitalLoanDisbursalTransactionBusinessEvent` | fineract-working-capital-loan | WCL disbursed |
+| `WorkingCapitalLoanCreditBalanceRefundTransactionBusinessEvent` | fineract-working-capital-loan | WCL CBR |
+| `WorkingCapitalLoanDiscountFeeTransactionBusinessEvent` | fineract-working-capital-loan | WCL discount fee |
+| `WorkingCapitalLoanDiscountFeeAdjustmentTransactionBusinessEvent` | fineract-working-capital-loan | WCL discount fee adjusted |
+
+---
+
+## Connections
+
+- **`BusinessEventNotifierService` → `ExternalEventService`**: `notifyPostBusinessEvent` calls `externalEventService.postEvent()` only for events not implementing `NoExternalEvent`, when the global flag is enabled, and when the per-event configuration permits it.
+- **`ExternalEventService` → `BusinessEventSerializerFactory`**: factory iterates the Spring-managed list of `BusinessEventSerializer` beans and returns the first one for which `canSerialize(event)` returns `true`.
+- **`ExternalEventService` → `ExternalEventRepository`**: saves a new `ExternalEvent` row in `TO_BE_SENT` state. This happens **within the calling transaction** (because `ExternalEventService` is `@Transactional`), so the row is only committed if the business operation itself commits.
+- **`SendAsynchronousEventsTasklet` → `ExternalEventProducer`**: the tasklet wraps each `ExternalEventView` into a `MessageV1` Avro message using `MessageFactory`, then calls `eventProducer.sendEvents(partitions)`.
+- **`MessageV1` envelope**: the `SendAsynchronousEventsTasklet` wraps the raw `ExternalEvent.data` payload inside a `MessageV1` (adding `id`, `source`, `tenantId`, `idempotencyKey`, `createdAt`, `businessDate`, `dataschema`) before sending.
+
+---
+
+## Gotchas & Invariants
+
+1. **`entityManager.flush()` in `postEvent`**: `ExternalEventService.postEvent()` flushes the JPA context before inserting the outbox row. This ensures that any FK-referencing changes (e.g., the Loan row) are present in the DB before the external event row, preventing ghost events on consumer side.
+2. **Transaction boundary**: `BusinessEventNotifierServiceImpl` implements `TransactionExecutionListener`. Events fired inside a transaction are buffered on a `ThreadLocal<Stack<List>>` and only persisted (`postEvent`) in `beforeCommit`. On rollback, the buffer is discarded via `cleanup()`.
+3. **`BulkBusinessEvent` aggregate constraint**: all events inside a `BulkBusinessEvent` must share the same `aggregateRootId`; the constructor throws `IllegalArgumentException` otherwise.
+4. **No retry in tasklet**: failed sends leave rows in `TO_BE_SENT` and are retried on the next job execution. There is no exponential back-off or dead-letter queue built in.
+5. **Partition size limit**: `markEventsSent` splits id lists into chunks of `FINERACT_EXTERNAL_EVENTS_PARTITION_SIZE` (default 5000) to avoid JDBC statement parameter limits.
+6. **`data` column is `LAZY`**: `ExternalEvent.data` has `@Basic(fetch = FetchType.LAZY)`. The tasklet uses `ExternalEventView` (a JPA projection) which selects `data` explicitly, so this does not cause issues during dispatch.
+7. **`NoopExternalEventProducer`** is active when neither JMS nor Kafka producer is enabled. This is a silent no-op — events accumulate indefinitely in `TO_BE_SENT` if neither producer is configured but events are still posted.

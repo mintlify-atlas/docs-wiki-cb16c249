@@ -1,0 +1,307 @@
+---
+title: "Working Capital Loan Product and COB Pipeline"
+sidebarTitle: "Working Capital Loan"
+description: "Deep reference for fineract-working-capital-loan: WCL product entity, COB pipeline, breach/near-breach sub-domains, business steps, and transaction events."
+---
+
+Working Capital Loans (WCL) are a distinct product type in Apache Fineract, implemented entirely within the `fineract-working-capital-loan` Gradle module. Unlike standard loans (which extend the `m_loan` / `m_product_loan` schema), WCLs use their own dedicated tables (`m_wc_loan_product`, `m_wc_loan`, etc.) and their own COB job (`WORKING_CAPITAL_LOAN_COB_JOB`). This separation allows WCL products to have radically different amortization (EIR vs FLAT), breach thresholds, near-breach notifications, and payment allocation rules without touching the legacy loan subsystem.
+
+## Key Differences from Regular Loans
+
+| Concern | Regular Loan | Working Capital Loan |
+|---------|-------------|---------------------|
+| Product table | `m_product_loan` | `m_wc_loan_product` |
+| Account table | `m_loan` | `m_wc_loan_account` |
+| COB job | `LOAN_COB` | `WORKING_CAPITAL_LOAN_COB_JOB` |
+| Lock table | `m_loan_account_locks` | `m_wc_loan_account_locks` |
+| Amortization | integer enum (standard types) | `WorkingCapitalAmortizationType` (EIR, FLAT) |
+| Charge constraint | Many `ChargeTimeType` values | Only `SPECIFIED_DUE_DATE` |
+| Breach domain | Not applicable | `workingcapitalloanbreach` sub-package |
+| Near-breach domain | Not applicable | `workingcapitalloannearbreach` sub-package |
+| Payment allocation | `LoanProductPaymentAllocationRule` | `WorkingCapitalLoanProductPaymentAllocationRule` |
+
+---
+
+## Module File Inventory (Selected)
+
+| File | Purpose |
+|------|---------|
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalLoanProduct.java` | JPA entity, table `m_wc_loan_product` |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalLoanProductRelatedDetail.java` | Embeddable: core product parameters |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalLoanProductPaymentAllocationRule.java` | JPA entity, table `m_wc_loan_product_payment_allocation_rule` |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalAmortizationType.java` | Enum: amortization type |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalBreachAmountCalculationType.java` | Enum: how breach threshold is measured |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/domain/WorkingCapitalLoanAccountLock.java` | JPA entity, table `m_wc_loan_account_locks` |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBManagerConfiguration.java` | Spring Batch manager-side job config |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBWorkerConfiguration.java` | Spring Batch worker-side step config |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBPartitioner.java` | Splits WCL IDs into partitions |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBWorkerItemReader.java` | Reads WCL account IDs per partition |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBWorkerItemProcessor.java` | Processes each WCL through business steps |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBWorkerItemWriter.java` | Persists processed WCL state |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBConstant.java` | Job/step name constants |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/ApplyWorkingCapitalLoanLockTasklet.java` | Tasklet: acquires account locks before worker steps |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/UnlockProcessedWorkingCapitalLoansTasklet.java` | Tasklet: releases account locks after processing |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/api/InternalWorkingCapitalLoanCOBApiResource.java` | Internal test-only API, path `/v1/internal/working-capital-loans` |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/api/WorkingCapitalLoanApiResource.java` | Public WCL account API |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/api/WorkingCapitalLoanProductApiResource.java` | WCL product CRUD API |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanbreach/api/WorkingCapitalBreachApiResource.java` | Breach CRUD API |
+| `fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloannearbreach/api/WorkingCapitalNearBreachApiResource.java` | Near-breach CRUD API |
+
+---
+
+## `WorkingCapitalLoanProduct` Entity — `m_wc_loan_product`
+
+`WorkingCapitalLoanProduct` extends `AbstractPersistableCustom<Long>`. Three unique constraints: `unq_wc_loan_product_name` (on `name`), `unq_wc_loan_product_external_id` (on `external_id`), `unq_wc_loan_product_short_name` (on `short_name`).
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `name` | `name` | `String` | Unique product name |
+| `short_name` | `shortName` | `String` | Unique abbreviation |
+| `external_id` | `externalId` | `ExternalId(100)` | External reference UUID |
+| `fund_id` | `fund` | `Fund` (LAZY) | Optional funding source |
+| `delinquency_bucket_classification_id` | `delinquencyBucket` | `DelinquencyBucket` (LAZY) | Delinquency classification rules |
+| `breach_id` | `breach` | `WorkingCapitalBreach` (LAZY) | Breach definition |
+| `near_breach_id` | `nearBreach` | `WorkingCapitalNearBreach` (LAZY) | Near-breach definition |
+| `start_date` | `startDate` | `LocalDate` | Product start |
+| `close_date` | `closeDate` | `LocalDate` | Product close |
+| `description` | `description` | `String` | Free text |
+| `accounting_type` | `accountingRule` | `WorkingCapitalAccountingRuleType` | NONE, CASH, ACCRUAL_PERIODIC, ACCRUAL_UPFRONT |
+| (embedded) | `currency` | `MonetaryCurrency` | ISO currency embedded |
+| (embedded) | `relatedDetail` | `WorkingCapitalLoanProductRelatedDetail` | Core repayment parameters (see below) |
+| (embedded) | `minMaxConstraints` | `WorkingCapitalLoanProductMinMaxConstraints` | Min/max principal/tenor constraints |
+| (oneToMany) | `paymentAllocationRules` | `List<WorkingCapitalLoanProductPaymentAllocationRule>` | EAGER, cascade ALL, `mappedBy="wcProduct"` |
+| (oneToOne) | `configurableAttributes` | `WorkingCapitalLoanProductConfigurableAttributes` | EAGER, cascade ALL, `mappedBy="wcProduct"` |
+
+### `WorkingCapitalLoanProductRelatedDetail` (Embeddable)
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalLoanProductRelatedDetail.java`
+
+| Column | Field | Type |
+|--------|-------|------|
+| `amortization_type` | `amortizationType` | `WorkingCapitalAmortizationType` |
+| `npv_day_count` | `npvDayCount` | `Integer` |
+| `principal_amount` | `principal` | `BigDecimal(19,6)` |
+| `period_payment_rate` | `periodPaymentRate` | `BigDecimal(19,6)` |
+| `repayment_every` | `repaymentEvery` | `Integer` |
+| `repayment_frequency_enum` | `repaymentFrequencyType` | `WorkingCapitalLoanPeriodFrequencyType` |
+| `discount` | `discount` | `BigDecimal(19,6)` |
+| `delinquency_grace_days` | `delinquencyGraceDays` | `Integer` |
+| `delinquency_start_type` | `delinquencyStartType` | `WorkingCapitalLoanDelinquencyStartType` |
+
+---
+
+## Enum Reference
+
+### `WorkingCapitalAmortizationType`
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalAmortizationType.java`
+
+| Value | int | Human Readable |
+|-------|-----|----------------|
+| `EIR` | 1 | Effective Interest Rate |
+| `FLAT` | 2 | Flat |
+
+`isEIR()` helper method available. Resolved from string via `fromString("EIR")`.
+
+### `WorkingCapitalBreachAmountCalculationType`
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloanproduct/domain/WorkingCapitalBreachAmountCalculationType.java`
+
+| Value | Code | Human Readable |
+|-------|------|----------------|
+| `PERCENTAGE` | `"PERCENTAGE"` | Percentage |
+| `FLAT` | `"FLAT"` | Flat |
+
+Used by `WorkingCapitalBreach` to define whether the breach threshold is expressed as a percentage of outstanding balance or a flat monetary amount.
+
+---
+
+## `WorkingCapitalLoanProductPaymentAllocationRule` — `m_wc_loan_product_payment_allocation_rule`
+
+Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`. Unique constraint on `(wc_loan_product_id, transaction_type)`.
+
+| Column | Field | Type |
+|--------|-------|------|
+| `wc_loan_product_id` | `wcProduct` | `WorkingCapitalLoanProduct` |
+| `transaction_type` | `transactionType` | `PaymentAllocationTransactionType` (from `fineract-loan`) |
+| `allocation_types` | `allocationTypes` | `List<WorkingCapitalPaymentAllocationType>` (stored as comma-separated string via `WorkingCapitalPaymentAllocationTypeListConverter`) |
+
+---
+
+## `WorkingCapitalLoanAccountLock` — `m_wc_loan_account_locks`
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/domain/WorkingCapitalLoanAccountLock.java`
+
+Extends the abstract `AccountLock` class from `fineract-core`. Fields inherited:
+- `loan_id` (`Long`) — WCL account ID being locked
+- `lock_owner` (`LockOwner` enum) — who holds the lock (e.g., `LOAN_COB_PARTITIONER_LOCK`, `LOAN_INLINE_COB_SCHEDULER`)
+- `lock_placed_on_cob_business_date` (`LocalDate`) — the COB business date when the lock was placed
+
+Repository: `WorkingCapitalAccountLockRepository` (extends Spring Data `JpaRepository`). Custom implementation: `CustomWorkingCapitalLoanAccountLockRepositoryImpl`.
+
+---
+
+## WCL COB Pipeline
+
+The WCL COB job (`WORKING_CAPITAL_LOAN_COB_JOB`) mirrors the structure of the standard Loan COB but is isolated to WCL accounts. It uses Spring Batch remote partitioning with manager and worker nodes.
+
+### Manager Configuration
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBManagerConfiguration.java`
+
+Annotated `@Configuration`, `@EnableBatchIntegration`, `@Conditional(BatchManagerCondition.class)`.
+
+- **Job bean** (`WORKING_CAPITAL_JOB_HUMAN_READABLE_NAME`): `JobBuilder` with `RunIdIncrementer`, steps: custom-parameters-resolver → apply-lock → partitioner → unlock.
+- **Partitioner bean** (`WORKING_CAPITAL_LOAN_COB_PARTITIONER`): `WorkingCapitalLoanCOBPartitioner` — splits WCL IDs using `WorkingCapitalLoanRetrieveIdService` and `cobBusinessStepService`.
+- **Partitioner step** (`WORKING_CAPITAL_LOAN_COB_PARTITIONER_STEP`): `RemotePartitioningManagerStepBuilderFactory` with `outboundRequests` channel.
+
+### Worker Configuration
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/WorkingCapitalLoanCOBWorkerConfiguration.java`
+
+- **Worker step** (`WORKING_CAPITAL_LOAN_COB_WORKER_STEP`): chunk-oriented step with `WorkingCapitalLoanCOBWorkerItemReader` → `WorkingCapitalLoanCOBWorkerItemProcessor` → `WorkingCapitalLoanCOBWorkerItemWriter`.
+- **Inline variant**: `WorkingCapitalLoanInlineCOBWorkerItemProcessor` + `InlineWorkingCapitalLoanCOBWorkerItemWriter` for synchronous inline processing.
+
+### Key Step Components
+
+| Class | Role |
+|-------|------|
+| `WorkingCapitalLoanCOBPartitioner` | Creates `ExecutionContext` partitions, each holding a range of WCL IDs |
+| `WorkingCapitalLoanCOBWorkerItemReader` | Reads WCL account IDs for current partition from `WorkingCapitalLoanRetrieveIdService` |
+| `WorkingCapitalLoanCOBWorkerItemProcessor` | Runs each WCL through the ordered `WorkingCapitalLoanCOBBusinessStep` chain |
+| `WorkingCapitalLoanCOBWorkerItemWriter` | Commits processed WCL state changes and releases the per-account lock |
+| `AbstractWorkingCapitalLoanCOBWorkerItemProcessor` | Base class with shared business-step execution logic |
+| `AbstractWorkingCapitalLoanCOBWorkerItemWriter` | Base class with shared post-processing logic |
+| `ApplyWorkingCapitalLoanLockTasklet` | Acquires `WorkingCapitalLoanAccountLock` rows before worker steps begin |
+| `UnlockProcessedWorkingCapitalLoansTasklet` | Removes `WorkingCapitalLoanAccountLock` rows after successful processing |
+| `WorkingCapitalLoanLockingServiceImpl` | Service: acquires/releases locks in `m_wc_loan_account_locks` |
+| `WorkingCapitalAccountLockServiceImpl` | Service: delegates to repository with `LockOwner` semantics |
+
+---
+
+## COB Business Steps
+
+All business steps implement `WorkingCapitalLoanCOBBusinessStep` (in `fineract-working-capital-loan/src/main/java/org/apache/fineract/cob/workingcapitalloan/businessstep/`):
+
+| Class | Step Name | Purpose |
+|-------|-----------|---------|
+| `BreachScheduleBusinessStep` | `BREACH_SCHEDULE` | Evaluates if the WCL has crossed breach thresholds; persists breach schedule |
+| `NearBreachEvaluationBusinessStep` | `NEAR_BREACH_EVALUATION` | Checks if WCL is approaching near-breach threshold; creates notifications |
+| `DelinquencyRangeScheduleBusinessStep` | `DELINQUENCY_RANGE_SCHEDULE` | Updates delinquency range classification |
+| `DiscountFeeAmortizationBusinessStep` | `DISCOUNT_FEE_AMORTIZATION` | Amortizes discount fees on EIR products |
+| `WorkingCapitalLoanDelinquencyClassificationBusinessStep` | `WCL_DELINQUENCY_CLASSIFICATION` | Classifies delinquency state per product bucket |
+| `DummyBusinessStep` | (test/placeholder) | No-op step used for testing |
+
+---
+
+## Breach Domain — `workingcapitalloanbreach`
+
+Package: `org.apache.fineract.portfolio.workingcapitalloanbreach`
+
+| Class | Role |
+|-------|------|
+| `WorkingCapitalBreach` (entity) | Defines breach thresholds; referenced by `WorkingCapitalLoanProduct.breach` |
+| `WorkingCapitalBreachApiResource` | REST CRUD for breach definitions |
+| `WorkingCapitalBreachData` | DTO returned by read service |
+| `WorkingCapitalBreachRequest` | Request body DTO |
+| `WorkingCapitalBreachTemplateResponse` | Template response for UI dropdowns |
+| `WorkingCapitalBreachReadPlatformService` | Read interface |
+| `WorkingCapitalBreachReadPlatformServiceImpl` | Read implementation |
+| `WorkingCapitalBreachWritePlatformService` | Write interface |
+| `WorkingCapitalBreachWritePlatformServiceImpl` | Write implementation |
+| `CreateWorkingCapitalBreachCommandHandler` | CQRS: `CREATE_WORKING_CAPITAL_BREACH` |
+| `UpdateWorkingCapitalBreachCommandHandler` | CQRS: `UPDATE_WORKING_CAPITAL_BREACH` |
+| `DeleteWorkingCapitalBreachCommandHandler` | CQRS: `DELETE_WORKING_CAPITAL_BREACH` |
+| `WorkingCapitalBreachMapper` | MapStruct mapper |
+| `WorkingCapitalBreachRepository` | Spring Data JPA repository |
+| `WorkingCapitalBreachParseAndValidator` | JSON validator for breach requests |
+| `WorkingCapitalBreachNotFoundException` | Thrown when a breach ID is not found |
+
+---
+
+## Near-Breach Domain — `workingcapitalloannearbreach`
+
+Package: `org.apache.fineract.portfolio.workingcapitalloannearbreach`
+
+Parallel structure to the breach domain:
+
+| Class | Role |
+|-------|------|
+| `WorkingCapitalNearBreach` (entity) | Defines near-breach thresholds; referenced by `WorkingCapitalLoanProduct.nearBreach` |
+| `WorkingCapitalNearBreachApiResource` | REST CRUD |
+| `WorkingCapitalNearBreachData` | DTO |
+| `WorkingCapitalNearBreachRequest` | Request body DTO |
+| `WorkingCapitalNearBreachReadPlatformService` / `Impl` | Read service |
+| `WorkingCapitalNearBreachWritePlatformService` / `Impl` | Write service |
+| `CreateWorkingCapitalNearBreachCommandHandler` | CQRS: CREATE |
+| `UpdateWorkingCapitalNearBreachCommandHandler` | CQRS: UPDATE |
+| `DeleteWorkingCapitalNearBreachCommandHandler` | CQRS: DELETE |
+| `WorkingCapitalNearBreachMapper` | MapStruct mapper |
+| `WorkingCapitalNearBreachRepository` | JPA repository |
+| `WorkingCapitalNearBreachNotFoundException` | Not-found exception |
+
+---
+
+## API Resources
+
+### Public WCL Account APIs
+
+| Resource Class | Path | Purpose |
+|----------------|------|---------|
+| `WorkingCapitalLoanApiResource` | `/v1/working-capital-loans` | WCL account CRUD (disbursement, repayment) |
+| `WorkingCapitalLoanTransactionsApiResource` | `/v1/working-capital-loans/{loanId}/transactions` | Transaction listing and actions |
+| `WorkingCapitalLoanChargesApiResource` | `/v1/working-capital-loans/{loanId}/charges` | Charge management on a WCL account |
+| `WorkingCapitalLoanAmortizationScheduleApiResource` | `/v1/working-capital-loans/{loanId}/amortization-schedule` | Projected amortization schedule |
+| `WorkingCapitalLoanBreachScheduleApiResource` | `/v1/working-capital-loans/{loanId}/breach-schedule` | Breach schedule history |
+| `WorkingCapitalLoanDelinquencyRangeScheduleApiResource` | `/v1/working-capital-loans/{loanId}/delinquency-range-schedule` | Delinquency range schedule |
+| `WorkingCapitalLoanDelinquencyActionApiResource` | `/v1/working-capital-loans/{loanId}/delinquency-action` | Pause/resume delinquency |
+| `WorkingCapitalLoanProductApiResource` | `/v1/working-capital-loan-products` | Product CRUD |
+| `InternalWorkingCapitalLoanApiResource` | `/v1/internal/working-capital-loans` | Internal service-to-service calls (payment processing) |
+
+### COB Management APIs
+
+| Class | Path | Profile |
+|-------|------|---------|
+| `InternalWorkingCapitalLoanCOBApiResource` | `/v1/internal/working-capital-loans` (test endpoints) | `@Profile(FineractProfiles.TEST)` — test/dev only |
+| `InternalWorkingCapitalAccountLockApiResource` | `/v1/internal/working-capital-loan-account-locks` | Internal lock management |
+
+---
+
+## Transaction Domain Events
+
+All events in `fineract-working-capital-loan/src/main/java/org/apache/fineract/infrastructure/event/business/domain/workingcapitalloan/transaction/`:
+
+| Event Class | Trigger |
+|-------------|---------|
+| `WorkingCapitalLoanTransactionBusinessEvent` | Base/marker for all WCL transaction events |
+| `WorkingCapitalLoanDisbursalTransactionBusinessEvent` | WCL disbursement processed |
+| `WorkingCapitalLoanRepaymentTransactionBusinessEvent` | Repayment received |
+| `WorkingCapitalLoanUndoDisbursalTransactionBusinessEvent` | Disbursement reversed |
+| `WorkingCapitalLoanCreditBalanceRefundTransactionBusinessEvent` | Credit balance refunded |
+| `WorkingCapitalLoanDiscountFeeTransactionBusinessEvent` | Discount fee applied |
+| `WorkingCapitalLoanDiscountFeeAdjustmentTransactionBusinessEvent` | Discount fee adjustment |
+
+---
+
+## Amortization Calculator
+
+`fineract-working-capital-loan/src/main/java/org/apache/fineract/portfolio/workingcapitalloan/calc/`
+
+| Class | Purpose |
+|-------|---------|
+| `ProjectedAmortizationScheduleCalculator` | Interface for schedule calculation |
+| `DefaultProjectedAmortizationScheduleCalculator` | Default implementation using `TvmFunctions` |
+| `ProjectedAmortizationScheduleModel` | Inputs model |
+| `ProjectedPayment` | Single period payment data |
+| `TvmFunctions` | Time-value-of-money math (PMT, NPV, etc.) |
+
+---
+
+## Gotchas and Invariants
+
+- **`InternalWorkingCapitalLoanCOBApiResource` is TEST-PROFILE-ONLY.** It logs a `WARN` on startup and must never be used in production. It populates test data via `TestData`.
+- **WCL charges are restricted to `SPECIFIED_DUE_DATE` + `FLAT`.** The validator `WorkingCapitalLoanProductDataValidator` enforces `ChargeTimeType.validWorkingCapitalLoanValues()` and `ChargeCalculationType.validEnumsForWorkingCapitalLoan()`.
+- **`WorkingCapitalLoanProductPaymentAllocationRule` uses a custom converter**: `WorkingCapitalPaymentAllocationTypeListConverter` serialises the `List<WorkingCapitalPaymentAllocationType>` to a comma-separated string in the `allocation_types` VARCHAR column.
+- **Lock ordering**: `ApplyWorkingCapitalLoanLockTasklet` must run before worker steps; `UnlockProcessedWorkingCapitalLoansTasklet` must run after. Violations cause deadlocks or stale locks.
+- **`WorkingCapitalLoanCOBConstant.NUMBER_OF_DAYS_BEHIND`** governs how many past-business-date WCL accounts are eligible for catch-up processing in a single COB run.
+- **Distinct `AccountLock` hierarchy**: `WorkingCapitalLoanAccountLock` inherits `AccountLock` from `fineract-core` but writes to `m_wc_loan_account_locks`, not `m_loan_account_locks`. Mixing up lock tables causes accounts to remain unlocked or double-locked.

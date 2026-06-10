@@ -1,0 +1,261 @@
+---
+title: "Branch Teller and Cashier Cash Management"
+sidebarTitle: "Branch Teller"
+description: "Full reference for fineract-branch: Teller, Cashier, CashierTransaction entities, all enums, REST endpoints, CQRS handlers, and exception conditions."
+---
+
+The `fineract-branch` module implements branch-level cash management — the ability for an MFI to track physical cash flowing through tellers and the cashiers assigned to them. A `Teller` is a cash station within an `Office`; a `Cashier` is a staff member allocated to a teller for a date range. `CashierTransaction` records each cash movement (allocate, settle, cash in, cash out). All write operations follow the platform-wide CQRS pattern, routed through `PortfolioCommandSourceWritePlatformService`.
+
+---
+
+## Module File Inventory
+
+| File | Purpose |
+|------|---------|
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/TellerApiResource.java` | JAX-RS controller, path `/v1/tellers` |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/CashierApiResource.java` | JAX-RS controller for cashier sub-resources |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/TellerJournalApiResource.java` | JAX-RS controller for teller journal |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/Teller.java` | JPA entity, table `m_tellers` |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerStatus.java` | Enum: teller lifecycle states |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/Cashier.java` | JPA entity, table `m_cashiers` |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/CashierTransaction.java` | JPA entity, table `m_cashier_transactions` |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/CashierTxnType.java` | Value object: transaction type constants |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerJournal.java` | JPA entity: journal view |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerTransaction.java` | JPA entity: teller transaction |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/TellerWritePlatformService.java` | Write service for teller CRUD |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/CashierWritePlatformService.java` | Write service for cashier operations |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/TellerManagementReadPlatformService.java` | Read service for all teller/cashier queries |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/TellerTransactionWritePlatformService.java` | Write service for transactions |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/serialization/TellerCommandFromApiJsonDeserializer.java` | JSON → command deserialiser |
+| `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/util/DateRange.java` | Utility: parses date range query params |
+
+---
+
+## `Teller` Entity — `m_tellers`
+
+`Teller` extends `AbstractPersistableCustom<Long>`. Table has a unique constraint on `name`: `@UniqueConstraint(name="ux_tellers_name", columnNames={"name"})`.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `office_id` | `office` | `Office` (ManyToOne, LAZY) | Office this teller belongs to |
+| `debit_account_id` | `debitAccount` | `GLAccount` (ManyToOne, EAGER) | Cash-in GL account |
+| `credit_account_id` | `creditAccount` | `GLAccount` (ManyToOne, EAGER) | Cash-out GL account |
+| `name` | `name` | `String(100)` | Unique display name |
+| `description` | `description` | `String(500)` | Optional description |
+| `valid_from` | `startDate` | `LocalDate` | Teller operational start |
+| `valid_to` | `endDate` | `LocalDate` | Teller operational end (nullable) |
+| `state` | `status` | `Integer` | Maps to `TellerStatus` ordinal |
+| (set) | `cashiers` | `Set<Cashier>` | LAZY, `mappedBy="teller"` |
+
+### `TellerStatus` Enum
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerStatus.java`
+
+| Value | int | Code |
+|-------|-----|------|
+| `INVALID` | 0 | `tellerStatusType.invalid` |
+| `PENDING` | 100 | `tellerStatusType.pending` |
+| `ACTIVE` | 300 | `tellerStatusType.active` |
+| `INACTIVE` | 400 | `tellerStatusType.inactive` |
+| `CLOSED` | 600 | `tellerStatusType.closed` |
+
+Note: status values are **non-sequential** (100, 300, 400, 600) to match the platform-wide convention for entity status codes.
+
+---
+
+## `Cashier` Entity — `m_cashiers`
+
+`Cashier` extends `AbstractPersistableCustom<Long>`. Unique constraint: `@UniqueConstraint(name="ux_cashiers_staff_teller", columnNames={"staff_id","teller_id"})` — one staff member cannot be allocated to the same teller twice with overlapping dates.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `staff_id` | `staff` | `Staff` (ManyToOne, LAZY) | Staff member acting as cashier |
+| `teller_id` | `teller` | `Teller` (ManyToOne, LAZY) | Parent teller |
+| `description` | `description` | `String(500)` | Optional notes |
+| `start_date` | `startDate` | `LocalDate` | Allocation start |
+| `end_date` | `endDate` | `LocalDate` | Allocation end |
+| `full_day` | `isFullDay` | `Boolean` | Full-day allocation flag |
+| `start_time` | `startTime` | `String(10)` | HH:mm for partial-day shifts |
+| `end_time` | `endTime` | `String(10)` | HH:mm for partial-day shifts |
+| (transient) | `office` | `Office` | Populated from parent teller at service layer |
+
+The `CashierRepositoryWrapper` provides `findOneWithNotFoundDetection(Long id)` which throws `CashierNotFoundException`.
+
+---
+
+## `CashierTransaction` Entity — `m_cashier_transactions`
+
+`CashierTransaction` extends `AbstractPersistableCustom<Long>`.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `cashier_id` | `cashier` | `Cashier` (ManyToOne, LAZY) | Owning cashier |
+| `txn_type` | `txnType` | `Integer` | Maps to `CashierTxnType` id |
+| `txn_date` | `txnDate` | `LocalDate` | Transaction date |
+| `txn_amount` | `txnAmount` | `BigDecimal(19,6)` | Amount |
+| `txn_note` | `txnNote` | `String` | Free-text notes |
+| `entity_type` | `entityType` | `String` | E.g. `"loans"`, `"savings"` |
+| `entity_id` | `entityId` | `Long` | Loan/savings account ID |
+| `created_date` | `createdDate` | `LocalDateTime` | Auto-set to system time |
+| `currency_code` | `currencyCode` | `String` | ISO 4217 |
+| (transient) | `office` | `Office` | Resolved at service layer |
+| (transient) | `teller` | `Teller` | Resolved at service layer |
+
+### `CashierTxnType` — Value Object
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/CashierTxnType.java`
+
+This is a **non-enum** value object with static constants:
+
+| Constant | id | value |
+|----------|----|-------|
+| `ALLOCATE` | 101 | `"Allocate Cash"` |
+| `SETTLE` | 102 | `"Settle Cash"` |
+| `INWARD_CASH_TXN` | 103 | `"Cash In"` |
+| `OUTWARD_CASH_TXN` | 104 | `"Cash Out"` |
+
+`getCashierTxnType(Integer id)` performs the reverse lookup. The int values are stored in `m_cashier_transactions.txn_type`.
+
+---
+
+## `TellerJournal` Entity
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerJournal.java` — represents a journal view row returned by `TellerManagementReadPlatformService.getJournalData(tellerId, currencyCode, dateRange)`. Fields include `officeId`, `tellerId`, `cashierId`, `txnType`, `txnDate`, `txnAmount`, `txnNote`, `entityType`, `entityId`.
+
+---
+
+## `TellerTransaction` Entity
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/domain/TellerTransaction.java` — represents a teller-level transaction record (distinct from `CashierTransaction`). Table: `m_teller_transactions`. Repository: `TellerTransactionRepository`.
+
+---
+
+## REST Endpoints
+
+### `TellerApiResource` — `/v1/tellers`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/TellerApiResource.java`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/tellers` | List tellers (optionally filtered by `?officeId=`) |
+| GET | `/v1/tellers/{tellerId}` | Retrieve a single teller |
+| POST | `/v1/tellers` | Create teller (mandatory: `name`, `officeId`, `description`, `startDate`, `status`) |
+| PUT | `/v1/tellers/{tellerId}` | Update teller |
+| DELETE | `/v1/tellers/{tellerId}` | Delete teller |
+| GET | `/v1/tellers/{tellerId}/cashiers` | List all cashiers for a teller |
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}` | Retrieve a specific cashier |
+| POST | `/v1/tellers/{tellerId}/cashiers` | Allocate a cashier to a teller |
+| PUT | `/v1/tellers/{tellerId}/cashiers/{cashierId}` | Update cashier allocation |
+| DELETE | `/v1/tellers/{tellerId}/cashiers/{cashierId}` | Remove cashier allocation |
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}/summaryandtransactions` | Paginated transactions with summary totals |
+| GET | `/v1/tellers/{tellerId}/cashiers/{cashierId}/transactions` | Cashier transaction history |
+| POST | `/v1/tellers/{tellerId}/cashiers/{cashierId}/transactions` | Record a cash transaction (`txnType` in body) |
+| POST | `/v1/tellers/{tellerId}/cashiers/{cashierId}/allocate` | Convenience: allocate cash (type 101) |
+| POST | `/v1/tellers/{tellerId}/cashiers/{cashierId}/settle` | Convenience: settle cash (type 102) |
+| GET | `/v1/tellers/{tellerId}/journals` | Journal entries for the teller |
+
+### `CashierApiResource`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/CashierApiResource.java` — provides an alternative path for cashier operations, accessible at `/v1/cashiers`.
+
+### `TellerJournalApiResource`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/api/TellerJournalApiResource.java` — path `/v1/tellers/{tellerId}/journals`, supports `?currencyCode=` and `?startDate=`/`?endDate=` query parameters parsed by `DateRange`.
+
+---
+
+## Service Interfaces
+
+### `TellerWritePlatformService`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/TellerWritePlatformService.java`
+
+| Method | Command Wrapper |
+|--------|----------------|
+| `createTeller(JsonCommand)` | `CREATE_TELLER` |
+| `modifyTeller(Long, JsonCommand)` | `UPDATE_TELLER` |
+| `deleteTeller(Long)` | `DELETE_TELLER` |
+
+### `CashierWritePlatformService`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/CashierWritePlatformService.java`
+
+| Method | Description |
+|--------|-------------|
+| `allocateCashierToTeller(Long, JsonCommand)` | Allocate cashier to teller |
+| `updateCashierAllocation(Long, Long, JsonCommand)` | Modify cashier allocation dates/times |
+| `deleteCashierAllocation(Long, Long, JsonCommand)` | Remove cashier from teller |
+| `allocateCashToCashier(Long, JsonCommand)` | Record ALLOCATE transaction (type 101) |
+| `settleCashFromCashier(Long, JsonCommand)` | Record SETTLE transaction (type 102) |
+
+### `TellerManagementReadPlatformService`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/TellerManagementReadPlatformService.java`
+
+Key methods: `getTellers(Long officeId)`, `findTeller(Long tellerId)`, `getCashiersForTeller(Long tellerId, Date from, Date to)` → `CashiersForTeller`, `getJournalData(Long tellerId, String currencyCode, DateRange)` → `Collection<TellerJournalData>`, `retrieveCashierTransactions(Long cashierId, SearchParameters)` → `Page<CashierTransactionData>`, `retrieveCashierTransactionsSummary(Long cashierId)` → `CashierTransactionsWithSummaryData`.
+
+### `TellerTransactionWritePlatformService`
+
+`fineract-branch/src/main/java/org/apache/fineract/organisation/teller/service/TellerTransactionWritePlatformService.java` — handles `CREATE_TELLER_TRANSACTION` command, persists `TellerTransaction` and delegates to the loan/savings transaction services when `entityType` is `"loans"` or `"savings"`.
+
+---
+
+## CQRS Handler Classes
+
+All handlers are in `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/handler/`:
+
+| Handler Class | Command Processed |
+|---------------|-------------------|
+| `CreateTellerCommandHandler` | `CREATE_TELLER` |
+| `UpdateTellerCommandHandler` | `UPDATE_TELLER` |
+| `DeleteTellerCommandHandler` | `DELETE_TELLER` |
+| `AllocateCashierToTellerCommandHandler` | `ALLOCATE_CASHIER_TO_TELLER` |
+| `ModifyCashierCommandHandler` | `UPDATE_CASHIER_ALLOCATION` |
+| `DeleteCashierAllocationCommandHandler` | `DELETE_CASHIER_ALLOCATION` |
+| `AllocateCashToCashierCommandHandler` | `ALLOCATE_CASH_TO_CASHIER` |
+| `SettleCashFromCashierCommandHandler` | `SETTLE_CASH_FROM_CASHIER` |
+| `UpdateCashierAllocationCommandHandler` | `UPDATE_CASHIER` |
+| `CreateTellerTransactionCommandHandler` | `CREATE_TELLER_TRANSACTION` |
+
+---
+
+## Exception Classes and Conditions
+
+All exceptions in `fineract-branch/src/main/java/org/apache/fineract/organisation/teller/exception/`:
+
+| Exception | Thrown when |
+|-----------|------------|
+| `TellerNotFoundException` | `TellerRepositoryWrapper.findOneWithNotFoundDetection(id)` finds no row |
+| `CashierNotFoundException` | `CashierRepositoryWrapper.findOneWithNotFoundDetection(id)` finds no row |
+| `CashierAlreadyAllocated` | A cashier is already assigned to the same teller with overlapping dates |
+| `CashierExistForTellerException` | Attempt to delete a teller that still has cashiers |
+| `CashierDateRangeOutOfTellerDateRangeException` | Cashier allocation dates extend beyond teller validity window |
+| `CashierInsufficientAmountException` | A SETTLE transaction exceeds the cashier's current balance |
+| `InvalidDateInputException` | Date string cannot be parsed by `DateRange` |
+
+---
+
+## Data Objects
+
+| Class | Location |
+|-------|---------|
+| `TellerData` | `fineract-branch/.../data/TellerData.java` |
+| `CashierData` | `fineract-branch/.../data/CashierData.java` |
+| `CashierTransactionData` | `fineract-branch/.../data/CashierTransactionData.java` |
+| `CashierTransactionsWithSummaryData` | `fineract-branch/.../data/CashierTransactionsWithSummaryData.java` |
+| `CashierTransactionTypeTotalsData` | `fineract-branch/.../data/CashierTransactionTypeTotalsData.java` |
+| `TellerJournalData` | `fineract-branch/.../data/TellerJournalData.java` |
+| `TellerTransactionData` | `fineract-branch/.../data/TellerTransactionData.java` |
+| `CashiersForTeller` | `fineract-branch/.../domain/model/CashiersForTeller.java` |
+
+---
+
+## Gotchas and Invariants
+
+- **`status` uses non-standard int values**: `PENDING=100`, `ACTIVE=300`, `INACTIVE=400`, `CLOSED=600`. Never compare raw ints with sequential ordinals.
+- **`CashierTxnType` is not a Java `enum`**: it is a class with static fields. Use `CashierTxnType.getCashierTxnType(id)` for lookup; avoid `Enum.valueOf`.
+- **Cashier balance tracking**: the platform does not maintain a dedicated balance column. The current balance for a cashier is computed by summing `CashierTransaction.txnAmount` with signs: ALLOCATE (+), INWARD_CASH_TXN (+), SETTLE (−), OUTWARD_CASH_TXN (−). `CashierInsufficientAmountException` is thrown when a withdrawal/settle exceeds this computed balance.
+- **No GL entries from branch teller module**: the `Teller.debitAccount` / `creditAccount` fields reference GL accounts, but the branch teller module itself does **not** post journal entries. Journal entry posting is expected to be handled by a separate integration or manual process.
+- **`TellerTransaction` vs `CashierTransaction`**: `TellerTransaction` records the overall teller-level transaction (maps to loan/savings), while `CashierTransaction` tracks the physical cash movement. Both are created on a single `CREATE_TELLER_TRANSACTION` command.
+- **Partial-day cashiers**: `isFullDay = false` requires `startTime` and `endTime` in `HH:mm` format, parsed from the string column via `Splitter`.

@@ -1,0 +1,306 @@
+---
+title: "COB Business Steps: Registration, Interface & Inventory"
+sidebarTitle: "Business Steps"
+description: "Complete reference for COBBusinessStep interface, all known loan COB step implementations, database configuration, API endpoints, and how to add a custom step."
+---
+
+Business steps are the unit of work COB applies to each loan account. They are registered in a database table, ordered by priority, and executed sequentially per loan by the COB item processor. A step that fails during processing causes the loan to be skipped (error recorded in its lock row) rather than aborting the entire batch.
+
+## `COBBusinessStep<T>` Interface
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStep.java`
+
+```java
+public interface COBBusinessStep<T extends AbstractPersistableCustom<Long>> {
+
+    T execute(T input);
+
+    String getEnumStyledName();
+
+    String getHumanReadableName();
+}
+```
+
+- **`execute(T input)`** — Receives the domain entity (e.g., `Loan`), applies its logic, and returns the (possibly mutated) entity. Returning `null` is valid and signals the step should be skipped for that loan.
+- **`getEnumStyledName()`** — The canonical UPPER_SNAKE_CASE identifier stored in the `m_batch_business_steps.step_name` column. This value is used to look up the step at runtime.
+- **`getHumanReadableName()`** — Display name for UI and configuration APIs.
+
+The type parameter `T` must extend `AbstractPersistableCustom<Long>` (`org.apache.fineract.infrastructure.core.domain.AbstractPersistableCustom`).
+
+## `LoanCOBBusinessStep`
+
+**File:** `fineract-loan/src/main/java/org/apache/fineract/cob/loan/LoanCOBBusinessStep.java`
+
+```java
+public interface LoanCOBBusinessStep extends COBBusinessStep<Loan> {
+}
+```
+
+All loan COB step implementations must implement `LoanCOBBusinessStep`. The `COBBusinessStepService` uses the interface class as a Spring bean type filter: `cobBusinessStepService.getCOBBusinessSteps(LoanCOBBusinessStep.class, LoanCOBConstant.LOAN_COB_JOB_NAME)`.
+
+## `BusinessStepCategory` Enum
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BusinessStepCategory.java`
+
+```java
+public enum BusinessStepCategory {
+    LOAN("LOAN");
+}
+```
+
+Currently only one category exists. The `toString()` method returns the name string (`"LOAN"`). `BusinessStepCategory.getCategoryName(String)` performs a reverse lookup and throws `IllegalArgumentException` if not found.
+
+## `BatchBusinessStep` Entity
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/domain/BatchBusinessStep.java`
+**Table:** `m_batch_business_steps`
+
+```java
+@Entity
+@Table(name = "m_batch_business_steps")
+public class BatchBusinessStep extends AbstractPersistableCustom<Long> {
+
+    @Column(name = "job_name",    nullable = false)  private String jobName;
+    @Column(name = "step_name",   nullable = false)  private String stepName;
+    @Column(name = "step_order",  nullable = false)  private Long stepOrder;
+}
+```
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | BIGINT PK | Inherited from `AbstractPersistableCustom` |
+| `job_name` | VARCHAR NOT NULL | Job identifier, e.g. `"LOAN_CLOSE_OF_BUSINESS"` |
+| `step_name` | VARCHAR NOT NULL | Matches `COBBusinessStep.getEnumStyledName()`, e.g. `"ADD_PERIODIC_ACCRUAL_ENTRIES"` |
+| `step_order` | BIGINT NOT NULL | Execution order; lower = earlier |
+
+The `BatchBusinessStepRepository` (`fineract-cob/.../cob/domain/BatchBusinessStepRepository.java`) extends Spring Data `JpaRepository<BatchBusinessStep, Long>`.
+
+**Important:** `job_name` in `BatchBusinessStep` is `LoanCOBConstant.LOAN_COB_JOB_NAME = "LOAN_CLOSE_OF_BUSINESS"`, NOT `"LOAN_COB"`. These are distinct constants with different purposes.
+
+## `COBBusinessStepService`
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStepService.java`
+**Implementation:** `fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStepServiceImpl.java`
+
+The service loads enabled business steps for a job at partition time. It:
+1. Queries `BatchBusinessStepRepository` by `jobName` ordered by `stepOrder`.
+2. Filters to only steps whose `stepName` matches a bean implementing the given step interface class.
+3. Returns `Set<BusinessStepNameAndOrder>` (`fineract-cob/.../cob/data/BusinessStepNameAndOrder.java`) containing the step bean name and its order.
+
+## Configuration API — `ConfigureBusinessStepApiResource`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/api/ConfigureBusinessStepApiResource.java`
+**Base path:** `/v1/jobs`
+
+| Method | Path | Returns | Description |
+|--------|------|---------|-------------|
+| `GET` | `/v1/jobs/names` | `ConfiguredJobNamesDTO` | All job names that have business steps configured |
+| `GET` | `/v1/jobs/{jobName}/steps` | `JobBusinessStepConfigData` | Configured and enabled steps for the job, in order |
+| `PUT` | `/v1/jobs/{jobName}/steps` | 204 No Content | Update step order for a job; body is `BusinessStepRequest` |
+| `GET` | `/v1/jobs/{jobName}/available-steps` | `JobBusinessStepDetail` | All steps available (registered Spring beans) for the job, regardless of enabled state |
+
+`PUT /v1/jobs/{jobName}/steps` routes through the command framework: `CommandWrapperBuilder.updateBusinessStepConfig(jobName)` → `BusinessStepConfigUpdateHandler` → `ConfigJobParameterService.updateStepConfigByJobName()`.
+
+### `BusinessStepConfigUpdateHandler`
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BusinessStepConfigUpdateHandler.java`
+
+```java
+@CommandType(entity = "BATCH_BUSINESS_STEP", action = "UPDATE")
+public class BusinessStepConfigUpdateHandler implements NewCommandSourceHandler {
+    @Override
+    @Transactional
+    public CommandProcessingResult processCommand(JsonCommand command) {
+        return configJobParameterService.updateStepConfigByJobName(command, command.getJobName());
+    }
+}
+```
+
+Updates to step configuration are audited via the command processing framework.
+
+### `ConfigJobParameterService`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/ConfigJobParameterService.java`
+**Implementation:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/ConfigJobParameterServiceImpl.java`
+
+Key methods:
+- `getAllConfiguredJobNames()` → list of distinct `job_name` values from `m_batch_business_steps`
+- `getBusinessStepConfigByJobName(jobName)` → `JobBusinessStepConfigData` (ordered, enabled steps)
+- `getAvailableBusinessStepsByJobName(jobName)` → `JobBusinessStepDetail` (all registered beans for category)
+- `updateStepConfigByJobName(command, jobName)` → `CommandProcessingResult` (persists updated `BatchBusinessStep` rows)
+
+## Data Transfer Objects
+
+| Class | File (fineract-cob/…/cob/data/) | Fields |
+|-------|--------------------------------|--------|
+| `BusinessStep` | `data/BusinessStep.java` | `stepName`, `stepOrder` |
+| `BusinessStepDetail` | `data/BusinessStepDetail.java` | `stepName`, `humanReadableName` |
+| `BusinessStepNameAndOrder` | `data/BusinessStepNameAndOrder.java` | `businessStepName` (bean name), `order` |
+| `JobBusinessStepConfigData` | `data/JobBusinessStepConfigData.java` | `jobName`, `businessSteps: List<BusinessStep>` |
+| `JobBusinessStepDetail` | `data/JobBusinessStepDetail.java` | `jobName`, `businessSteps: List<BusinessStepDetail>` |
+
+## Exhaustive Loan COB Business Step Inventory
+
+All loan COB step implementations are in `fineract-provider/src/main/java/org/apache/fineract/cob/loan/`.
+
+| Class | File | `getEnumStyledName()` | `getHumanReadableName()` | What it does |
+|-------|------|-----------------------|--------------------------|--------------|
+| `AddPeriodicAccrualEntriesBusinessStep` | `...loan/AddPeriodicAccrualEntriesBusinessStep.java` | `ADD_PERIODIC_ACCRUAL_ENTRIES` | Add periodic accrual entries | Calls `LoanAccrualsProcessingService.addPeriodicAccruals(businessDate, loan)`; posts periodic accrual journal entries |
+| `AccrualActivityPostingBusinessStep` | `...loan/AccrualActivityPostingBusinessStep.java` | `ACCRUAL_ACTIVITY_POSTING` | Accrual Activity Posting on Installment Due Date | Posts accrual activity entries on installment due date |
+| `ApplyChargeToOverdueLoansBusinessStep` | `...loan/ApplyChargeToOverdueLoansBusinessStep.java` | `APPLY_CHARGE_TO_OVERDUE_LOANS` | Apply charge to overdue loans | Applies overdue charges to loans where installments are past due |
+| `LoanInterestRecalculationCOBBusinessStep` | `...loan/LoanInterestRecalculationCOBBusinessStep.java` | `LOAN_INTEREST_RECALCULATION` | Loan Interest Recalculation | Recalculates interest for loans with interest recalculation enabled |
+| `SetLoanDelinquencyTagsBusinessStep` | `...loan/SetLoanDelinquencyTagsBusinessStep.java` | `LOAN_DELINQUENCY_CLASSIFICATION` | Loan Delinquency Classification | Classifies delinquency range; fires `LoanDelinquencyRangeChangeBusinessEvent` via `LoanAccountDomainService` |
+| `UpdateLoanArrearsAgingBusinessStep` | `...loan/UpdateLoanArrearsAgingBusinessStep.java` | `UPDATE_LOAN_ARREARS_AGING` | Update loan arrears aging | Updates arrears aging data for overdue loan accounts |
+| `CheckLoanRepaymentDueBusinessStep` | `...loan/CheckLoanRepaymentDueBusinessStep.java` | `CHECK_LOAN_REPAYMENT_DUE` | Check loan repayment due | Fires `LoanRepaymentDueBusinessEvent` when installment is due within configured days; uses `ConfigurationDomainService.retrieveRepaymentDueDays()` or product-level override |
+| `CheckLoanRepaymentOverdueBusinessStep` | `...loan/CheckLoanRepaymentOverdueBusinessStep.java` | `CHECK_LOAN_REPAYMENT_OVERDUE` | Check loan repayment overdue | Fires overdue repayment business event for past-due installments |
+| `CheckDueInstallmentsBusinessStep` | `...loan/CheckDueInstallmentsBusinessStep.java` | `CHECK_DUE_INSTALLMENTS` | Check Due Installments | Checks for due installments and emits appropriate business events |
+| `BuyDownFeeAmortizationBusinessStep` | `...loan/BuyDownFeeAmortizationBusinessStep.java` | `BUY_DOWN_FEE_AMORTIZATION` | Buy Down Fee amortization | Amortizes buy-down fees over the loan term |
+| `CapitalizedIncomeAmortizationBusinessStep` | `...loan/CapitalizedIncomeAmortizationBusinessStep.java` | `CAPITALIZED_INCOME_AMORTIZATION` | Capitalized income amortization | Amortizes capitalized income over the loan schedule |
+
+## Service Layer
+
+### `COBBusinessStepService`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStepService.java`
+**Implementation:** `fineract-cob/src/main/java/org/apache/fineract/cob/COBBusinessStepServiceImpl.java`
+
+```java
+Set<BusinessStepNameAndOrder> getCOBBusinessSteps(
+    Class<? extends COBBusinessStep<?>> businessStepClass,
+    String jobName
+);
+```
+
+`getCOBBusinessSteps(LoanCOBBusinessStep.class, "LOAN_CLOSE_OF_BUSINESS")` is the canonical call in `LoanCOBPartitioner` and `AbstractItemProcessor`. It returns a set sorted by `step_order` ascending.
+
+### `BusinessStepCategoryService`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BusinessStepCategoryService.java`
+
+Maps job names to `BusinessStepCategory` values, allowing `ConfigJobParameterService` to discover all Spring beans of the correct step interface type for a given job.
+
+### `BusinessStepMapper`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BusinessStepMapper.java`
+
+Converts between `BatchBusinessStep` entities and `BusinessStep`/`BusinessStepDetail` DTOs.
+
+### `BusinessStepConfigDataParser`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BusinessStepConfigDataParser.java`
+
+Parses the JSON request body from `PUT /v1/jobs/{jobName}/steps` into a list of `BusinessStep` DTOs. Validates that all step names exist as registered beans.
+
+## Exceptions
+
+| Exception class | File | When thrown |
+|-----------------|------|-------------|
+| `BusinessStepException` | `fineract-cob/.../cob/exceptions/BusinessStepException.java` | When a step's `execute()` fails and wants to mark the loan as errored |
+| `BusinessStepNotBelongsToJobException` | `fineract-cob/.../cob/exceptions/BusinessStepNotBelongsToJobException.java` | When a `PUT /v1/jobs/{jobName}/steps` request includes a step name that is not registered for that job category |
+
+`BusinessStepExceptionMapper` (`fineract-cob/.../core/exceptionmapper/BusinessStepExceptionMapper.java`) and `BusinessStepNotBelongsToJobExceptionMapper` map these to HTTP 400 responses.
+
+## How to Register a Custom Business Step
+
+The `custom/acme/` directory in the repository is the reference implementation pattern. Follow these steps to add your own step:
+
+### 1. Create the Step Implementation
+
+Place your implementation in a separate Gradle module (e.g., `custom/acme/loan/cob/`) in a custom package outside `org.apache.fineract`:
+
+```java
+// custom/acme/loan/cob/src/main/java/com/acme/fineract/loan/cob/AcmeNoopBusinessStep.java
+package com.acme.fineract.loan.cob;
+
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class AcmeNoopBusinessStep implements LoanCOBBusinessStep, InitializingBean {
+
+    private static final String ENUM_STYLED_NAME  = "ACME_LOAN_NOOP";
+    private static final String HUMAN_READABLE_NAME = "ACME Loan Noop";
+
+    private final LoanAccountDomainService loanAccountDomainService;  // DI works normally
+
+    @Override
+    public void afterPropertiesSet() throws Exception {
+        log.warn("Acme COB Loan: '{}'", getClass().getCanonicalName());
+    }
+
+    @Override
+    public Loan execute(Loan input) {
+        return input;  // noop — return loan unchanged
+    }
+
+    @Override
+    public String getEnumStyledName() { return ENUM_STYLED_NAME; }
+
+    @Override
+    public String getHumanReadableName() { return HUMAN_READABLE_NAME; }
+}
+```
+
+**File location:** `custom/acme/loan/cob/src/main/java/com/acme/fineract/loan/cob/AcmeNoopBusinessStep.java`
+
+### 2. Register in the Database
+
+Insert a row into `m_batch_business_steps`:
+```sql
+INSERT INTO m_batch_business_steps (job_name, step_name, step_order)
+VALUES ('LOAN_CLOSE_OF_BUSINESS', 'ACME_LOAN_NOOP', 100);
+```
+
+`step_order` determines the execution sequence relative to built-in steps (which typically use orders 1–10).
+
+### 3. Register via API (Runtime)
+
+After deployment, use the configuration API to enable the step without a database migration:
+```http
+PUT /fineract-provider/api/v1/jobs/LOAN_CLOSE_OF_BUSINESS/steps
+{
+  "businessSteps": [
+    { "stepName": "ADD_PERIODIC_ACCRUAL_ENTRIES", "order": 1 },
+    { "stepName": "LOAN_DELINQUENCY_CLASSIFICATION", "order": 2 },
+    { "stepName": "ACME_LOAN_NOOP", "order": 100 }
+  ]
+}
+```
+
+Steps not included in this list are disabled but remain in `m_batch_business_steps` with their old order preserved.
+
+### 4. Verify
+
+```http
+GET /fineract-provider/api/v1/jobs/LOAN_CLOSE_OF_BUSINESS/available-steps
+```
+Your step will appear in the response if it is a Spring bean implementing `LoanCOBBusinessStep`. If it does not appear, the Spring context did not load your `@Component`.
+
+```http
+GET /fineract-provider/api/v1/jobs/LOAN_CLOSE_OF_BUSINESS/steps
+```
+Confirms the currently active (enabled) steps in execution order.
+
+## Error Handling Within Steps
+
+Steps should throw `BusinessStepException` when encountering a non-recoverable error for the current loan:
+
+```java
+try {
+    loanAccrualsProcessingService.addPeriodicAccruals(DateUtils.getBusinessLocalDate(), loan);
+} catch (MultiException e) {
+    throw new BusinessStepException(
+        String.format("Fail to process period accrual for loan id [%s]", loan.getId()), e
+    );
+}
+```
+
+`AbstractItemProcessor` catches any `Exception` from `execute()` and:
+1. Calls `loanLockingService.updateLockError(loanId, lockOwner, message, stacktrace)`.
+2. Rethrows the exception, causing the chunk's fault-tolerant skip policy to skip that loan.
+3. The loan remains locked with a non-null `error` field, making it discoverable via `GET /v1/loans/locked`.
+
+A loan with a non-null `error` in its lock record is considered "overrulable" (`AccountLockService.isAnyLockOverrulable()`) and can be manually unlocked and retried via catch-up.
+
+## Gotchas and Invariants
+
+- **`step_name` must exactly match `getEnumStyledName()`** — The runtime lookup is an exact string match. A mismatch means the bean will never be found and the step silently does nothing.
+- **`job_name` in DB is `LOAN_CLOSE_OF_BUSINESS`** — NOT `LOAN_COB`. Confusing these two constants (`LoanCOBConstant.JOB_NAME` vs. `LoanCOBConstant.LOAN_COB_JOB_NAME`) is a common mistake.
+- **Steps run in a single transaction per chunk** — All business steps for all loans in a chunk share one Spring transaction. A step that calls `flush()` mid-execution can expose partial state to later steps in the same chunk.
+- **Step order gaps are fine** — Gaps in `step_order` values (e.g., 1, 2, 100) are acceptable. The set is sorted numerically.
+- **`null` return from `execute()`** — If a step returns `null`, `AbstractItemProcessor` logs a debug message and stops processing further steps for that loan, passing `null` to the writer (which handles it).
+- **`BusinessStepCategoryService` maps to bean interface** — Adding a new step category requires updating `BusinessStepCategoryService` to map the new category string to the corresponding `COBBusinessStep` interface class. Without this, `getAvailableBusinessStepsByJobName()` will not discover your steps.

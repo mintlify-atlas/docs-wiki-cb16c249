@@ -1,0 +1,516 @@
+---
+title: "Fineract Loan Transaction Processors: All Strategies"
+sidebarTitle: "Transaction Processors"
+description: "Exhaustive reference for every LoanRepaymentScheduleTransactionProcessor implementation, allocation enums, processor selection logic, feature flags, and the AdvancedPaymentScheduleTransactionProcessor for progressive loans."
+---
+
+A transaction processor is the component that decides how a `LoanTransaction` (repayment, chargeback, waiver, etc.) is allocated across the components of each repayment schedule installment — that is, how much goes to principal, interest, fees, and penalties, and in which order. Apache Fineract ships nine concrete implementations (eight in `fineract-loan`, one in `fineract-progressive-loan`) and exposes them as Spring beans controlled by `@ConditionalOnProperty` flags. The active strategy for each loan is stored in `m_loan.loan_transaction_strategy_code`.
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-loan/…/transactionprocessor/LoanRepaymentScheduleTransactionProcessor.java` | Interface |
+| `fineract-loan/…/transactionprocessor/AbstractLoanRepaymentScheduleTransactionProcessor.java` | Abstract base implementation |
+| `fineract-loan/…/transactionprocessor/MoneyHolder.java` | Mutable `Money` wrapper used during allocation |
+| `fineract-loan/…/transactionprocessor/TransactionCtx.java` | Context object passed to `processLatestTransaction()` |
+| `fineract-loan/…/transactionprocessor/impl/FineractStyleLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Penalties, Fees, Interest, Principal |
+| `fineract-loan/…/transactionprocessor/impl/EarlyPaymentLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Interest first for all (including advance) |
+| `fineract-loan/…/transactionprocessor/impl/HeavensFamilyLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Interest first; advance pays future principal; waives interest |
+| `fineract-loan/…/transactionprocessor/impl/CreocoreLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Like HeavensFamily; interest first; advance pays future principal |
+| `fineract-loan/…/transactionprocessor/impl/RBILoanRepaymentScheduleTransactionProcessor.java` | Strategy: All interest (overdue + current) before any principal |
+| `fineract-loan/…/transactionprocessor/impl/InterestPrincipalPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Interest, Principal, Penalties, Fees |
+| `fineract-loan/…/transactionprocessor/impl/PrincipalInterestPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Principal, Interest, Penalties, Fees |
+| `fineract-loan/…/transactionprocessor/impl/DuePenFeeIntPriInAdvancePriPenFeeIntLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Due: Pen→Fee→Int→Pri; InAdvance: Pri→Pen→Fee→Int |
+| `fineract-loan/…/transactionprocessor/impl/DuePenIntPriFeeInAdvancePenIntPriFeeLoanRepaymentScheduleTransactionProcessor.java` | Strategy: Due: Pen→Int→Pri→Fee; InAdvance: Pen→Int→Pri→Fee |
+| `fineract-loan/…/domain/LoanRepaymentScheduleTransactionProcessorFactory.java` | Factory: resolves strategy by code |
+| `fineract-progressive-loan/…/transactionprocessor/impl/AdvancedPaymentScheduleTransactionProcessor.java` | Strategy for `PROGRESSIVE` loans (advanced allocation) |
+| `fineract-loan/…/loanproduct/domain/AllocationType.java` | Enum: PENALTY, FEE, PRINCIPAL, INTEREST |
+| `fineract-loan/…/loanproduct/domain/PaymentAllocationType.java` | Enum: 12-value cross-product for progressive allocation |
+| `fineract-loan/…/loanproduct/domain/PaymentAllocationTransactionType.java` | Enum: transaction types with custom allocation rules |
+| `fineract-loan/…/loanproduct/domain/CreditAllocationTransactionType.java` | Enum: CHARGEBACK |
+| `fineract-loan/…/loanproduct/domain/FutureInstallmentAllocationRule.java` | Enum: NEXT_INSTALLMENT, LAST_INSTALLMENT, NEXT_LAST_INSTALLMENT, REAMORTIZATION |
+| `fineract-loan/…/domain/LoanPaymentAllocationRule.java` | Loan-level copy of payment allocation rule |
+| `fineract-loan/…/domain/LoanCreditAllocationRule.java` | Loan-level copy of credit allocation rule |
+| `fineract-provider/src/main/resources/application.properties` | Feature flag declarations |
+
+---
+
+## `LoanRepaymentScheduleTransactionProcessor` Interface
+
+File: `…/transactionprocessor/LoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public interface LoanRepaymentScheduleTransactionProcessor {
+
+    String getCode();   // strategy code, e.g. "mifos-standard-strategy"
+    String getName();   // human-readable name
+
+    boolean accept(String s);  // true if code or name matches s (case-insensitive)
+
+    /**
+     * Process the most-recently-added transaction against the existing schedule.
+     * Called when the new transaction is the latest in chronological order.
+     */
+    ChangedTransactionDetail processLatestTransaction(LoanTransaction loanTransaction, TransactionCtx ctx);
+
+    /**
+     * Fully replay all transactions from disbursement date forward.
+     * Required when a transaction is backdated or an existing transaction is adjusted.
+     */
+    ChangedTransactionDetail reprocessLoanTransactions(
+        LocalDate disbursementDate,
+        List<LoanTransaction> repaymentsOrWaivers,
+        MonetaryCurrency currency,
+        List<LoanRepaymentScheduleInstallment> repaymentScheduleInstallments,
+        Set<LoanCharge> charges
+    );
+
+    /**
+     * Apply all post-disbursement transactions to the schedule.
+     * Used during interest recalculation.
+     */
+    Money handleRepaymentSchedule(
+        List<LoanTransaction> transactionsPostDisbursement,
+        MonetaryCurrency currency,
+        List<LoanRepaymentScheduleInstallment> installments,
+        Set<LoanCharge> loanCharges
+    );
+
+    /**
+     * Returns true if this processor introduces an interest-only installment
+     * for interest recalculation (only RBI-style processors set this).
+     */
+    boolean isInterestFirstRepaymentScheduleTransactionProcessor();
+}
+```
+
+---
+
+## `AbstractLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/transactionprocessor/AbstractLoanRepaymentScheduleTransactionProcessor.java`
+
+`@RequiredArgsConstructor`. Fields injected via constructor:
+
+```java
+protected final ExternalIdFactory externalIdFactory;
+protected final LoanChargeValidator loanChargeValidator;
+protected final LoanBalanceService loanBalanceService;
+protected final SingleLoanChargeRepaymentScheduleProcessingWrapper loanChargeProcessor;
+```
+
+### Template method structure
+
+`reprocessLoanTransactions()` is fully implemented in the abstract class:
+1. Reset all charge `paidAmount` for non-disbursement charges.
+2. Call `addChargeOnlyRepaymentInstallmentIfRequired(charges, installments)`.
+3. For each installment: `currentInstallment.resetDerivedComponents()` and `updateObligationsMet(...)`.
+4. Reprocess charges with `LoanRepaymentScheduleProcessingWrapper.reprocess(...)`.
+5. For each transaction in chronological order: call `processLatestTransaction(tx, ctx)` which internally calls the subclass-provided hook methods.
+
+Subclasses override:
+- `handleTransactionThatIsPaymentInAdvanceOfInstallment()` — behaviour when payment is earlier than the current installment's due date.
+- `handleTransactionThatIsALateRepaymentOfInstallment()` — behaviour for overdue payments.
+- `handleTransactionThatIsOnTimePaymentOfInstallment()` — the normal/on-time path.
+
+`TransactionCtx` (record) carries `List<LoanRepaymentScheduleInstallment>`, `Set<LoanCharge>`, `MonetaryCurrency`, and `ChangedTransactionDetail`.
+
+---
+
+## Concrete Implementations
+
+### 1. `FineractStyleLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/FineractStyleLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "mifos-standard-strategy";
+public static final String STRATEGY_NAME = "Penalties, Fees, Interest, Principal order";
+```
+
+**Allocation order (all payment timing):** Penalty → Fee → Interest → Principal.
+
+Both `handleTransactionThatIsPaymentInAdvanceOfInstallment()` and `handleTransactionThatIsALateRepaymentOfInstallment()` delegate directly to `handleTransactionThatIsOnTimePaymentOfInstallment()`. Advance payments reduce the current installment before moving to the next. **Does not waive interest for fully prepaid installments.**
+
+Feature flag: `fineract.loan.transactionprocessor.mifos-standard.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_MIFOS_STANDARD_ENABLED` (default `true`).
+
+---
+
+### 2. `EarlyPaymentLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/EarlyPaymentLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "early-repayment-strategy";
+public static final String STRATEGY_NAME = "Early Repayment Strategy";
+```
+
+**Allocation order:** Interest → Principal → Penalty → Fee (same for all payment timings including advance).
+
+For in-advance payments, `handleTransactionThatIsPaymentInAdvanceOfInstallment()` calls the same on-time handler, meaning advance funds pay interest first regardless of installment timing.
+
+Feature flag: `fineract.loan.transactionprocessor.early-repayment.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_EARLY_REPAYMENT_ENABLED` (default `true`).
+
+---
+
+### 3. `HeavensFamilyLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/HeavensFamilyLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "heavensfamily-strategy";
+public static final String STRATEGY_NAME = "HeavensFamily Unique";
+```
+
+**Key difference:** When an advance payment fully covers the **principal** of a future installment, the corresponding interest component is **automatically waived**. Excess over the current installment is applied to the **principal component of the next installment** rather than distributing interest first.
+
+Feature flag: `fineract.loan.transactionprocessor.heavensfamily.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_HEAVENSFAMILY_ENABLED` (default `true`).
+
+---
+
+### 4. `CreocoreLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/CreocoreLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "creocore-strategy";
+public static final String STRATEGY_NAME = "Creocore Unique";
+```
+
+**Behaviour:** Functionally identical to `HeavensFamilyLoanRepaymentScheduleTransactionProcessor` — interest first on-time, advance surplus goes to future principal, interest waived for fully prepaid installments. The difference is minor: Creocore uses a different comparison expression for determining if a payment is in advance (date comparison against `installment.getDueDate()` rather than both from and due dates).
+
+Feature flag: `fineract.loan.transactionprocessor.creocore.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_CREOCORE_ENABLED` (default `true`).
+
+---
+
+### 5. `RBILoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/RBILoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "rbi-india-strategy";
+public static final String STRATEGY_NAME = "Overdue/Due Fee/Int,Principal";
+```
+
+**RBI regulation behaviour:** All interest (both overdue and current) must be paid before any principal. For a partial payment on a loan with two installments (each 200 principal + 20 interest), a payment of 40 is split as: 20 to interest on installment #1, 20 to interest on installment #2, leaving 0 for principal.
+
+`isInterestFirstRepaymentScheduleTransactionProcessor()` returns `true`, which causes the schedule generator to insert an interest-only installment during recalculation.
+
+Feature flag: `fineract.loan.transactionprocessor.rbi-india.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_RBI_INDIA_ENABLED` (default `true`).
+
+---
+
+### 6. `InterestPrincipalPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/InterestPrincipalPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "interest-principal-penalties-fees-order-strategy";
+public static final String STRATEGY_NAME = "Interest, Principal, Penalties, Fees Order";
+```
+
+**Allocation order:** Interest → Principal → Penalty → Fee.
+
+Applied uniformly across all payment timings. No special advance-payment or waiver logic.
+
+Feature flag: `fineract.loan.transactionprocessor.interest-principal-penalties-fees.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_INTEREST_PRINCIPAL_PENALTIES_FEES_ENABLED` (default `true`).
+
+---
+
+### 7. `PrincipalInterestPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/PrincipalInterestPenaltyFeesOrderLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "principal-interest-penalties-fees-order-strategy";
+public static final String STRATEGY_NAME = "Principal, Interest, Penalties, Fees Order";
+```
+
+**Allocation order:** Principal → Interest → Penalty → Fee.
+
+Applied uniformly across all payment timings. Used when regulators require principal to be reduced first.
+
+Feature flag: `fineract.loan.transactionprocessor.principal-interest-penalties-fees.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_PRINCIPAL_INTEREST_PENALTIES_FEES_ENABLED` (default `true`).
+
+---
+
+### 8. `DuePenFeeIntPriInAdvancePriPenFeeIntLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/DuePenFeeIntPriInAdvancePriPenFeeIntLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest-strategy";
+public static final String STRATEGY_NAME = "Due penalty, fee, interest, principal, In advance principal, penalty, fee, interest";
+```
+
+**Dual-mode allocation:**
+- **Due / overdue payment:** Penalty → Fee → Interest → Principal
+- **In-advance payment:** Principal → Penalty → Fee → Interest
+
+Feature flag: `fineract.loan.transactionprocessor.due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_FEE_INTEREST_PRINCIPAL_IN_ADVANCE_PRINCIPAL_PENALTY_FEE_INTEREST_ENABLED` (default `true`).
+
+---
+
+### 9. `DuePenIntPriFeeInAdvancePenIntPriFeeLoanRepaymentScheduleTransactionProcessor`
+
+File: `…/impl/DuePenIntPriFeeInAdvancePenIntPriFeeLoanRepaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee-strategy";
+public static final String STRATEGY_NAME = "Due penalty, interest, principal, fee, In advance penalty, interest, principal, fee";
+```
+
+**Dual-mode allocation:**
+- **Due / overdue payment:** Penalty → Interest → Principal → Fee
+- **In-advance payment:** Penalty → Interest → Principal → Fee (same order, but only applied to the advance portion of each future installment)
+
+Feature flag: `fineract.loan.transactionprocessor.due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_INTEREST_PRINCIPAL_FEE_IN_ADVANCE_PENALTY_INTEREST_PRINCIPAL_FEE_ENABLED` (default `true`).
+
+---
+
+## `AdvancedPaymentScheduleTransactionProcessor` (Progressive Loans)
+
+File: `fineract-progressive-loan/src/main/java/org/apache/fineract/portfolio/loanaccount/domain/transactionprocessor/impl/AdvancedPaymentScheduleTransactionProcessor.java`
+
+```java
+public static final String STRATEGY_CODE = "advanced-payment-allocation-strategy";
+public static final String STRATEGY_NAME = "Advanced Payment Allocation Strategy";
+```
+
+This processor is the only one used by `PROGRESSIVE` schedule-type loans. It **does not extend `AbstractLoanRepaymentScheduleTransactionProcessor`** — it implements `LoanRepaymentScheduleTransactionProcessor` directly.
+
+**Key differences from cumulative processors:**
+
+1. **Product-driven allocation rules**: Each transaction type can have its own ordered `List<PaymentAllocationType>`, sourced from `Loan.paymentAllocationRules` (which are copies of `LoanProductPaymentAllocationRule`). The `DEFAULT` rule acts as a fallback.
+2. **`FutureInstallmentAllocationRule`**: Controls what happens to excess payment after the current installment is fully covered. Options: `NEXT_INSTALLMENT`, `LAST_INSTALLMENT`, `NEXT_LAST_INSTALLMENT`, `REAMORTIZATION`.
+3. **Chargeback credit allocation**: Uses `Loan.creditAllocationRules` (from `LoanProductCreditAllocationRule`) to determine which components (`PRINCIPAL`, `FEE`, `PENALTY`, `INTEREST`) are credited on a chargeback.
+4. **`LoanScheduleProcessingType`**: `HORIZONTAL` processes the `PaymentAllocationType` list across all installments before moving to the next type. `VERTICAL` fully resolves each installment before the next.
+5. **Re-age and re-amortize**: Handles `REAGE` and `REAMORTIZE` transaction types which restructure the installment list.
+6. **Interest computation at transaction time**: Uses actuarial interest on actual days elapsed rather than pre-computed schedule interest.
+
+Feature flag: `fineract.loan.transactionprocessor.advanced-payment-strategy.enabled` → env `FINERACT_LOAN_TRANSACTIONPROCESSOR_ADVANCED_PAYMENT_STRATEGY_ENABLED` (default `true`).
+
+---
+
+## Processor Selection: `LoanRepaymentScheduleTransactionProcessorFactory`
+
+File: `…/domain/LoanRepaymentScheduleTransactionProcessorFactory.java`
+
+```java
+@RequiredArgsConstructor
+public class LoanRepaymentScheduleTransactionProcessorFactory {
+
+    private final LoanRepaymentScheduleTransactionProcessor defaultLoanRepaymentScheduleTransactionProcessor;
+    private final List<LoanRepaymentScheduleTransactionProcessor> processors;
+
+    @Value("${fineract.loan.transactionprocessor.error-not-found-fail}")
+    private Boolean errorNotFoundFail;
+
+    public LoanRepaymentScheduleTransactionProcessor determineProcessor(
+        final String transactionProcessingStrategy
+    ) {
+        Optional<LoanRepaymentScheduleTransactionProcessor> processor = processors.stream()
+            .filter(p -> p.accept(transactionProcessingStrategy))
+            .findFirst();
+
+        if (processor.isEmpty() && Boolean.TRUE.equals(errorNotFoundFail)) {
+            throw new LoanTransactionProcessingStrategyNotFoundException(transactionProcessingStrategy);
+        }
+        return processor.orElse(defaultLoanRepaymentScheduleTransactionProcessor);
+    }
+
+    public List<TransactionProcessingStrategyData> getStrategies() {
+        return processors.stream()
+            .map(p -> new TransactionProcessingStrategyData(null, p.getCode(), p.getName()))
+            .toList();
+    }
+}
+```
+
+`determineProcessor(String)` iterates the injected `processors` list (all `LoanRepaymentScheduleTransactionProcessor` beans), calling `p.accept(code)` which does a case-insensitive match against either `getCode()` or `getName()`. The first match wins. If no match is found and `errorNotFoundFail = true`, a `LoanTransactionProcessingStrategyNotFoundException` is thrown. If `errorNotFoundFail = false`, it falls back to the `defaultLoanRepaymentScheduleTransactionProcessor` bean.
+
+The strategy code is stored in:
+- `m_product_loan.loan_transaction_strategy_code` (product default)
+- `m_loan.loan_transaction_strategy_code` (per-loan, copied at origination)
+
+---
+
+## Feature Flags
+
+All flags are defined in `fineract-provider/src/main/resources/application.properties`:
+
+```properties
+fineract.loan.transactionprocessor.mifos-standard.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_MIFOS_STANDARD_ENABLED:true}
+
+fineract.loan.transactionprocessor.early-repayment.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_EARLY_REPAYMENT_ENABLED:true}
+
+fineract.loan.transactionprocessor.heavensfamily.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_HEAVENSFAMILY_ENABLED:true}
+
+fineract.loan.transactionprocessor.creocore.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_CREOCORE_ENABLED:true}
+
+fineract.loan.transactionprocessor.rbi-india.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_RBI_INDIA_ENABLED:true}
+
+fineract.loan.transactionprocessor.interest-principal-penalties-fees.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_INTEREST_PRINCIPAL_PENALTIES_FEES_ENABLED:true}
+
+fineract.loan.transactionprocessor.principal-interest-penalties-fees.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_PRINCIPAL_INTEREST_PENALTIES_FEES_ENABLED:true}
+
+fineract.loan.transactionprocessor.due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_FEE_INTEREST_PRINCIPAL_IN_ADVANCE_PRINCIPAL_PENALTY_FEE_INTEREST_ENABLED:true}
+
+fineract.loan.transactionprocessor.due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_DUE_PENALTY_INTEREST_PRINCIPAL_FEE_IN_ADVANCE_PENALTY_INTEREST_PRINCIPAL_FEE_ENABLED:true}
+
+fineract.loan.transactionprocessor.advanced-payment-strategy.enabled=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_ADVANCED_PAYMENT_STRATEGY_ENABLED:true}
+
+fineract.loan.transactionprocessor.error-not-found-fail=
+    ${FINERACT_LOAN_TRANSACTIONPROCESSOR_ERROR_NOT_FOUND_FAIL:true}
+```
+
+Each processor bean is conditionally registered via `@ConditionalOnProperty`. Disabling a processor by setting the env var to `false` removes it from the Spring context, preventing it from appearing in the strategy list. If a loan already has that strategy code and the processor is disabled, `determineProcessor()` falls back to the default or throws — depending on `error-not-found-fail`.
+
+---
+
+## `AllocationType` Enum
+
+File: `…/loanproduct/domain/AllocationType.java`
+
+| Enum Constant | Human-readable | Description |
+|---|---|---|
+| `PENALTY` | Penalty | Penalty charges outstanding |
+| `FEE` | Fee | Fee charges outstanding |
+| `PRINCIPAL` | Principal | Principal outstanding |
+| `INTEREST` | Interest | Interest outstanding |
+
+Used by `LoanProductCreditAllocationRule.allocationTypes` and directly by `AdvancedPaymentScheduleTransactionProcessor`.
+
+---
+
+## `PaymentAllocationType` Enum (Progressive Loans)
+
+File: `…/loanproduct/domain/PaymentAllocationType.java`
+
+Cross-product of `DueType` (PAST_DUE, DUE, IN_ADVANCE) × `AllocationType` (PENALTY, FEE, PRINCIPAL, INTEREST) = 12 values:
+
+| Enum Constant | Due Type | Allocation |
+|---|---|---|
+| `PAST_DUE_PENALTY` | PAST_DUE | PENALTY |
+| `PAST_DUE_FEE` | PAST_DUE | FEE |
+| `PAST_DUE_PRINCIPAL` | PAST_DUE | PRINCIPAL |
+| `PAST_DUE_INTEREST` | PAST_DUE | INTEREST |
+| `DUE_PENALTY` | DUE | PENALTY |
+| `DUE_FEE` | DUE | FEE |
+| `DUE_PRINCIPAL` | DUE | PRINCIPAL |
+| `DUE_INTEREST` | DUE | INTEREST |
+| `IN_ADVANCE_PENALTY` | IN_ADVANCE | PENALTY |
+| `IN_ADVANCE_FEE` | IN_ADVANCE | FEE |
+| `IN_ADVANCE_PRINCIPAL` | IN_ADVANCE | PRINCIPAL |
+| `IN_ADVANCE_INTEREST` | IN_ADVANCE | INTEREST |
+
+Stored as a comma-separated list in `m_loan_product_payment_allocation_rule.allocation_types` via `PaymentAllocationTypeListConverter`. **The order of values in the list is the payment priority order.** First element is paid first.
+
+---
+
+## `LoanPaymentAllocationRule` and `LoanCreditAllocationRule`
+
+Both are loan-level copies of the product-level rules, created at origination by copying `LoanProduct.paymentAllocationRules` and `LoanProduct.creditAllocationRules`:
+
+- `LoanPaymentAllocationRule` — file: `…/loanaccount/domain/LoanPaymentAllocationRule.java`; table derived from loan FK.
+- `LoanCreditAllocationRule` — file: `…/loanaccount/domain/LoanCreditAllocationRule.java`.
+
+These exist so that product rule changes don't retroactively affect outstanding loans. `AdvancedPaymentScheduleTransactionProcessor` reads from `Loan.getPaymentAllocationRules()` and `Loan.getCreditAllocationRules()`, not from the product.
+
+---
+
+## Transaction Processing Data Flow
+
+```mermaid
+sequenceDiagram
+    participant SVC as LoanAccountDomainService
+    participant FACTORY as LoanRepaymentScheduleTransactionProcessorFactory
+    participant PROC as LoanRepaymentScheduleTransactionProcessor
+    participant INSTALL as LoanRepaymentScheduleInstallment[]
+    participant TX as LoanTransaction
+
+    SVC->>FACTORY: determineProcessor(loan.transactionProcessingStrategyCode)
+    FACTORY-->>SVC: processor (e.g. FineractStyle)
+    SVC->>TX: repayment(office, amount, paymentDetail, date, externalId)
+    SVC->>PROC: processLatestTransaction(tx, TransactionCtx(installments, charges, currency))
+    loop for each installment (earliest first)
+        PROC->>INSTALL: isNotFullyPaidOff()
+        alt payment date before dueDate
+            PROC->>PROC: handleTransactionThatIsPaymentInAdvanceOfInstallment(...)
+        else payment date on/after dueDate
+            PROC->>PROC: handleTransactionThatIsOnTimePaymentOfInstallment(...)
+        end
+        PROC->>INSTALL: payPenaltyCharges(money), payFeeCharges(money), payInterest(money), payPrincipal(money)
+        PROC->>INSTALL: checkIfRepaymentPeriodObligationsAreMet(currency, paymentDate)
+    end
+    PROC-->>SVC: ChangedTransactionDetail (map of old→new transactions if any were affected)
+    SVC->>loan: updateLoanSummaryDerivedFields()
+```
+
+---
+
+## Reprocess Flow (Backdated Transaction)
+
+When a transaction is added with a date earlier than existing transactions, or an existing transaction is modified:
+
+```mermaid
+sequenceDiagram
+    participant SVC as LoanAccountDomainService
+    participant PROC as LoanRepaymentScheduleTransactionProcessor
+
+    SVC->>PROC: reprocessLoanTransactions(disbursementDate, allTxList, currency, installments, charges)
+    PROC->>PROC: resetAllChargePaidAmounts()
+    PROC->>PROC: addChargeOnlyInstallmentIfRequired()
+    loop for each installment
+        PROC->>installment: resetDerivedComponents()
+        PROC->>installment: updateObligationsMet(currency, disbursementDate)
+    end
+    PROC->>LoanRepaymentScheduleProcessingWrapper: reprocess(currency, disbursementDate, installments, charges)
+    loop for each transaction (chronological)
+        PROC->>PROC: processLatestTransaction(tx, ctx)
+    end
+    PROC-->>SVC: ChangedTransactionDetail
+```
+
+---
+
+## Strategy Comparison Table
+
+| Strategy Code | Due Order | Advance Order | Waive Interest on Prepaid | RBI-mode |
+|---|---|---|---|---|
+| `mifos-standard-strategy` | Pen→Fee→Int→Pri | Same as due | No | No |
+| `early-repayment-strategy` | Int→Pri→Pen→Fee | Same as due | No | No |
+| `heavensfamily-strategy` | Int→Pri | Pri first; waive if full | **Yes** | No |
+| `creocore-strategy` | Int→Pri | Pri first; waive if full | **Yes** | No |
+| `rbi-india-strategy` | All Int first, then Pri | All Int first | No | **Yes** |
+| `interest-principal-penalties-fees-order-strategy` | Int→Pri→Pen→Fee | Same as due | No | No |
+| `principal-interest-penalties-fees-order-strategy` | Pri→Int→Pen→Fee | Same as due | No | No |
+| `due-penalty-fee-interest-principal-in-advance-principal-penalty-fee-interest-strategy` | Pen→Fee→Int→Pri | **Pri→Pen→Fee→Int** | No | No |
+| `due-penalty-interest-principal-fee-in-advance-penalty-interest-principal-fee-strategy` | Pen→Int→Pri→Fee | **Pen→Int→Pri→Fee** | No | No |
+| `advanced-payment-allocation-strategy` | Configured per product | Configured per product | Configurable | No |
+
+---
+
+## Gotchas & Invariants
+
+- **Strategy code is case-insensitive via `accept()`**: `factory.determineProcessor("MIFOS-STANDARD-STRATEGY")` and `factory.determineProcessor("mifos-standard-strategy")` both resolve correctly. However, the stored value in `m_loan.loan_transaction_strategy_code` must match what is passed to `determineProcessor()`.
+- **`reprocessLoanTransactions` calls `resetDerivedComponents()`**: If you add a new field to `LoanRepaymentScheduleInstallment` that tracks a derived balance, you **must** also reset it inside `resetDerivedComponents()`, or reprocessing will produce cumulative double-counting.
+- **`AdvancedPaymentScheduleTransactionProcessor` is not in `fineract-loan`**: It lives in `fineract-progressive-loan`. Any code in `fineract-loan` must not directly import it. The interface `LoanRepaymentScheduleTransactionProcessor` is the correct abstraction boundary.
+- **Processor ordering in Spring context**: `LoanRepaymentScheduleTransactionProcessorFactory` takes a `List<LoanRepaymentScheduleTransactionProcessor> processors`. The order in which Spring resolves beans affects which processor wins when two processors both `accept()` the same code. Use `@Order` or explicit `@Primary` to control priority.
+- **`DEFAULT` rule for progressive loans**: `AdvancedPaymentScheduleTransactionProcessor` requires at least one `LoanPaymentAllocationRule` with `transactionType = DEFAULT`. If missing, a `NullPointerException` occurs during allocation. The validator `LoanProductDataValidator` should enforce this, but custom API clients can bypass validation.
+- **`ChangedTransactionDetail`**: The return value of `processLatestTransaction()` and `reprocessLoanTransactions()` contains a `Map<Long, LoanTransaction>` of reversed-and-replaced transactions. Callers must persist this map to the database; failure to do so leaves orphaned reversed transactions.
+- **`FutureInstallmentAllocationRule.REAMORTIZATION`**: Triggers a schedule regeneration for future installments via `AdvancedPaymentScheduleTransactionProcessor`. This is computationally expensive and must not be called inside a tight loop.
+- **`isInterestFirstRepaymentScheduleTransactionProcessor()`**: Only `RBILoanRepaymentScheduleTransactionProcessor` returns `true`. The `AbstractCumulativeLoanScheduleGenerator` checks this flag before deciding whether to insert an interest-only installment during recalculation. Every other processor returns `false` (default in the abstract class).

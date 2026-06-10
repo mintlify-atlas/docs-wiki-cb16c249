@@ -1,0 +1,340 @@
+---
+title: "Fineract Database Routing: DataSource, SQL Utilities"
+sidebarTitle: "Database Routing"
+description: "Deep reference for RoutingDataSource, DatabaseType enum, DatabaseSpecificSQLGenerator, HikariCP configuration, JdbcSupport, SQLBuilder, and SqlInjectionPreventerService."
+---
+
+Fineract routes every JDBC connection to the correct per-tenant HikariCP pool via a custom `RoutingDataSource`. The routing key is the `FineractPlatformTenant` stored in `ThreadLocalContextUtil`. On top of routing, the database layer provides SQL-dialect abstraction (`DatabaseSpecificSQLGenerator`), injection prevention (`SQLBuilder`, `SqlInjectionPreventerService`), and null-safe JDBC result-set reading (`JdbcSupport`). This page covers every class in the database infrastructure layer.
+
+<CardGroup cols={2}>
+  <Card title="Multi-Tenancy" href="/core/multi-tenancy">How tenant context is set before routing fires</Card>
+  <Card title="Fineract Core" href="/core/fineract-core">AbstractPersistableCustom, PaginationHelper</Card>
+</CardGroup>
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-core/.../service/database/RoutingDataSource.java` | Primary `@Service("dataSource")` — routes to per-tenant pool |
+| `fineract-core/.../service/database/RoutingDataSourceService.java` | Interface: `retrieveDataSource()` |
+| `fineract-core/.../service/database/RoutingDataSourceServiceFactory.java` | Picks service bean by `ThreadLocalContextUtil.getDataSourceContext()` |
+| `fineract-core/.../service/database/TomcatJdbcDataSourcePerTenantService.java` | Per-tenant HikariCP pool registry |
+| `fineract-core/.../service/database/DataSourcePerTenantServiceFactory.java` | Builds `HikariDataSource` from `FineractPlatformTenantConnection` |
+| `fineract-core/.../service/database/HikariDataSourceFactory.java` | Thin wrapper: `new HikariDataSource(config)` |
+| `fineract-core/.../service/database/DatabaseType.java` | Enum: `MYSQL`, `POSTGRESQL` |
+| `fineract-core/.../service/database/DatabaseTypeResolver.java` | Resolves `DatabaseType` from JDBC driver class name |
+| `fineract-core/.../service/database/DatabaseSpecificSQLGenerator.java` | SQL dialect fragments for MySQL / PostgreSQL |
+| `fineract-core/.../service/database/JdbcJavaType.java` | JDBC-to-Java type mapping utility |
+| `fineract-core/.../domain/JdbcSupport.java` | Null-safe `ResultSet` reading utilities |
+| `fineract-core/.../security/service/SqlInjectionPreventerService.java` | SQL identifier quoting / validation |
+| `fineract-core/.../security/utils/SQLBuilder.java` | Safe `WHERE` clause builder |
+| `fineract-core/.../service/database/metrics/TenantConnectionPoolMetricsTracker.java` | Micrometer metrics for per-tenant pools |
+| `fineract-core/.../service/database/metrics/TenantConnectionPoolMetricsTrackerFactory.java` | Creates metrics tracker per pool |
+| `fineract-core/.../service/database/DatabasePasswordEncryptor.java` | AES-256-GCM encryption for DB credentials |
+
+---
+
+## RoutingDataSource
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/RoutingDataSource.java`
+
+```java
+@Service(value = "dataSource")
+@Primary
+public class RoutingDataSource extends AbstractDataSource {
+
+    @Autowired
+    private RoutingDataSourceServiceFactory dataSourceServiceFactory;
+
+    @Value("${fineract.datasource.connection-checkout-diagnostics.enabled:false}")
+    private boolean connectionCheckoutDiagnosticsEnabled;
+
+    @Value("${fineract.datasource.connection-checkout-diagnostics.stack-depth:12}")
+    private int connectionCheckoutDiagnosticsStackDepth;
+
+    @Override
+    public Connection getConnection() throws SQLException {
+        DataSource targetDataSource = determineTargetDataSource();
+        Connection connection = targetDataSource.getConnection();
+        logConnectionCheckout(targetDataSource, null);
+        return connection;
+    }
+
+    public DataSource determineTargetDataSource() {
+        return this.dataSourceServiceFactory.determineDataSourceService().retrieveDataSource();
+    }
+}
+```
+
+This class is the primary `DataSource` bean (`@Primary`). Spring's `JdbcTemplate`, JPA, and Liquibase all receive this bean. It does **not** extend `AbstractRoutingDataSource` — it extends `AbstractDataSource` directly and delegates to `RoutingDataSourceServiceFactory` rather than using a lookup-key map. This allows fully dynamic datasource creation.
+
+**Diagnostics mode:** When `fineract.datasource.connection-checkout-diagnostics.enabled=true`, every connection checkout is logged at `DEBUG` with: tenant ID, connection pool name, HikariCP pool stats (total/active/idle/waiting), current transaction state, and a compact stack trace (up to `stack-depth` frames, default 12).
+
+---
+
+## RoutingDataSourceServiceFactory
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/RoutingDataSourceServiceFactory.java`
+
+```java
+public RoutingDataSourceService determineDataSourceService() {
+    String serviceName = "tomcatJdbcDataSourcePerTenantService";
+    if (ThreadLocalContextUtil.CONTEXT_TENANTS.equalsIgnoreCase(
+            ThreadLocalContextUtil.getDataSourceContext())) {
+        serviceName = "dataSourceForTenants";
+    }
+    return this.applicationContext.getBean(serviceName, RoutingDataSourceService.class);
+}
+```
+
+Two routing modes:
+1. **Normal** (`contextHolder = null`): routes to `tomcatJdbcDataSourcePerTenantService` — the tenant-schema pool registry.
+2. **Tenant-store** (`contextHolder = "tenants"`): routes to `dataSourceForTenants` — the tenant-store pool (configured from `fineract.tenant.*`).
+
+---
+
+## DatabaseType Enum
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DatabaseType.java`
+
+```java
+public enum DatabaseType {
+    MYSQL,
+    POSTGRESQL;
+
+    public boolean isMySql() { return this == MYSQL; }
+    public boolean isPostgres() { return this == POSTGRESQL; }
+}
+```
+
+Despite the name, `MYSQL` covers both MySQL and MariaDB (both use the `MYSQL` enum value via driver class mapping).
+
+### DatabaseTypeResolver
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DatabaseTypeResolver.java`
+
+```java
+private static final Map<String, DatabaseType> DRIVER_MAPPING = Map.of(
+    "org.mariadb.jdbc.Driver", DatabaseType.MYSQL,
+    "com.mysql.jdbc.Driver",   DatabaseType.MYSQL,
+    "com.mysql.cj.jdbc.Driver", DatabaseType.MYSQL,
+    "org.postgresql.Driver",   DatabaseType.POSTGRESQL
+);
+```
+
+Resolved at `afterPropertiesSet()` from `HikariConfig.getDriverClassName()` (the tenant-store pool config). The resolved type is stored in `AtomicReference<DatabaseType> currentDatabaseType`.
+
+<Warning>
+`DatabaseTypeResolver` resolves the type from the **tenant-store** HikariConfig driver class, not from individual tenant connection configs. All tenants in a single Fineract deployment must use the same database engine.
+</Warning>
+
+---
+
+## DatabaseSpecificSQLGenerator
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DatabaseSpecificSQLGenerator.java`
+
+Spring `@Component` that generates SQL fragments appropriate for the current database type. It delegates to `DatabaseTypeResolver.isMySQL()` / `isPostgreSQL()`. Every non-portable SQL fragment in Fineract must go through this class.
+
+### SQL Fragment Methods
+
+| Method | MySQL | PostgreSQL |
+|---|---|---|
+| `escape(arg)` | `` `arg` `` | `"arg"` |
+| `groupConcat(arg)` | `GROUP_CONCAT(arg)` | `STRING_AGG(arg::varchar, ',')` |
+| `limit(count, offset)` | `LIMIT offset,count` | `LIMIT count OFFSET offset` |
+| `calcFoundRows()` | `SQL_CALC_FOUND_ROWS` | `""` (empty) |
+| `countLastExecutedQueryResult(sql)` | `SELECT FOUND_ROWS()` | `SELECT COUNT(*) FROM (sql) AS temp` |
+| `countQueryResult(sql)` | `SELECT COUNT(*) FROM (sql) AS temp` | Same |
+| `currentBusinessDate()` | `DATE('yyyy-MM-dd')` | `DATE 'yyyy-MM-dd'` |
+| `currentTenantDate()` | `DATE('...')` | `DATE '...'` |
+| `currentTenantDateTime()` | `TIMESTAMP('...')` | `TIMESTAMP '...'` |
+| `subDate(date, mult, unit)` | `DATE_SUB(date, INTERVAL mult unit)` | `(date::TIMESTAMP - mult * INTERVAL '1 unit')` |
+| `dateDiff(d1, d2)` | `DATEDIFF(d1, d2)` | `EXTRACT(DAY FROM (d1::TIMESTAMP - d2::TIMESTAMP))` |
+| `castChar(sql)` | `CAST(sql AS CHAR) COLLATE utf8mb4_unicode_ci` | `sql::CHAR` |
+| `castInteger(sql)` | `CAST(sql AS SIGNED INTEGER)` | `sql::INTEGER` |
+| `castJson(sql)` | `sql` (unchanged) | `sql ::json` |
+| `currentSchema()` | `SCHEMA()` | `CURRENT_SCHEMA()` |
+| `in(column, ids)` | `column IN (?, ?, ...)` | `column = ANY (?)` |
+| `incrementDateByOneDay(col)` | `DATE_ADD(col, INTERVAL 1 DAY)` | `col+1` |
+| `fetchPK(keyHolder)` | Reads `insert_id` or `GENERATED_KEY` as `BigInteger` | Reads `id` as `Long` |
+
+### Query Builder Methods
+
+| Method | Returns | Notes |
+|---|---|---|
+| `buildSelect(fields, alias, embedded)` | `String` | Optionally prefixes `SELECT `, escapes each field |
+| `buildFrom(definition, alias, embedded)` | `String` | Optionally prefixes `FROM `, escapes table name |
+| `buildJoin(definition, alias, fkCol, refAlias, refCol, joinType)` | `String` | Builds `[LEFT] JOIN escaped_table alias ON ...` |
+| `buildOrderBy(orders, alias, embedded)` | `String` | Builds `ORDER BY col1 ASC, col2 DESC` |
+| `buildInsert(definition, fields, headers)` | `String` | Builds `INSERT INTO ... (cols) VALUES (?, ...)` with JSON cast for PG |
+| `buildUpdate(definition, fields, headers)` | `String` | Builds `UPDATE ... SET col = ?, ...` with JSON cast for PG |
+
+**IN clause limitation:** `IN_CLAUSE_MAX_PARAMS = 10_000` — hard cap for MySQL. PostgreSQL avoids this via `= ANY (?)` with a JDBC array binding. Use `in(column, ids)` + `inParametersFor(ids)` together.
+
+---
+
+## HikariCP Configuration
+
+### HikariDataSourceFactory
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/HikariDataSourceFactory.java`
+
+Thin factory wrapping `new HikariDataSource(config)`. Exists as a Spring bean to allow test overrides.
+
+### DataSourcePerTenantServiceFactory
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DataSourcePerTenantServiceFactory.java`
+
+Creates a new `HikariDataSource` for each tenant connection. Steps:
+1. Validates `masterPasswordHash` via `DatabasePasswordEncryptor`.
+2. Decrypts `schemaPassword` (and read-only password if configured).
+3. Builds JDBC URL via `FineractPlatformTenantConnection.toJdbcUrl()`.
+4. Copies base `HikariConfig` (from Spring bean, auto-configured from `fineract.datasource.*`).
+5. Overrides: `jdbcUrl`, `username`, `password`, `maximumPoolSize`, `minimumIdle`, `connectionTimeout`, pool name = `"tenant-{tenantId}"`.
+6. Registers Micrometer metrics via `TenantConnectionPoolMetricsTrackerFactory`.
+7. Returns `hikariDataSourceFactory.create(config)`.
+
+Per-tenant pool sizing comes from `FineractPlatformTenantConnection` fields:
+- `maxActive` → `maximumPoolSize`
+- `minIdle` → `minimumIdle`
+- `validationInterval` → `keepAliveTime`
+
+---
+
+## JdbcSupport
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/JdbcSupport.java`
+
+Static utility methods for null-safe reading from `ResultSet`. All methods accept `(ResultSet rs, String columnName)`.
+
+| Method | Returns | Notes |
+|---|---|---|
+| `getDateTime(rs, col)` | `ZonedDateTime` | Converts `Timestamp` using tenant timezone |
+| `getLocalDate(rs, col)` | `LocalDate` | Converts SQL `Date` |
+| `getLocalTime(rs, col)` | `LocalTime` | Converts `Timestamp` via `LocalDateTime.toLocalTime()` |
+| `getLong(rs, col)` | `Long` | Nullable; null-safe via `JdbcUtils.getResultSetValue` |
+| `getInteger(rs, col)` | `Integer` | Nullable |
+| `getIntegerDefaultToNullIfZero(rs, col)` | `Integer` | Returns null if value is 0 |
+| `getLongDefaultToNullIfZero(rs, col)` | `Long` | Returns null if value is 0 |
+
+`JdbcSupport.getDateTime` uses `DateUtils.getDateTimeZoneOfTenant()` to apply the tenant's timezone when converting `Timestamp` → `ZonedDateTime`.
+
+---
+
+## SQL Injection Prevention
+
+### SqlInjectionPreventerService
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/SqlInjectionPreventerService.java`
+
+```java
+public interface SqlInjectionPreventerService {
+    String encodeSql(String literal);
+    String quoteIdentifier(String identifier, Set<String> allowedValues);
+    String quoteIdentifier(String identifier);
+}
+```
+
+- `encodeSql(literal)` — escapes a value literal for inclusion in SQL (e.g., escape single quotes).
+- `quoteIdentifier(identifier)` — validates and quotes a database identifier (table name, column name) using database-specific quoting rules via `DatabaseSpecificSQLGenerator.escape()`.
+- `quoteIdentifier(identifier, allowedValues)` — same but with an additional whitelist check; throws `IllegalArgumentException` if `identifier` is not in `allowedValues`.
+
+Use `quoteIdentifier` for all user-supplied column or table names (e.g., in dynamic reports, datatables).
+
+### SQLBuilder
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/SQLBuilder.java`
+
+A `WHERE` clause assembler that eliminates SQL injection risk for dynamic queries by enforcing parameterized bindings. All column names are validated at construction time against the pattern `([a-zA-Z_][a-zA-Z0-9_-]*\.)?[a-zA-Z_-][a-zA-Z0-9_-]*`.
+
+```java
+SQLBuilder builder = new SQLBuilder();
+builder.addCriteria("office_id =", officeId);           // AND (default)
+builder.addCriteria("status <>", "CLOSED");
+builder.addNonNullCriteria("loan_type =", loanType);    // skipped if loanType is null
+builder.addCriteria("amount >=", minAmount, WhereLogicalOperator.OR);
+
+String whereClause = builder.getSQLTemplate();  // "office_id = ? AND status <> ? AND amount >= ?"
+Object[] args = builder.getArguments();
+```
+
+Key methods:
+
+| Method | Purpose |
+|---|---|
+| `addCriteria(criteria, argument)` | Add `col op ?` with AND |
+| `addCriteria(criteria, argument, WhereLogicalOperator)` | Add with explicit AND/OR |
+| `addNonNullCriteria(criteria, argument)` | Skip if argument is null |
+| `addNonNullCriteria(criteria, argument, WhereLogicalOperator)` | Skip if null, with explicit AND/OR |
+| `getSQLTemplate()` | Returns the WHERE clause string with `?` placeholders |
+| `getArguments()` | Returns `Object[]` of bound values in placeholder order |
+| `applySetter(PreparedStatement, int)` | Binds arguments to a `PreparedStatement` |
+
+**Validation rules enforced by `addCriteria`:**
+- `criteria` must not contain `?` (no inline placeholders).
+- Column name before the first space must match `[a-zA-Z_][a-zA-Z0-9_-]*` (with optional `table.` prefix).
+- Operator must be one of: `=`, `<`, `>`, `<=`, `>=`, `<>`, `LIKE`, `IS`.
+- At most one space between column name and operator.
+
+<Warning>
+`SQLBuilder` does not validate the operator value against a database-type-specific list. It validates against a hardcoded set. Use `DatabaseSpecificSQLGenerator` for operators beyond the basic set (e.g., `= ANY (?)`).
+</Warning>
+
+---
+
+## Read-Only Routing
+
+`FineractPlatformTenantConnection` contains parallel read-only connection fields (`readOnlySchemaServer`, `readOnlySchemaPort`, `readOnlySchemaName`, `readOnlySchemaUsername`, `readOnlySchemaPassword`, `readOnlySchemaConnectionParameters`). When `isReportRequest = true` in `TomcatJdbcDataSourcePerTenantService.retrieveDataSource()`, the factory creates a DataSource pointing to the read-only replica.
+
+The boolean constructor parameter of `TenantMapper(boolean)` in `JdbcTenantDetailsService` controls whether to map read-only fields. When `isReportRequest = true`, the `TenantMapper` maps the `readOnly*` columns; the resulting `FineractPlatformTenantConnection` has different host/credentials.
+
+`DataSourcePerTenantServiceFactory.createNewDataSourceFor()` detects whether the connection parameters point to a read-only replica and creates a separate `HikariDataSource` keyed by a distinct `connectionId`.
+
+---
+
+## Connection Pool Metrics
+
+`TenantConnectionPoolMetricsTrackerFactory` (`fineract-core/.../database/metrics/`) registers each tenant's `HikariDataSource` with a Micrometer `MeterRegistry`. This creates metrics like `hikaricp.connections.active`, `hikaricp.connections.pending`, etc., tagged with `pool` = `"tenant-{tenantId}"`.
+
+Requires `MeterRegistry` to be present on the classpath (optional `@Autowired`).
+
+---
+
+## Cross-Reference: Liquibase Migrations
+
+Per-tenant schema evolution is handled by Liquibase. The `autoUpdateEnabled` flag in `FineractPlatformTenantConnection` controls whether Liquibase runs on startup for that tenant. The migration service lives in `fineract-core/.../service/migration/TenantDataSourceFactory.java`, which is invoked during context startup to apply pending changesets to each tenant schema.
+
+<Note>
+Cross-reference: For full Liquibase changelog structure and how tenant migrations differ from tenant-store migrations, see the Database / Liquibase Migrations page.
+</Note>
+
+---
+
+## Gotchas and Invariants
+
+<Warning>
+`DatabaseTypeResolver` is initialized during `afterPropertiesSet()` from the **tenant-store** HikariConfig. If the tenant-store uses PostgreSQL but tenant schemas use MySQL (theoretically possible in future), all SQL generator queries will be wrong. The current architecture assumes one DB engine for all.
+</Warning>
+
+<Note>
+`RoutingDataSource` is annotated `@Service("dataSource")` not `@Bean`. This means it is registered as a component-scanned singleton, not a `@Configuration`-produced bean. It is marked `@Primary` to win over any other `DataSource` bean in the context.
+</Note>
+
+<Warning>
+The `TENANT_TO_DATA_SOURCE_MAP` in `TomcatJdbcDataSourcePerTenantService` is `static`. In tests that create multiple Spring application contexts in the same JVM, tenant pools from one test context can leak into another if the map is not cleared between tests.
+</Warning>
+
+<Tip>
+When debugging connection pool exhaustion, enable `fineract.datasource.connection-checkout-diagnostics.enabled=true`. This logs every `getConnection()` call with Hikari pool stats and a compact stack trace. The `stack-depth` property (default 12) limits how many frames are captured.
+</Tip>
+
+<Warning>
+`DatabaseSpecificSQLGenerator.in(column, ids)` returns different SQL structures for MySQL vs PostgreSQL. The corresponding `inParametersFor(ids)` method returns different types: PostgreSQL returns a single-element array containing a JDBC `Array`, MySQL returns individual ID values. These **must** be used as a pair — calling `in()` and then manually building parameters will fail.
+</Warning>
+
+<Note>
+`JdbcSupport.getIntegerDefaultToNullIfZero` and `getLongDefaultToNullIfZero` treat database value `0` as semantically equivalent to `null`. This is used in nullable FK columns where 0 means "not set". Do not use these methods on columns where 0 is a valid business value.
+</Note>

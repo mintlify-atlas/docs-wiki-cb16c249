@@ -1,0 +1,268 @@
+---
+title: "External Asset Owner (Investor) Loan Transfers"
+sidebarTitle: "Investor Transfers"
+description: "Complete reference for fineract-investor: entities, status enums, REST endpoints, COB integration, GL entry generation, and loan-sale sequence flow."
+---
+
+The `fineract-investor` module implements a **loan-sale marketplace** capability, allowing an MFI to sell (transfer) loan ownership to an external investor (asset owner) and optionally buy it back. The feature is guarded by a feature flag and integrates deeply with the Close-of-Business (COB) pipeline. The module surfaces two related concerns: the ownership transfer lifecycle and the associated GL journal-entry generation for accounting.
+
+## Feature Flag
+
+All beans in `fineract-investor` are gated by `InvestorModuleIsEnabledCondition`:
+
+```java
+// fineract-investor/src/main/java/org/apache/fineract/investor/config/InvestorModuleIsEnabledCondition.java
+@Conditional(InvestorModuleIsEnabledCondition.class)
+```
+
+The condition reads the Spring property **`fineract.module.investor.enabled`** (maps to env variable `FINERACT_MODULE_INVESTOR_ENABLED`). When `false`, all investor API resources and COB steps are absent from the Spring context.
+
+---
+
+## File Inventory
+
+| File | Purpose |
+|------|---------|
+| `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwner.java` | Entity: investor identity |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransfer.java` | Entity: one transfer record |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransferDetails.java` | Entity: financial detail of a transfer |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransferLoanMapping.java` | Entity: active loan→owner link |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerJournalEntryMapping.java` | Entity: owner→GL entry link |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/domain/ExternalAssetOwnerTransferJournalEntryMapping.java` | Entity: transfer→GL entry link |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/data/ExternalTransferStatus.java` | Enum: primary transfer lifecycle status |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/data/ExternalTransferSubStatus.java` | Enum: reason for DECLINED/CANCELLED |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/api/ExternalAssetOwnersApiResource.java` | JAX-RS resource, path `/v1/external-asset-owners` |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/api/ExternalAssetOwnerLoanProductAttributesApiResource.java` | JAX-RS resource: loan-product-level attributes |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/api/search/ExternalAssetOwnersSearchApi.java` | Search API interface |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/cob/loan/LoanAccountOwnerTransferBusinessStep.java` | COB step: processes pending/buyback transfers |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/service/ExternalAssetOwnersWriteService.java` | Write service interface |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/service/ExternalAssetOwnersReadService.java` | Read service interface |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/service/LoanTransferabilityService.java` | Validates whether a loan is transferable |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/service/search/ExternalAssetOwnerSearchService.java` | Search service |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/accounting/journalentry/service/InvestorAccountingHelper.java` | GL entry generation for investor transfers |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/config/LoanAccountOwnerTransferConfiguration.java` | Spring config wiring COB step |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/enricher/LoanAccountDataV1Enricher.java` | Enriches loan API responses with active owner data |
+| `fineract-investor/src/main/java/org/apache/fineract/investor/enricher/LoanTransactionDataV1Enricher.java` | Enriches loan transaction events with owner data |
+
+---
+
+## Domain Entities
+
+### `ExternalAssetOwner`
+
+Table: (inferred `m_external_asset_owner`)
+
+| Column | Java field | Type |
+|--------|-----------|------|
+| `external_id` | `externalId` | `ExternalId` |
+
+The `ExternalAssetOwner` entity is intentionally thin — the external ID is the primary business key identifying the third-party investor.
+
+### `ExternalAssetOwnerTransfer` — `m_external_asset_owner_transfer`
+
+The central transfer record. Extends `AbstractAuditableWithUTCDateTimeCustom<Long>`.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `owner_id` | `owner` | `ExternalAssetOwner` | FK to current owner |
+| `previous_owner_id` | `previousOwner` | `ExternalAssetOwner` | FK to prior owner (set on buyback) |
+| `external_id` | `externalId` | `ExternalId(100)` | External reference UUID |
+| `status` | `status` | `ExternalTransferStatus` | Primary lifecycle state |
+| `sub_status` | `subStatus` | `ExternalTransferSubStatus` | Reason code for declined/cancelled |
+| `purchase_price_ratio` | `purchasePriceRatio` | `String(50)` | E.g. `"100"` for par value |
+| `settlement_date` | `settlementDate` | `LocalDate` | COB business date on which transfer settles |
+| `effective_date_from` | `effectiveDateFrom` | `LocalDate` | Start of effective ownership window |
+| `effective_date_to` | `effectiveDateTo` | `LocalDate` | End of effective window (9999-12-31 for open-ended) |
+| `loan_id` | `loanId` | `Long` | Internal loan ID |
+| `external_loan_id` | `externalLoanId` | `ExternalId(100)` | External loan ID |
+| `external_group_id` | `externalGroupId` | `ExternalId(100)` | Optional group reference |
+| (cascade) | `externalAssetOwnerTransferDetails` | `ExternalAssetOwnerTransferDetails` | 1:1 cascade |
+
+### `ExternalAssetOwnerTransferDetails`
+
+Financial snapshot captured at transfer time — outstanding principal, interest, fees, penalties, etc. (mapped `m_external_asset_owner_transfer_details`).
+
+### `ExternalAssetOwnerTransferLoanMapping`
+
+Active link between a `Loan` and its current `ExternalAssetOwnerTransfer`. One row per currently-investor-owned loan. Table: `m_external_asset_owner_transfer_loan_mapping`. Repository: `ExternalAssetOwnerTransferLoanMappingRepository`.
+
+### `ExternalAssetOwnerJournalEntryMapping`
+
+Maps an `ExternalAssetOwner` to individual `JournalEntry` rows generated on their behalf. Table: `m_external_asset_owner_journal_entry_mapping`. Repository: `ExternalAssetOwnerJournalEntryMappingRepository`.
+
+### `ExternalAssetOwnerTransferJournalEntryMapping`
+
+Maps a specific `ExternalAssetOwnerTransfer` to `JournalEntry` rows. Table: (inferred `m_external_asset_owner_transfer_journal_entry_mapping`). Repository: `ExternalAssetOwnerTransferJournalEntryMappingRepository`.
+
+---
+
+## Enum Reference
+
+### `ExternalTransferStatus`
+
+Defined in `fineract-investor/src/main/java/org/apache/fineract/investor/data/ExternalTransferStatus.java`.
+
+| Value | Meaning |
+|-------|---------|
+| `PENDING` | Sale request submitted, awaiting settlement date |
+| `PENDING_INTERMEDIATE` | Intermediary sale in progress |
+| `ACTIVE` | Loan is owned by the investor |
+| `ACTIVE_INTERMEDIATE` | Loan is in an intermediary ownership state |
+| `BUYBACK` | Buyback request submitted, awaiting settlement |
+| `BUYBACK_INTERMEDIATE` | Buyback intermediary state |
+| `DECLINED` | Transfer was declined (see `subStatus`) |
+| `CANCELLED` | Transfer was cancelled by user (see `subStatus`) |
+
+### `ExternalTransferSubStatus`
+
+Defined in `fineract-investor/src/main/java/org/apache/fineract/investor/data/ExternalTransferSubStatus.java`.
+
+| Value | Meaning |
+|-------|---------|
+| `BALANCE_ZERO` | Loan outstanding balance is zero — not transferable |
+| `BALANCE_NEGATIVE` | Loan has a credit balance |
+| `SAMEDAY_TRANSFERS` | Conflicting transfer on same settlement day |
+| `USER_REQUESTED` | Explicit user cancellation |
+| `UNSOLD` | Transfer reversed because loan was never actually sold |
+
+---
+
+## REST API — `ExternalAssetOwnersApiResource`
+
+Base path: `/v1/external-asset-owners`  
+File: `fineract-investor/src/main/java/org/apache/fineract/investor/api/ExternalAssetOwnersApiResource.java`
+
+| HTTP | Path | `command` param | Description |
+|------|------|-----------------|-------------|
+| POST | `/transfers/loans/{loanId}` | `sale` | Initiate sale by internal loan ID |
+| POST | `/transfers/loans/{loanId}` | `intermediarySale` | Initiate intermediary sale |
+| POST | `/transfers/loans/{loanId}` | `buyback` | Initiate buyback |
+| POST | `/transfers/loans/{loanId}` | `create` | Create owner record |
+| POST | `/transfers/loans/external-id/{loanExternalId}` | `sale`/`buyback`/etc. | Same as above, by external loan ID |
+| POST | `/transfers/{id}` | `cancel` | Cancel a transfer by transfer ID |
+| POST | `/transfers/external-id/{externalId}` | `cancel` | Cancel by external transfer ID |
+| GET | `/transfers` | — | List transfers (paginated) with optional filters |
+| GET | `/transfers/{transferId}` | — | Retrieve a single transfer |
+| GET | `/transfers/loans/{loanId}` | — | Get active transfer for a loan |
+| GET | `/transfers/{transferId}/journal-entries` | — | Journal entries for a transfer |
+| GET | `/journal-entries` | — | Journal entries for an owner |
+| GET | `/owners` | — | List all registered external owners |
+| POST | `/search` | — | Advanced search via `ExternalAssetOwnerSearchRequest` |
+
+Commands are dispatched through a `CommandHandlerRegistry<String, Long, String, CommandWrapper>` keyed on the `command` query parameter. Valid command values are the constants `SALE_COMMAND_VALUE`, `BUYBACK_COMMAND_VALUE`, `CANCEL_COMMAND_VALUE`, `INTERMEDIARY_SALE_COMMAND_VALUE`, `CREATE_COMMAND_VALUE` imported from `CommandParameterUtil`.
+
+---
+
+## COB Integration — `LoanAccountOwnerTransferBusinessStep`
+
+File: `fineract-investor/src/main/java/org/apache/fineract/investor/cob/loan/LoanAccountOwnerTransferBusinessStep.java`
+
+This implements `LoanCOBBusinessStep` and runs within the standard loan COB job.
+
+**What it does per loan:**
+1. Fetches all `ExternalAssetOwnerTransfer` rows where `loanId = loan.getId()`, `settlementDate = today (COB business date)`, and `status` is in `PENDING_STATUSES` (`PENDING`, `PENDING_INTERMEDIATE`) or `BUYBACK_STATUSES` (`BUYBACK`, `BUYBACK_INTERMEDIATE`).
+2. For **PENDING** transfers: calls `LoanTransferabilityService.isTransferable(loan, transfer)`. If non-transferable, sets `status = DECLINED` with the appropriate `subStatus`. If transferable, transitions status to `ACTIVE` and creates an `ExternalAssetOwnerTransferLoanMapping` row.
+3. For **BUYBACK** transfers: reverses the active loan mapping, transitions transfer to terminal state, generates reversal GL entries via `InvestorAccountingHelper`.
+4. Fires `LoanOwnershipTransferBusinessEvent` and `LoanAccountSnapshotBusinessEvent` after each successful transfer.
+
+`FUTURE_DATE_9999_12_31` is used as the `effectiveDateTo` sentinel for open-ended active transfers.
+
+---
+
+## Service Interfaces
+
+### `ExternalAssetOwnersWriteService`
+
+```java
+// fineract-investor/src/main/java/org/apache/fineract/investor/service/ExternalAssetOwnersWriteService.java
+CommandProcessingResult intermediarySaleLoanByLoanId(JsonCommand jsonCommand);
+CommandProcessingResult saleLoanByLoanId(JsonCommand command);
+CommandProcessingResult buybackLoanByLoanId(JsonCommand command);
+CommandProcessingResult cancelTransactionById(JsonCommand command);
+CommandProcessingResult createExternalAssetOwner(JsonCommand command);
+```
+
+### `ExternalAssetOwnersReadService`
+
+```java
+// fineract-investor/src/main/java/org/apache/fineract/investor/service/ExternalAssetOwnersReadService.java
+Page<ExternalTransferData> retrieveTransferData(Long loanId, String externalLoanId, String externalTransferId, Integer offset, Integer limit);
+ExternalTransferData retrieveTransferData(Long transferId);
+ExternalTransferData retrieveActiveTransferData(Long loanId, String externalLoanId, String transferExternalId);
+ExternalOwnerTransferJournalEntryData retrieveJournalEntriesOfTransfer(Long transferId, Integer offset, Integer limit);
+ExternalOwnerJournalEntryData retrieveJournalEntriesOfOwner(String ownerExternalId, Integer offset, Integer limit);
+ExternalTransferData retrieveFirstTransferByExternalId(ExternalId externalTransferId);
+Long retrieveLastTransferIdByExternalId(ExternalId externalTransferId);
+List<ExternalTransferOwnerData> retrieveAllExternalOwners();
+```
+
+### `LoanTransferabilityService`
+
+```java
+// fineract-investor/src/main/java/org/apache/fineract/investor/service/LoanTransferabilityService.java
+boolean isTransferable(Loan loan, ExternalAssetOwnerTransfer externalAssetOwnerTransfer);
+ExternalTransferSubStatus getDeclinedSubStatus(Loan loan);
+```
+
+Returns `false` (with `subStatus = BALANCE_ZERO`) when the loan's outstanding balance is zero. Returns `false` (with `subStatus = BALANCE_NEGATIVE`) for credit-balance loans.
+
+### `InvestorAccountingHelper`
+
+Located at `fineract-investor/src/main/java/org/apache/fineract/investor/accounting/journalentry/service/InvestorAccountingHelper.java`.
+
+Generates `JournalEntry` rows for sale and buyback events. Uses `ProductToGLAccountMapping` to resolve the GL accounts for the loan product. The identifier string `"I"` (constant `INVESTOR_TRANSFER_IDENTIFIER`) is appended to journal-entry reference numbers. Key methods:
+
+- `checkForBranchClosures(officeId, transactionDate)` — throws `JournalEntryInvalidException` if an accounting closure has been posted for that office after the transaction date.
+- `createDebitJournalEntryOrReversalForInvestor(...)` — creates a debit entry or its reversal depending on the `isReversalOrder` flag.
+- `createCreditJournalEntryOrReversalForInvestor(...)` — symmetric credit entry.
+
+### `ExternalAssetOwnerSearchService`
+
+`fineract-investor/src/main/java/org/apache/fineract/investor/service/search/ExternalAssetOwnerSearchService.java` — backs the `POST /search` endpoint. The custom `SearchingExternalAssetOwnerRepositoryImpl` builds a JPA Criteria query from `ExternalAssetOwnerSearchRequest`, supporting filters on owner external ID, loan external ID, transfer status, and settlement date range.
+
+---
+
+## Loan Sale Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant API as ExternalAssetOwnersApiResource
+    participant WS as ExternalAssetOwnersWriteService
+    participant DB as m_external_asset_owner_transfer
+    participant COB as LoanAccountOwnerTransferBusinessStep
+    participant ACCT as InvestorAccountingHelper
+
+    API->>WS: saleLoanByLoanId(command)
+    WS->>DB: INSERT transfer (status=PENDING, settlementDate=T+1)
+    Note over DB: Transfer awaits COB on T+1
+
+    COB->>DB: SELECT WHERE loanId=X AND settlementDate=today AND status IN (PENDING)
+    COB->>COB: LoanTransferabilityService.isTransferable(loan, transfer)
+    alt transferable
+        COB->>DB: UPDATE transfer SET status=ACTIVE, effectiveDateTo=9999-12-31
+        COB->>DB: INSERT ExternalAssetOwnerTransferLoanMapping
+        COB->>ACCT: createDebitJournalEntryForInvestor(...)
+        COB->>ACCT: createCreditJournalEntryForInvestor(...)
+        COB-->>COB: fire LoanOwnershipTransferBusinessEvent
+    else not transferable
+        COB->>DB: UPDATE transfer SET status=DECLINED, subStatus=BALANCE_ZERO
+    end
+```
+
+---
+
+## Connections
+
+- **Loan enrichment:** `LoanAccountDataV1Enricher` and `LoanTransactionDataV1Enricher` inject active investor data into `LoanAccountDataV1` and `LoanTransactionDataV1` events published by the loan COB.
+- **Loan-product attributes:** `ExternalAssetOwnerLoanProductAttributesApiResource` (`/v1/external-asset-owners/loan-products/{loanProductId}/attributes`) stores per-product investor attributes such as settlement model in `ExternalAssetOwnerLoanProductAttributes` (table `m_external_asset_owner_loan_product_attributes`). `AttributeKey` enum defines valid attribute keys.
+- **Business events:** `LoanOwnershipTransferBusinessEvent` (in `fineract-investor/.../domain/`) and `InvestorBusinessEvent` (marker interface) integrate with the platform's event-notification infrastructure.
+
+---
+
+## Gotchas and Invariants
+
+- **Same-day conflict:** If a loan already has a `PENDING` or `ACTIVE` transfer for the requested settlement date, the write service throws `ExternalAssetOwnerInitiateTransferException` with `subStatus = SAMEDAY_TRANSFERS`.
+- **Conditional bean wiring:** If `FINERACT_MODULE_INVESTOR_ENABLED=false`, none of the investor beans are registered. Calling the API endpoints returns 404. COB job workers do not include `LoanAccountOwnerTransferBusinessStep`.
+- **`effectiveDateTo = 9999-12-31`** is the open-ended sentinel — do not treat this as a real date in downstream date arithmetic.
+- **`ExternalIdConverter`** (`fineract-investor/.../domain/ExternalIdConverter.java`) is a JPA `AttributeConverter<ExternalId, String>` that handles serialisation of the `ExternalId` value object to a VARCHAR column.
+- **Duplicate external IDs:** `ExternalAssetOwnerDuplicateException` is thrown if an `ExternalAssetOwner` with the same `externalId` already exists.

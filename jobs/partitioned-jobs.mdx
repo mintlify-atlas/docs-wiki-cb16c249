@@ -1,0 +1,312 @@
+---
+title: "Partitioned Batch Jobs: LOAN_COB Architecture"
+sidebarTitle: "Partitioned Jobs"
+description: "How Fineract partitions Spring Batch jobs across workers: PartitionedJobProperty fields, CommonPartitioner, COBPartition, thread pools, custom parameters, and stuck-job restart flow."
+---
+
+Fineract's partitioned job system decomposes a large workload — primarily `LOAN_COB` — into independent slices that worker nodes execute in parallel. The manager node runs a partitioner step that divides the loan ID space into `COBPartition` objects, converts them to Spring Batch `ExecutionContext` instances, and dispatches each as a `StepExecutionRequest` via the configured messaging backend. Workers receive requests through their `QueueChannel` (`inboundRequests`) and execute the actual chunk-oriented processing.
+
+## File Inventory
+
+| File | Module / Path | Role |
+|---|---|---|
+| `FineractProperties.java` | `fineract-core/.../core/config/FineractProperties.java` | Inner classes for all partition config |
+| `PartitionedJob.java` | `fineract-provider/.../jobs/data/partitionedjobs/PartitionedJob.java` | Enum of partitioned job names |
+| `PropertyService.java` | `fineract-core/.../springbatch/PropertyService.java` | Interface for reading per-job properties |
+| `PropertyServiceImpl.java` | `fineract-provider/.../springbatch/PropertyServiceImpl.java` | Reads `PartitionedJobProperty` list |
+| `CommonPartitioner.java` | `fineract-cob/.../cob/common/CommonPartitioner.java` | Base class for all COB partitioners |
+| `LoanCOBPartitioner.java` | `fineract-provider/.../cob/loan/LoanCOBPartitioner.java` | Concrete loan partitioner |
+| `COBPartition.java` | `fineract-cob/.../cob/data/COBPartition.java` | Partition data record |
+| `CustomJobParameterResolver.java` | `fineract-cob/.../cob/common/CustomJobParameterResolver.java` | Reads `batch_custom_job_parameters` into `ExecutionContext` |
+| `CustomJobParameter.java` | `fineract-core/.../jobs/domain/CustomJobParameter.java` | JPA entity for `batch_custom_job_parameters` |
+| `CustomJobParameterRepository.java` | `fineract-core/.../jobs/domain/CustomJobParameterRepository.java` | JPA repository |
+| `SpringBatchJobConstants.java` | `fineract-core/.../springbatch/SpringBatchJobConstants.java` | `CUSTOM_JOB_PARAMETER_ID_KEY` constant |
+| `LoanCOBWorkerConfiguration.java` | `fineract-provider/.../cob/loan/LoanCOBWorkerConfiguration.java` | Worker step wiring with retry/skip |
+| `LoanCOBConstant.java` | `fineract-provider/.../cob/loan/LoanCOBConstant.java` | Job name constants |
+| `BatchManagerCondition.java` | `fineract-cob/.../cob/conditions/BatchManagerCondition.java` | `@Conditional` for manager beans |
+| `BatchWorkerCondition.java` | `fineract-cob/.../cob/conditions/BatchWorkerCondition.java` | `@Conditional` for worker beans |
+| `StuckJobExecutorServiceImpl.java` | `fineract-provider/.../jobs/service/StuckJobExecutorServiceImpl.java` | Stuck partition recovery |
+| `ManagerConfig.java` | `fineract-provider/.../springbatch/ManagerConfig.java` | `DirectChannel outboundRequests` bean |
+| `WorkerConfig.java` | `fineract-provider/.../springbatch/WorkerConfig.java` | `QueueChannel inboundRequests` bean |
+
+---
+
+## `PartitionedJobProperty` — All Fields
+
+Defined as an inner static class of `FineractProperties` in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java`. Instances are provided as a list under `fineract.partitioned-job.partitioned-job-properties[N].*`.
+
+```java
+public static class PartitionedJobProperty {
+    private String jobName;
+    private Integer chunkSize;
+    private Integer partitionSize;
+    private Integer threadPoolCorePoolSize;
+    private Integer threadPoolMaxPoolSize;
+    private Integer threadPoolQueueCapacity;
+    private Integer retryLimit;
+    private Integer pollInterval;
+}
+```
+
+| Field | Property Suffix | Env Var (LOAN_COB) | Default | Description |
+|---|---|---|---|---|
+| `jobName` | `.job-name` | `—` | Required | Must match `PartitionedJob` enum name exactly (e.g., `LOAN_COB`) |
+| `chunkSize` | `.chunk-size` | `LOAN_COB_CHUNK_SIZE` | `100` | Number of items (loans) processed per Spring Batch chunk in a single transaction |
+| `partitionSize` | `.partition-size` | `LOAN_COB_PARTITION_SIZE` | `100` | Number of loan IDs per partition; controls how many `COBPartition` slices are created |
+| `threadPoolCorePoolSize` | `.thread-pool-core-pool-size` | `LOAN_COB_THREAD_POOL_CORE_POOL_SIZE` | `5` | Core threads in `cobTaskExecutor()` (`ThreadPoolTaskExecutor`) on the worker side |
+| `threadPoolMaxPoolSize` | `.thread-pool-max-pool-size` | `LOAN_COB_THREAD_POOL_MAX_POOL_SIZE` | `5` | Max threads in `cobTaskExecutor()` |
+| `threadPoolQueueCapacity` | `.thread-pool-queue-capacity` | `LOAN_COB_THREAD_POOL_QUEUE_CAPACITY` | `20` | Queue depth before `ThreadPoolTaskExecutor` rejects tasks |
+| `retryLimit` | `.retry-limit` | `LOAN_COB_RETRY_LIMIT` | `5` | Passed to `.retryLimit(N)` on the Spring Batch `SimpleStepBuilder` in `LoanCOBWorkerConfiguration` |
+| `pollInterval` | `.poll-interval` | `LOAN_COB_POLL_INTERVAL` | `500` | Milliseconds the manager polls the `JobRepository` waiting for partitions to complete |
+
+All properties are read via `PropertyServiceImpl.getProperty(jobName, accessor)`. If no matching `PartitionedJobProperty` entry is found for the job name, **`1` is returned as the fallback** for all numeric fields — a critically low value that would serialize all processing.
+
+The complete application.properties wiring for LOAN_COB:
+```properties
+fineract.partitioned-job.partitioned-job-properties[0].job-name=LOAN_COB
+fineract.partitioned-job.partitioned-job-properties[0].chunk-size=${LOAN_COB_CHUNK_SIZE:100}
+fineract.partitioned-job.partitioned-job-properties[0].partition-size=${LOAN_COB_PARTITION_SIZE:100}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-core-pool-size=${LOAN_COB_THREAD_POOL_CORE_POOL_SIZE:5}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-max-pool-size=${LOAN_COB_THREAD_POOL_MAX_POOL_SIZE:5}
+fineract.partitioned-job.partitioned-job-properties[0].thread-pool-queue-capacity=${LOAN_COB_THREAD_POOL_QUEUE_CAPACITY:20}
+fineract.partitioned-job.partitioned-job-properties[0].retry-limit=${LOAN_COB_RETRY_LIMIT:5}
+fineract.partitioned-job.partitioned-job-properties[0].poll-interval=${LOAN_COB_POLL_INTERVAL:500}
+```
+
+---
+
+## `PartitionedJob` Enum
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/data/partitionedjobs/PartitionedJob.java`
+
+```java
+public enum PartitionedJob {
+    LOAN_COB(LoanCOBConstant.LOAN_COB_PARTITIONER_STEP);
+    // LoanCOBConstant.LOAN_COB_PARTITIONER_STEP = "Loan COB partition - Step"
+}
+```
+
+Currently only `LOAN_COB` is partitioned. `StuckJobExecutorServiceImpl` uses `PartitionedJob.existsByJobName(jobName)` (case-insensitive) to determine whether to apply the partitioned restart path. To add a new partitioned job, add an entry here and supply a `PartitionedJobProperty` config block.
+
+---
+
+## `COBPartition` Data Class
+
+`fineract-cob/src/main/java/org/apache/fineract/cob/data/COBPartition.java`
+
+```java
+@Data
+@AllArgsConstructor
+public class COBPartition {
+    private Long minId;   // inclusive lower bound of loan ID range
+    private Long maxId;   // inclusive upper bound of loan ID range
+    private Long pageNo;  // partition index (used as key: "partition_0", "partition_1", ...)
+    private Long count;   // number of loans in this partition
+}
+```
+
+The partition key placed in each `ExecutionContext` is `COBConstant.PARTITION_PREFIX + loanCOBPartition.getPageNo()`. If no loans exist, a dummy partition `COBPartition(0L, 0L, 1L, 0L)` is created so the job completes cleanly.
+
+---
+
+## `CommonPartitioner` — Base Partitioner Logic
+
+`fineract-cob/src/main/java/org/apache/fineract/cob/common/CommonPartitioner.java`
+
+`CommonPartitioner` is the abstract base for all COB partitioners. The concrete `LoanCOBPartitioner` extends it and implements `Partitioner`.
+
+```java
+public Map<String, ExecutionContext> getPartitions(int partitionSize,
+        Set<BusinessStepNameAndOrder> cobBusinessSteps) {
+    // 1. Abort if no business steps configured
+    // 2. Resolve businessDate from StepExecution (BusinessDateResolver)
+    // 3. Resolve isCatchUp flag (CatchUpFlagResolver)
+    // 4. Calls RetrieveIdService.retrieveLoanCOBPartitions(numberOfDays, businessDate,
+    //        isCatchUp, partitionSize) to get List<COBPartition>
+    // 5. If empty, creates dummy partition COBPartition(0,0,1,0)
+    // 6. Each COBPartition becomes an ExecutionContext containing:
+    //      - BUSINESS_STEPS (Set<BusinessStepNameAndOrder>)
+    //      - COB_PARAMETER (COBParameter with minId/maxId)
+    //      - PARTITION_KEY ("partition_N")
+    //      - BUSINESS_DATE_PARAMETER_NAME (LocalDate as string)
+    //      - IS_CATCH_UP_PARAMETER_NAME (boolean as string)
+}
+```
+
+`LoanCOBPartitioner.partition(gridSize)` reads `partitionSize` via `PropertyService.getPartitionSize(LoanCOBConstant.JOB_NAME)` and calls `getPartitions(partitionSize, cobBusinessSteps)`. The `gridSize` argument from Spring Batch is ignored; `partitionSize` from config governs the actual size.
+
+---
+
+## `CustomJobParameterResolver` and `CustomJobParameter`
+
+### `CustomJobParameter` entity
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/jobs/domain/CustomJobParameter.java`
+
+```java
+@Entity
+@Table(name = "batch_custom_job_parameters")
+public class CustomJobParameter extends AbstractPersistableCustom<Long> {
+    @Column(name = "parameter_json", nullable = false, columnDefinition = "json")
+    private String parameterJson;
+}
+```
+
+Stores arbitrary job parameters as a JSON array of `JobParameterDTO` objects. The ID of the persisted row is placed into the Spring Batch `JobParameters` map under the key `SpringBatchJobConstants.CUSTOM_JOB_PARAMETER_ID_KEY = "CUSTOM_JOB_PARAMETER_ID"`.
+
+### `CustomJobParameterResolver`
+
+`fineract-cob/src/main/java/org/apache/fineract/cob/common/CustomJobParameterResolver.java`
+
+`resolveToJobExecutionContext(StepContribution, ChunkContext, String[] required, String[] optional)` reads the `CUSTOM_JOB_PARAMETER_ID` from the job parameters, loads the `CustomJobParameter` row, deserializes `parameter_json` to `HashSet<JobParameterDTO>` (using `GoogleGsonSerializerHelper.createSimpleGson()`), and writes each named parameter into the `JobExecution.ExecutionContext`. Required parameters throw `CustomJobParameterNotFoundException` if absent; optional ones log a warning.
+
+The flow for inline COB:
+1. `InlineJobApiResource.executeInlineJob()` receives JSON body
+2. Command handler persists a `CustomJobParameter` with the body and retrieves its ID
+3. ID is added to Spring Batch `JobParameters`
+4. Within the `InitialisationTasklet` step, `CustomJobParameterResolver.resolveToJobExecutionContext()` promotes the parameters into `JobExecutionContext`
+
+---
+
+## Thread Pool Sizing
+
+### Per-Job Worker Thread Pool (`LoanCOBWorkerConfiguration`)
+
+Configured via `PartitionedJobProperty` fields. `LoanCOBWorkerConfiguration` (conditioned on `BatchWorkerCondition`) creates `cobTaskExecutor()`:
+
+```java
+@Bean
+public TaskExecutor cobTaskExecutor() {
+    if (propertyService.getThreadPoolMaxPoolSize(LoanCOBConstant.JOB_NAME) == 1) {
+        return new SyncTaskExecutor(); // single-threaded, no pool overhead
+    }
+    ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+    executor.setCorePoolSize(propertyService.getThreadPoolCorePoolSize(LoanCOBConstant.JOB_NAME));
+    executor.setMaxPoolSize(propertyService.getThreadPoolMaxPoolSize(LoanCOBConstant.JOB_NAME));
+    executor.setQueueCapacity(propertyService.getThreadPoolQueueCapacity(LoanCOBConstant.JOB_NAME));
+    // ...
+    return executor;
+}
+```
+
+When `threadPoolMaxPoolSize = 1`, a `SyncTaskExecutor` is used to avoid thread-pool overhead on single-core deployments.
+
+### Global Task Executor (`FineractTaskExecutor`)
+
+Defined in `FineractProperties.FineractTaskExecutor` (inner class):
+
+| Property | Env Var | Default | Purpose |
+|---|---|---|---|
+| `fineract.task-executor.default-task-executor-core-pool-size` | `FINERACT_DEFAULT_TASK_EXECUTOR_CORE_POOL_SIZE` | `10` | Core pool for general async tasks |
+| `fineract.task-executor.default-task-executor-max-pool-size` | `FINERACT_DEFAULT_TASK_EXECUTOR_MAX_POOL_SIZE` | `100` | Max pool for general async tasks |
+| `fineract.task-executor.tenant-upgrade-task-executor-core-pool-size` | _(hardcoded)_ | `1` | Tenant schema upgrade (sequential) |
+| `fineract.task-executor.tenant-upgrade-task-executor-max-pool-size` | _(hardcoded)_ | `1` | Tenant schema upgrade (sequential) |
+| `fineract.task-executor.tenant-upgrade-task-executor-queue-capacity` | `FINERACT_TENANT_UPGRADE_TASK_EXECUTOR_QUEUE_CAPACITY` | `100` | Queue for tenant upgrade tasks |
+
+---
+
+## `BatchManagerCondition` and `BatchWorkerCondition`
+
+Both classes extend `PropertiesCondition` in `fineract-cob/src/main/java/org/apache/fineract/cob/conditions/`.
+
+```java
+// BatchManagerCondition.java
+public class BatchManagerCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getMode().isBatchManagerEnabled();
+    }
+}
+
+// BatchWorkerCondition.java
+public class BatchWorkerCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getMode().isBatchWorkerEnabled();
+    }
+}
+```
+
+`BatchManagerCondition` gates beans that send partition messages (e.g., `LoanCOBManagerConfiguration`, partitioner step, `ManagerConfig`). `BatchWorkerCondition` gates beans that consume them (e.g., `LoanCOBWorkerConfiguration`, `MessageHandlerConfig`, `WorkerConfig`).
+
+These are distinct from the Spring Integration-level conditions (`SpringEventManagerCondition`, `JmsManagerCondition`, `KafkaManagerCondition`) which additionally check the messaging backend property. The COB conditions only check the node mode.
+
+---
+
+## Manager → Worker Dispatch Flow
+
+```
+Manager node
+  LoanCOBManagerConfiguration.loanCOBManagerStep()
+    → LoanCOBPartitioner.partition(gridSize)
+        → CommonPartitioner.getPartitions(partitionSize, steps)
+            → RetrieveIdService.retrieveLoanCOBPartitions(...)
+        → Map<String, ExecutionContext> (one entry per partition)
+    → RemotePartitioningManagerStepBuilderFactory wires partitions to outboundRequests (DirectChannel)
+    → OutputChannelInterceptor wraps each StepExecutionRequest + FineractContext into ContextualMessage
+
+  ContextualMessage →  [messaging backend] → worker QueueChannel (inboundRequests)
+
+Worker node
+  QueueChannel inboundRequests
+    → InputChannelInterceptor.beforeHandleMessage()
+        → ThreadLocalContextUtil.init(contextualMessage.getContext())
+        → ThreadLocalContextUtil.setActionContext(ActionContext.COB)
+    → StepExecutionRequestHandler.handle(stepExecutionRequest)
+        → Executes loanCOBWorkerStep (chunk-oriented: read, process, write)
+    → InputChannelInterceptor.afterHandleMessage() → ThreadLocalContextUtil.reset()
+```
+
+The `ContextualMessage` class (`fineract-provider/.../springbatch/ContextualMessage.java`) carries both a `StepExecutionRequest` and a `FineractContext` (tenant info, business dates, etc.) to ensure tenant context is available on the worker thread.
+
+---
+
+## Retry Configuration in `LoanCOBWorkerConfiguration`
+
+The worker step is built with Spring Batch's fault-tolerant configuration:
+
+```java
+stepBuilder
+    .faultTolerant()
+    .retry(Exception.class)
+    .retryLimit(propertyService.getRetryLimit(LoanCOBConstant.JOB_NAME))
+    .skip(Exception.class)
+    .skipLimit(propertyService.getChunkSize(LoanCOBConstant.JOB_NAME) + 1)
+```
+
+- `retryLimit` — from `LOAN_COB_RETRY_LIMIT` (default 5). Each failed item is retried this many times before being skipped.
+- `skipLimit` — set to `chunkSize + 1`. This means up to `chunkSize` items can be individually skipped before the step itself fails.
+- Both `retry` and `skip` are configured for `Exception.class` (all exceptions).
+
+`SchedularWritePlatformServiceJpaRepositoryImpl` additionally uses Resilience4j `@Retry(name = "processJobDetailForExecution")` around the database write that marks a job as currently running.
+
+---
+
+## `PropertyService` / `PropertyServiceImpl`
+
+`PropertyService` (`fineract-core/.../springbatch/PropertyService.java`) defines the accessor interface:
+
+```java
+public interface PropertyService {
+    Integer getPartitionSize(String jobName);
+    Integer getChunkSize(String jobName);
+    Integer getRetryLimit(String jobName);
+    Integer getThreadPoolCorePoolSize(String jobName);
+    Integer getThreadPoolMaxPoolSize(String jobName);
+    Integer getThreadPoolQueueCapacity(String jobName);
+    Integer getPollInterval(String jobName);
+}
+```
+
+`PropertyServiceImpl` (`fineract-provider/.../springbatch/PropertyServiceImpl.java`) implements this by searching `FineractProperties.getPartitionedJob().getPartitionedJobProperties()` for the entry matching `jobName` and applying a functional accessor. **Returns `1` if no match is found**, so misconfigured job names silently produce single-threaded, single-item execution.
+
+---
+
+## Gotchas & Invariants
+
+- **`partitionSize` vs `chunkSize`**: `partitionSize` controls how many loans are in each partition (sent as one `StepExecutionRequest` to a worker). `chunkSize` controls how many loans are processed in a single database transaction within that partition. A partition of 100 loans with `chunkSize=10` results in 10 database transactions on the worker.
+- **`gridSize` is ignored**: The `gridSize` argument of `Partitioner.partition(int gridSize)` is set by Spring Batch based on the step configuration, but `LoanCOBPartitioner` ignores it and uses `propertyService.getPartitionSize()` instead. Do not rely on the `gridSize` parameter.
+- **Catch-up mode**: `CatchUpFlagResolver.resolve(stepExecution)` reads the `IS_CATCH_UP_PARAMETER_NAME` flag from execution context. When true, `RetrieveIdService.retrieveLoanCOBPartitions` includes loans from the past (`numberOfDays` behind current business date).
+- **Empty run**: If `cobBusinessSteps.isEmpty()` (no business steps configured), `CommonPartitioner.stopJobExecution()` calls `JobOperator.stop(jobId)` immediately, cleanly aborting the job before any loans are processed.
+- **Tenant context on workers**: The `FineractContext` inside `ContextualMessage` carries the tenant identifier. If the messaging backend drops this field during serialization, all worker-side database calls will fail with a missing tenant context.
+- **Single-node mode**: When both `batch-manager-enabled=true` and `batch-worker-enabled=true` (the default), the Spring Events backend is used and partitions are dispatched and consumed in-process. The `DirectChannel → ApplicationEventPublishingMessageHandler → ApplicationEventListeningMessageProducer → QueueChannel` path is used.

@@ -1,0 +1,306 @@
+---
+title: "Clients, Groups, and Centers Domain Reference"
+sidebarTitle: "Clients & Groups"
+description: "fineract-provider client and group APIs, Client/Group entities, ClientStatus enum, collateral management, datatables, notes, and cross-entity search."
+---
+
+Clients and groups are the borrower-side entities in Apache Fineract. A `Client` represents an individual or legal entity (person or business) that holds financial products. `Group` entities model joint-liability groups, and `Center` entities model the next level up (a group of groups). Both `Group` and `Center` are represented by the same `Group` JPA entity, differentiated only by their `GroupLevel`. All entity classes live in `fineract-core`; REST controllers live in `fineract-provider`.
+
+---
+
+## Module File Locations
+
+### Core Domain (fineract-core)
+
+| File | Purpose |
+|------|---------|
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/client/domain/Client.java` | JPA entity, table `m_client` |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/client/domain/ClientStatus.java` | Enum: client lifecycle states |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/client/data/ClientData.java` | Read DTO returned by `ClientReadPlatformService` |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/client/data/ClientCollateralManagementData.java` | Collateral read DTO |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/client/data/ClientNonPersonData.java` | Business/legal-entity-specific fields |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/client/data/ClientFamilyMembersData.java` | Family member read DTO |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/group/domain/Group.java` | JPA entity, table `m_group` (both Groups and Centers) |
+
+### REST Controllers (fineract-provider)
+
+| File | Purpose |
+|------|---------|
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientsApiResource.java` | Path `/v1/clients` — core client CRUD |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientChargesApiResource.java` | Path `/v1/clients/{clientId}/charges` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientIdentifiersApiResource.java` | Path `/v1/clients/{clientId}/identifiers` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientAddressApiResource.java` | Path `/v1/clients/{clientId}/addresses` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientFamilyMembersApiResource.java` | Path `/v1/clients/{clientId}/familymembers` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientTransactionsApiResource.java` | Path `/v1/clients/{clientId}/transactions` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/InternalClientInformationApiResource.java` | Internal client info API |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/v2/search/ClientSearchV2ApiResource.java` | V2 search, path `/v2/clients/search` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/api/GroupsApiResource.java` | Path `/v1/groups` — group CRUD |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/api/CentersApiResource.java` | Path `/v1/centers` — center CRUD |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/api/GroupsLevelApiResource.java` | Path `/v1/groupingTypes` — group level metadata |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/DatatablesApiResource.java` | Path `/v1/datatables` — custom data tables |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/EntityDatatableChecksApiResource.java` | Path `/v1/entityDatatableChecks` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/search/api/SearchApiResource.java` | Path `/v1/search` — cross-entity search |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/note/api/NotesApiResource.java` | Path `/v1/{resourceType}/{resourceId}/notes` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/collateralmanagement/api/CollateralManagementApiResource.java` | Path `/v1/collateral-management` |
+| `fineract-provider/src/main/java/org/apache/fineract/portfolio/collateralmanagement/api/ClientCollateralManagementApiResource.java` | Path `/v1/clients/{clientId}/collaterals` |
+
+---
+
+## `Client` Entity — `m_client`
+
+`Client` extends `AbstractAuditableWithUTCDateTimeCustom<Long>`. Two unique constraints: `account_no_UNIQUE` and `mobile_no_UNIQUE`.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `account_no` | `accountNumber` | `String(20)` | Unique, auto-generated |
+| `office_id` | `office` | `Office` | Office where client is registered |
+| `transfer_to_office_id` | `transferToOffice` | `Office` | Set during inter-office transfer |
+| `image_id` | `imageId` | `Long` | FK to image document |
+| `status_enum` | `status` | `Integer` | Maps to `ClientStatus` ordinal |
+| `sub_status` | `subStatus` | `CodeValue` | Configurable sub-status code value |
+| `activation_date` | `activationDate` | `LocalDate` | Date client became ACTIVE |
+| `office_joining_date` | `officeJoiningDate` | `LocalDate` | Date joined current office |
+| `firstname` | `firstname` | `String(50)` | Personal client only |
+| `middlename` | `middlename` | `String(50)` | Personal client only |
+| `lastname` | `lastname` | `String(50)` | Personal client only |
+| `fullname` | `fullname` | `String(160)` | Business/legal entity name |
+| `display_name` | `displayName` | `String(160)` | Non-null; computed from first/last or fullname |
+| `mobile_no` | `mobileNo` | `String(50)` | Unique, optional |
+| `email_address` | `emailAddress` | `String(50)` | Optional |
+| `is_staff` | `isStaff` | `boolean` | Staff clients flag |
+| `external_id` | `externalId` | `ExternalId(100)` | External reference UUID |
+| `date_of_birth` | `dateOfBirth` | `LocalDate` | Optional |
+| `gender_cv_id` | (gender CodeValue) | `CodeValue` | FK to `m_code_value` |
+| `staff_id` | (staff) | `Staff` | Assigned relationship manager |
+| `default_savings_product` | (savingsProductId) | `Long` | Suggested default savings product |
+| `default_savings_account` | (savingsAccountId) | `Long` | FK to default savings account |
+| (groups ManyToMany) | `groups` | `Set<Group>` | Via join table `m_group_client` |
+
+`Client` also holds `clientIdentifiers`, `addresses` and `familyMembers` collections (not all shown here — see entity source for complete field listing).
+
+---
+
+## `ClientStatus` Enum
+
+`fineract-core/src/main/java/org/apache/fineract/portfolio/client/domain/ClientStatus.java`
+
+| Value | int | Code |
+|-------|-----|------|
+| `INVALID` | 0 | `clientStatusType.invalid` |
+| `PENDING` | 100 | `clientStatusType.pending` |
+| `ACTIVE` | 300 | `clientStatusType.active` |
+| `TRANSFER_IN_PROGRESS` | 303 | `clientStatusType.transfer.in.progress` |
+| `TRANSFER_ON_HOLD` | 304 | `clientStatusType.transfer.on.hold` |
+| `CLOSED` | 600 | `clientStatusType.closed` |
+| `REJECTED` | 700 | `clientStatusType.rejected` |
+| `WITHDRAWN` | 800 | `clientStatusType.withdraw` |
+
+Helper predicates: `isActive()`, `isClosed()`, `isRejected()`, `isWithdrawn()`, `isPending()`, `isTransferInProgress()`, `isTransferOnHold()`, `isUnderTransfer()` (returns `isTransferInProgress() || isTransferOnHold()`).
+
+---
+
+## `ClientsApiResource` — `/v1/clients`
+
+`fineract-provider/src/main/java/org/apache/fineract/portfolio/client/api/ClientsApiResource.java`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/clients/template` | Template with office/staff dropdowns |
+| GET | `/v1/clients` | Paginated list with optional filters (`officeId`, `displayName`, `externalId`, `mobileNo`, `status`) |
+| GET | `/v1/clients/{clientId}` | Retrieve single client; `?template=true` augments with related data |
+| GET | `/v1/clients/external-id/{externalId}` | Retrieve by external ID |
+| POST | `/v1/clients` | Create client (supports `?commandParam=close`, `activate`, `reject`, etc.) |
+| PUT | `/v1/clients/{clientId}` | Update client |
+| DELETE | `/v1/clients/{clientId}` | Delete client (only PENDING/REJECTED/WITHDRAWN) |
+| GET | `/v1/clients/{clientId}/accounts` | Get all account summaries |
+| GET | `/v1/clients/{clientId}/obligeedetails` | Get guarantor obligations |
+| POST | `/v1/clients` `?commandParam=activate` | Activate a PENDING client |
+| POST | `/v1/clients/{clientId}` `?commandParam=close` | Close a client |
+| POST | `/v1/clients/{clientId}` `?commandParam=reject` | Reject a client |
+| POST | `/v1/clients/{clientId}` `?commandParam=withdraw` | Mark as withdrawn |
+| POST | `/v1/clients/{clientId}` `?commandParam=reactivate` | Reactivate a CLOSED client |
+| POST | `/v1/clients/{clientId}` `?commandParam=undoRejection` | Undo rejection |
+| POST | `/v1/clients/{clientId}` `?commandParam=acceptTransfer` | Accept an in-progress transfer |
+| GET | `/v1/clients/downloadtemplate` | Excel import template |
+| POST | `/v1/clients/uploadtemplate` | Bulk import via Excel |
+
+`ClientReadPlatformService` handles the read side. `ClientWritePlatformService` and `ClientTemplateReadPlatformService` handle write and template respectively.
+
+---
+
+## `Group` Entity — `m_group`
+
+`Group` (in `fineract-core`) is used for **both groups and centers**. The `groupLevel` FK (`level_id → m_group_level`) distinguishes them.
+
+| Column | Java field | Type | Notes |
+|--------|-----------|------|-------|
+| `external_id` | `externalId` | `String(100)` | Optional unique external reference |
+| `status_enum` | `status` | `Integer` | Maps to `GroupingTypeStatus` |
+| `activation_date` | `activationDate` | `LocalDate` | When group became active |
+| `activatedon_userid` | `activatedBy` | `AppUser` | Who activated it |
+| `office_id` | `office` | `Office` | Office this group belongs to |
+| `staff_id` | `staff` | `Staff` | Relationship manager |
+| `parent_id` | `parent` | `Group` | Parent center (groups only) |
+| `level_id` | `groupLevel` | `GroupLevel` | 1=Center, 2=Group (configurable) |
+| `display_name` | `name` | `String(100)` | Unique display name |
+| (clients) | (clients set) | `Set<Client>` | Many-to-many via `m_group_client` |
+| (child groups) | (groupMembers) | `Set<Group>` | Groups belonging to a center |
+
+Centers and Groups both live in `m_group`. A group with `parent != null` is a group; one with `groupLevel.isCenter() == true` is a center.
+
+### Key Group Operations
+
+`GroupsApiResource` (`/v1/groups`) supports:
+- CRUD: `GET /v1/groups`, `GET /v1/groups/{groupId}`, `POST /v1/groups`, `PUT /v1/groups/{groupId}`, `DELETE /v1/groups/{groupId}`
+- Commands via `?command=`: `activate`, `close`, `unassignStaff`, `assignStaff`, `associateClients`, `disassociateClients`, `transferClients`, `generateCollectionSheet`
+- Accounts: `GET /v1/groups/{groupId}/accounts`
+- Roles: `GET /v1/groups/{groupId}/roles`
+- Collection sheet: `POST /v1/groups/{groupId}?command=generateCollectionSheet`
+- Calendar: `GET /v1/groups/{groupId}/calendars`
+
+`CentersApiResource` (`/v1/centers`) mirrors groups but with center-specific commands. Centers support `GET /v1/centers/{centerId}/groups` to list member groups.
+
+---
+
+## Service Interfaces
+
+### Client Services
+
+| Interface | Location |
+|-----------|---------|
+| `ClientReadPlatformService` | `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/service/ClientReadPlatformService.java` |
+| `ClientWritePlatformService` | `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/service/ClientWritePlatformService.java` |
+| `ClientTemplateReadPlatformService` | `fineract-provider/src/main/java/org/apache/fineract/portfolio/client/service/ClientTemplateReadPlatformService.java` |
+
+`ClientReadPlatformService` key methods: `retrieveOne(Long clientId)`, `retrieveAll(SearchParameters)`, `retrieveAllNarrations(String narrationCode)`, `retrieveClientsByMobileNo(String mobileNo)`.
+
+`ClientWritePlatformService` key methods: `createClient(JsonCommand)`, `updateClient(Long, JsonCommand)`, `activateClient(Long, JsonCommand)`, `closeClient(Long, JsonCommand)`, `rejectClient(Long, JsonCommand)`, `withdrawClient(Long, JsonCommand)`, `reactivateClient(Long, JsonCommand)`.
+
+### Group Services
+
+| Interface | Location |
+|-----------|---------|
+| `GroupReadPlatformService` | `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/service/GroupReadPlatformService.java` |
+| `GroupWritePlatformService` | `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/service/GroupWritePlatformService.java` |
+| `CenterReadPlatformService` | `fineract-provider/src/main/java/org/apache/fineract/portfolio/group/service/CenterReadPlatformService.java` |
+
+---
+
+## Collateral Management
+
+Collateral in Fineract exists at two levels:
+
+### `CollateralManagementDomain` — Global Collateral Products
+
+`fineract-loan/src/main/java/org/apache/fineract/portfolio/collateralmanagement/domain/CollateralManagementDomain.java` — defines a collateral type (gold, land, vehicle) with base price and quantity parameters.
+
+`CollateralManagementApiResource` (`/v1/collateral-management`) supports CRUD for these global types.
+
+### `ClientCollateralManagement` — Per-Client Collateral
+
+`fineract-provider/src/main/java/org/apache/fineract/portfolio/collateralmanagement/domain/ClientCollateralManagementRepository.java` manages the mapping between a `Client` and a `CollateralManagementDomain` instance with quantity and estimated value.
+
+`ClientCollateralManagementApiResource` (`/v1/clients/{clientId}/collaterals`) endpoints:
+- `GET /v1/clients/{clientId}/collaterals` — list collateral items
+- `GET /v1/clients/{clientId}/collaterals/{collateralId}` — retrieve single item
+- `POST /v1/clients/{clientId}/collaterals` — add collateral
+- `PUT /v1/clients/{clientId}/collaterals/{collateralId}` — update
+- `DELETE /v1/clients/{clientId}/collaterals/{collateralId}` — remove
+
+Write services: `ClientCollateralManagementWriteService`, `ClientCollateralManagementReadService` (both in `fineract-provider/.../service/`).
+
+---
+
+## Datatables
+
+The datatable subsystem allows custom columns to be added to any core entity without schema migration.
+
+### `DatatablesApiResource` — `/v1/datatables`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/DatatablesApiResource.java`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/datatables` | List registered datatables; `?apptable=m_client` filters by entity |
+| GET | `/v1/datatables/{datatable}` | Describe a datatable's columns |
+| POST | `/v1/datatables` | Register a new datatable |
+| PUT | `/v1/datatables/{datatable}` | Modify datatable (add/remove columns) |
+| DELETE | `/v1/datatables/{datatable}` | Deregister datatable |
+| GET | `/v1/datatables/{datatable}/{appTableId}` | Fetch rows for a specific entity instance |
+| POST | `/v1/datatables/{datatable}/{appTableId}` | Create a datatable row |
+| PUT | `/v1/datatables/{datatable}/{appTableId}` | Update datatable rows |
+| DELETE | `/v1/datatables/{datatable}/{appTableId}` | Delete datatable rows |
+
+Core entities with datatable support (`EntityTables` enum): `m_client`, `m_group`, `m_loan`, `m_savings_account`, `m_office`, `m_savings_product`, `m_product_loan`, `m_center`.
+
+### `EntityDatatableChecksApiResource` — `/v1/entityDatatableChecks`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/EntityDatatableChecksApiResource.java`
+
+Entity datatable checks define **mandatory** datatables that must be filled before a lifecycle transition (e.g., require completing a KYC datatable before activating a client). Endpoints:
+- `GET /v1/entityDatatableChecks` — list all checks
+- `POST /v1/entityDatatableChecks` — create a check rule
+- `DELETE /v1/entityDatatableChecks/{entityDatatableCheckId}` — delete a check rule
+
+---
+
+## Search API
+
+### `SearchApiResource` — `/v1/search`
+
+`fineract-provider/src/main/java/org/apache/fineract/portfolio/search/api/SearchApiResource.java`
+
+Cross-entity search for clients, loans, groups, savings accounts, and shares:
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/search/template` | Ad-hoc search query template |
+| GET | `/v1/search` | Basic search (`?query=`, `?resource=client,loan`) |
+| POST | `/v1/search/advance` | Advanced ad-hoc search (`AdHocQuerySearchRequest`) |
+
+`SearchReadService` executes the underlying SQL queries. `SearchConditions` carries parsed query parameters. `SearchData` is the result DTO. `AdHocQuerySearchRequest` / `AdHocSearchQueryData` support multi-entity compound queries.
+
+### V2 Client Search
+
+`ClientSearchV2ApiResource` (`/v2/clients/search`) provides a more structured search with pagination support. Backed by `ClientSearchV2ApiDelegate`.
+
+---
+
+## Notes API
+
+### `NotesApiResource` — `/v1/{resourceType}/{resourceId}/notes`
+
+`fineract-provider/src/main/java/org/apache/fineract/portfolio/note/api/NotesApiResource.java`
+
+Notes can be attached to clients, groups, loans, and savings accounts. The `{resourceType}` path parameter maps to a `NoteType` enum value:
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/{resourceType}/{resourceId}/notes` | List notes for an entity |
+| GET | `/{resourceType}/{resourceId}/notes/{noteId}` | Get a single note |
+| POST | `/{resourceType}/{resourceId}/notes` | Create a note |
+| PUT | `/{resourceType}/{resourceId}/notes/{noteId}` | Update a note |
+| DELETE | `/{resourceType}/{resourceId}/notes/{noteId}` | Delete a note |
+
+Supported `resourceType` values (via `NoteType`): `clients`, `groups`, `loans`, `savings`, `savingstransactions`, `loanTransactions`, `center`. The `NoteResourceNotSupportedException` is thrown for unsupported types.
+
+---
+
+## Connections
+
+- **Loan creation**: `ClientsApiResource.retrieveOne()` returns `ClientData` which is embedded in loan application templates via `AccountDetailsReadPlatformService`.
+- **Group loans (JLG)**: `GroupsApiResource` supports `generateCollectionSheet` command backed by `CollectionSheetReadPlatformService` to produce a joint-liability group collection sheet.
+- **GSIM/GLIM**: `GSIMReadPlatformService` (savings) and `GLIMAccountInfoReadPlatformService` (loans) handle group-level savings/loan accounts accessible via `GroupsApiResource`.
+- **Meeting schedules**: Groups and centers may have meeting schedules managed via `CalendarReadPlatformService` and returned inline with group responses.
+
+---
+
+## Gotchas and Invariants
+
+- **`Client` and `Group` are in `fineract-core`, not `fineract-provider`**: REST controllers in `fineract-provider` import domain classes from `fineract-core`. Modifying the `Client` JPA entity requires rebuilding `fineract-core` first.
+- **Group vs Center distinction**: both use `Group` entity and `m_group` table. Centers have `groupLevel.isCenter() == true` and `parent == null`. Groups have `parent` pointing to their center. There is no separate `Center` JPA entity.
+- **Client activation from PENDING**: only `PENDING` clients can be activated. Attempting to activate an `ACTIVE` client throws `InvalidClientStateTransitionException`.
+- **Transfer status is atomic**: `TRANSFER_IN_PROGRESS` (303) and `TRANSFER_ON_HOLD` (304) are transient states. Only office admins can advance or reverse transfer states.
+- **Datatables must be registered before use**: calling `GET /datatables/{datatable}/{appTableId}` on an unregistered datatable returns an error. Use `GET /datatables?apptable=m_client` to verify registration.
+- **Entity datatable checks block lifecycle transitions**: if a mandatory datatable check is registered for a status transition (e.g., `m_client` → `ACTIVE`), the transition will fail until the datatable is populated, even via API.
+- **`ClientSearchV2ApiDelegate`** uses a different search implementation from `SearchReadService` — changes to one don't affect the other.

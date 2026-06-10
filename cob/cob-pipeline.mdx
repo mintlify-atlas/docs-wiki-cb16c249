@@ -1,0 +1,355 @@
+---
+title: "COB Spring Batch Pipeline: Jobs, Steps, Partitions"
+sidebarTitle: "COB Pipeline"
+description: "Full anatomy of the Loan COB Spring Batch job: partitioner, worker reader/processor/writer, tasklets, listeners, inline mode, and parameter resolution."
+---
+
+The Loan COB batch pipeline is a remote-partitioned Spring Batch job. A **manager** node creates partitions (ID ranges), fans them out to one or more **worker** nodes over Spring Integration channels, waits for all partitions to complete, then runs post-processing steps. This page covers every class that touches the job execution lifecycle.
+
+## Spring Batch Job Structure
+
+The `loanCOBJob` bean is assembled in `LoanCOBManagerConfiguration` (`fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanCOBManagerConfiguration.java`). The job consists of exactly four sequential steps:
+
+```
+loanCOBJob
+  ├── resolveCustomJobParametersStep   (ResolveLoanCOBCustomJobParametersTasklet)
+  ├── loanCOBStep                      (LoanCOBPartitioner → remote worker dispatch)
+  ├── stayedLockedStep                 (StayedLockedLoansTasklet)
+  └── unlockProcessedLoansStep         (UnlockProcessedLoansTasklet / UnlockProcessedLoansTasklet)
+```
+
+The job is named `JobName.LOAN_COB.name()` and incremented by `RunIdIncrementer`. A `COBExecutionListenerRunner` wraps all `FineractCOBBeforeJobListener` and `FineractCOBAfterJobListener` beans registered for that job name.
+
+## Manager Configuration
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanCOBManagerConfiguration.java`
+**Conditional:** `BatchManagerCondition` — active when `FineractProperties.getMode().isBatchManagerEnabled()` is true.
+
+Key beans:
+
+| Bean | Type | Description |
+|------|------|-------------|
+| `partitioner` | `LoanCOBPartitioner` | `@StepScope` — created per step execution with `StepExecution` injected |
+| `loanCOBStep` | `Step` | Remote-partitioning manager step; dispatches to `outboundRequests` (DirectChannel) |
+| `resolveCustomJobParametersStep` | `Step` | Tasklet step wrapping `ResolveLoanCOBCustomJobParametersTasklet` |
+| `stayedLockedStep` | `Step` | Tasklet step wrapping `StayedLockedLoansTasklet` |
+| `unlockProcessedLoansStep` | `Step` | Tasklet step wrapping `UnlockProcessedLoansTasklet` |
+| `loanCOBJob` | `Job` | Composed job with `RunIdIncrementer` and `COBExecutionListenerRunner` |
+
+## Worker Configuration
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanCOBWorkerConfiguration.java`
+**Conditional:** `BatchWorkerCondition` — active when `FineractProperties.getMode().isBatchWorkerEnabled()` is true.
+
+The worker step `loanCOBWorkerStep` (bean name `LoanCOBConstant.LOAN_COB_WORKER_STEP = "loanCOBWorkerStep"`) is built using `RemotePartitioningWorkerStepBuilderFactory` listening on `inboundRequests` (QueueChannel). Its chunk-oriented pipeline:
+
+```java
+stepBuilderFactory.get("Loan COB worker - Step")
+    .inputChannel(inboundRequests)
+    .<Loan, Loan>chunk(propertyService.getChunkSize(JobName.LOAN_COB.name()), transactionManager)
+    .reader(cobWorkerItemReader())
+    .processor(cobWorkerItemProcessor())
+    .writer(cobWorkerItemWriter())
+    .faultTolerant()
+    .retry(Exception.class).retryLimit(propertyService.getRetryLimit(LoanCOBConstant.JOB_NAME))
+    .skip(Exception.class).skipLimit(propertyService.getChunkSize(LoanCOBConstant.JOB_NAME) + 1)
+    .listener(loanItemListener())        // ChunkProcessingLoanItemListener
+    .listener(cobWorkerStepListener())   // CobWorkerStepListener
+    .taskExecutor(cobTaskExecutor())     // ThreadPoolTaskExecutor if maxPoolSize > 1
+```
+
+The `cobTaskExecutor()` bean creates a `ThreadPoolTaskExecutor` named `"COB-Thread-"` with `ContextAwareTaskDecorator` (`fineract-loan/.../cob/loan/ContextAwareTaskDecorator.java`) to propagate thread-local context across worker threads. If `maxPoolSize == 1` a `SyncTaskExecutor` is used instead.
+
+## Partitioner — `LoanCOBPartitioner`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanCOBPartitioner.java`
+
+Extends `CommonPartitioner` (`fineract-cob/.../cob/common/CommonPartitioner.java`) and implements Spring Batch `Partitioner`. Called by the manager step to produce a `Map<String, ExecutionContext>` — one entry per partition.
+
+```java
+@Override
+public Map<String, ExecutionContext> partition(int gridSize) {
+    int partitionSize = propertyService.getPartitionSize(LoanCOBConstant.JOB_NAME);
+    Set<BusinessStepNameAndOrder> cobBusinessSteps =
+        cobBusinessStepService.getCOBBusinessSteps(LoanCOBBusinessStep.class, LoanCOBConstant.LOAN_COB_JOB_NAME);
+    return getPartitions(partitionSize, cobBusinessSteps);
+}
+```
+
+If `cobBusinessSteps` is empty, the partitioner calls `jobOperator.stop(jobId)` to abort the job immediately (no business steps configured → no work to do).
+
+### `CommonPartitioner.getPartitions()`
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/common/CommonPartitioner.java`
+
+1. Resolves `businessDate` via `BusinessDateResolver.resolve(stepExecution)` (reads `COBConstant.BUSINESS_DATE_PARAMETER_NAME` from job context).
+2. Resolves `isCatchUp` via `CatchUpFlagResolver.resolve(stepExecution)` (reads `COBConstant.IS_CATCH_UP_PARAMETER_NAME`).
+3. Calls `retrieveIdService.retrieveLoanCOBPartitions(numberOfDays, businessDate, isCatchUp, partitionSize)` which returns `List<COBPartition>`.
+4. If the list is empty, adds a sentinel `COBPartition(0L, 0L, 1L, 0L)` so at least one partition is dispatched.
+5. Maps each `COBPartition` to an `ExecutionContext` keyed by `"partition_" + partition.getPageNo()`.
+
+### `COBPartition` Data Class
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/data/COBPartition.java`
+
+```java
+@Data @AllArgsConstructor
+public class COBPartition {
+    private Long minId;    // minimum loan ID in this partition
+    private Long maxId;    // maximum loan ID in this partition
+    private Long pageNo;   // page number → used as partition key suffix
+    private Long count;    // number of loans in this partition
+}
+```
+
+### Per-Partition `ExecutionContext` Contents
+
+Each worker partition `ExecutionContext` contains:
+
+| Key (`COBConstant.*`) | Value type | Content |
+|----------------------|-----------|---------|
+| `BUSINESS_STEPS` | `Set<BusinessStepNameAndOrder>` | Ordered set of enabled business steps |
+| `COB_PARAMETER` | `COBParameter` | `minAccountId` / `maxAccountId` for this partition |
+| `PARTITION_KEY` | `String` | `"partition_" + pageNo` |
+| `BUSINESS_DATE_PARAMETER_NAME` | `String` | ISO date string, e.g. `"2024-11-01"` |
+| `IS_CATCH_UP_PARAMETER_NAME` | `String` | `"true"` or `"false"` |
+
+## Step Lifecycle — `CobWorkerStepListener`
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/listener/CobWorkerStepListener.java`
+
+Implements `StepExecutionListener`. Runs tasklets as inline sub-steps *without* `FlowStep` to avoid lock contention on `BATCH_JOB_EXECUTION_CONTEXT` during remote partitioning:
+
+- **`beforeStep()`**: Runs `InitialisationTasklet` (sets thread-local context), then `ApplyLoanLockTasklet` (locks loans for `LOAN_COB_CHUNK_PROCESSING`). On lock failure, runs `ResetContextTasklet` then rethrows.
+- **`afterStep()`**: Always runs `ResetContextTasklet` (resets `ActionContext.DEFAULT`).
+
+## Tasklets
+
+### `InitialisationTasklet`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/common/InitialisationTasklet.java`
+
+- Fetches the system `AppUser` from `AppUserRepositoryWrapper.fetchSystemUser()` and sets `SecurityContextHolder` authentication.
+- Sets `ActionContext.COB` on `ThreadLocalContextUtil`.
+- Reads `BUSINESS_DATE_PARAMETER_NAME` from the job execution context, parses it, and sets:
+  - `BusinessDateType.COB_DATE` → the parsed date
+  - `BusinessDateType.BUSINESS_DATE` → parsed date + 1 day
+
+### `ResetContextTasklet`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/common/ResetContextTasklet.java`
+
+Single-purpose: `ThreadLocalContextUtil.setActionContext(ActionContext.DEFAULT)`.
+
+### `ApplyLoanLockTasklet` / `ApplyCommonLockTasklet`
+**Files:**
+- Abstract: `fineract-cob/src/main/java/org/apache/fineract/cob/tasklet/ApplyCommonLockTasklet.java`
+- Loan-specific: `fineract-provider/src/main/java/org/apache/fineract/cob/loan/ApplyLoanLockTasklet.java`
+
+`ApplyLoanLockTasklet` overrides `getCOBParameter()` → `COBConstant.COB_PARAMETER` and `getLockOwner()` → `LockOwner.LOAN_COB_CHUNK_PROCESSING`.
+
+`ApplyCommonLockTasklet.execute()` logic:
+1. Reads `COBParameter` from step execution context.
+2. Calls `retrieveIdService.retrieveAllNonClosedLoansByLastClosedBusinessDateAndMinAndMaxLoanId(param, isCatchUp)`.
+3. Subtracts already-locked IDs (checks `LockingService.findLockIdsByLoanIdIn()`).
+4. Calls `loanLockingService.applyLock(toBeProcessedLoanIds, lockOwner)` in a `PROPAGATION_REQUIRES_NEW` transaction.
+5. Retries up to `NUMBER_OF_RETRIES = 3` times on exception; after that throws `LockCannotBeAppliedException`.
+
+### `UnlockProcessedAccountsTasklet` / `UnlockProcessedLoansTasklet`
+**Files:**
+- Abstract: `fineract-cob/src/main/java/org/apache/fineract/cob/tasklet/UnlockProcessedAccountsTasklet.java`
+- Loan-specific: `fineract-provider/src/main/java/org/apache/fineract/cob/loan/UnlockProcessedLoansTasklet.java`
+
+Calls `accountLockService.removeOrphanedLocksForProcessedAccounts()` which issues:
+```sql
+DELETE FROM LoanAccountLock lck
+WHERE lck.error IS NULL
+  AND lck.lockPlacedOnCobBusinessDate IS NOT NULL
+  AND lck.lockOwner IN :lockOwners
+  AND EXISTS (
+    SELECT l FROM Loan l
+    WHERE l.id = lck.loanId
+      AND l.lastClosedBusinessDate = lck.lockPlacedOnCobBusinessDate
+  )
+```
+This removes locks only for loans that successfully completed COB (proven by `last_closed_business_date` matching `lock_placed_on_cob_business_date`).
+
+### `StayedLockedLoansTasklet`
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/StayedLockedLoansTasklet.java`
+
+Runs after the worker partitions complete. Queries `retrieveIdService.findAllStayedLockedByCobBusinessDate(cobBusinessDate)` to find loans still locked after COB. If any are found, fires `LoanAccountsStayedLockedBusinessEvent` to notify downstream systems.
+
+### `ResolveLoanCOBCustomJobParametersTasklet`
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/ResolveLoanCOBCustomJobParametersTasklet.java`
+
+Uses `CustomJobParameterResolver` to deserialize custom job parameters (stored as JSON in the `CustomJobParameter` table) and load them into the Spring Batch job execution context. Runs as the first step of the job.
+
+## Item Reader — `LoanItemReader`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanItemReader.java`
+**Abstract parent:** `AbstractLoanItemReader` (`fineract-provider/.../cob/loan/AbstractLoanItemReader.java`)
+
+Uses `@BeforeStep` to call `BeforeStepLockingItemReaderHelper.filterRemainingData(stepExecution)`, which returns a `LinkedBlockingQueue<Long>` of loan IDs that are both due for COB and currently locked with `LOAN_COB_CHUNK_PROCESSING`. The reader dequeues IDs and loads each `Loan` entity via `LoanRepository`.
+
+### `BeforeStepLockingItemReaderHelper`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/service/BeforeStepLockingItemReaderHelper.java`
+
+```java
+public LinkedBlockingQueue<Long> filterRemainingData(StepExecution stepExecution) {
+    // 1. Read COBParameter from step execution context
+    // 2. Retrieve all non-closed loans in [minAccountId, maxAccountId] via retrieveIdService
+    // 3. Filter to only IDs that are locked with LOAN_COB_CHUNK_PROCESSING
+    // 4. Return intersection as LinkedBlockingQueue<Long>
+}
+```
+
+The intersection filter ensures the reader only processes loans that the `ApplyLoanLockTasklet` successfully locked in `beforeStep`. Any loan that was already locked by another owner or failed to acquire a lock is excluded.
+
+## Item Processor — `LoanItemProcessor`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanItemProcessor.java`
+**Abstract parent:** `AbstractLoanItemProcessor` (`fineract-provider/.../cob/loan/AbstractLoanItemProcessor.java`)
+**Root abstract:** `AbstractItemProcessor` (`fineract-cob/.../cob/processor/AbstractItemProcessor.java`)
+
+`@BeforeStep` reads the step execution context and business date. On `process(Loan loan)`:
+
+1. If the loan `isProgressiveSchedule()` and the model is stale, calls `progressiveLoanModelProcessingService.recalculateModelAndSave(loan.getId())`.
+2. Delegates to `AbstractItemProcessor.process()`, which iterates `cobBusinessStepService.getCOBBusinessSteps(...)` and calls `step.execute(loan)` for each configured step in order.
+3. After all steps, calls `setLastRun(loan)` which sets `loan.setLastClosedBusinessDate(businessDate)`.
+
+## Item Writer — `LoanItemWriter`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanItemWriter.java`
+**Abstract parent:** `AbstractLoanItemWriter` (`fineract-provider/.../cob/loan/AbstractLoanItemWriter.java`)
+
+Extends Spring Batch `RepositoryItemWriter<Loan>` (saves via `LoanRepository`). After saving:
+```java
+loanLockingService.deleteByLoanIdInAndLockOwner(loanIds, LockOwner.LOAN_COB_CHUNK_PROCESSING);
+```
+This atomically removes the lock record upon successful write, so each processed loan exits the pipeline unlocked.
+
+## Chunk Item Listener — `ChunkProcessingLoanItemListener`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/listener/ChunkProcessingLoanItemListener.java`
+
+Extends `AbstractLoanItemListener<Loan>` (`fineract-cob/.../cob/listener/AbstractLoanItemListener.java`). On item processing error, records the error stacktrace in the `m_loan_account_locks` record via `loanLockingService.updateLockError(loanId, LockOwner.LOAN_COB_CHUNK_PROCESSING, error, stacktrace)`. The lock stays in place so the loan can be identified as failed during `StayedLockedLoansTasklet`.
+
+## Job Execution Listeners
+
+### `COBExecutionListenerRunner`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/listener/COBExecutionListenerRunner.java`
+
+Implements Spring Batch `JobExecutionListener`. On construction, collects all `FineractCOBBeforeJobListener` and `FineractCOBAfterJobListener` beans whose `getJobName()` matches the current job name. This allows modules to register before/after hooks without modifying the core configuration.
+
+### `FineractCOBBeforeJobListener`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/listener/FineractCOBBeforeJobListener.java`
+
+```java
+public interface FineractCOBBeforeJobListener {
+    void beforeJob(JobExecution jobExecution);
+    String getJobName();
+}
+```
+
+### `FineractCOBAfterJobListener`
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/listener/FineractCOBAfterJobListener.java`
+
+```java
+public interface FineractCOBAfterJobListener {
+    void afterJob(JobExecution jobExecution);
+    String getJobName();
+}
+```
+
+## Custom Job Parameter Resolution — `CustomJobParameterResolver`
+
+**File:** `fineract-cob/src/main/java/org/apache/fineract/cob/common/CustomJobParameterResolver.java`
+
+The COB job accepts a single Spring Batch `JobParameter` named `SpringBatchJobConstants.CUSTOM_JOB_PARAMETER_ID_KEY`. This ID points to a row in the `CustomJobParameter` table whose `parameter_json` column contains a JSON array of `JobParameterDTO` objects.
+
+`CustomJobParameterResolver.resolveToJobExecutionContext()` deserializes the JSON using Gson and copies each parameter name/value pair into the Spring Batch job execution context. Required parameter names missing from the JSON throw `CustomJobParameterNotFoundException` (`fineract-cob/.../cob/exceptions/CustomJobParameterNotFoundException.java`). Optional parameters that are missing produce only a warning log.
+
+## Inline COB Mode
+
+**Config file:** `fineract-provider/src/main/java/org/apache/fineract/cob/loan/LoanInlineCOBConfig.java`
+**Conditional:** `LoanCOBEnabledCondition` (`fineract-provider/.../cob/conditions/LoanCOBEnabledCondition.java`)
+
+The inline job `INLINE_LOAN_COB` uses a simplified single-step pipeline without remote partitioning:
+
+```
+inlineLoanCOBJob
+  ├── inlineLoanCOBBuildExecutionContextStep  (InlineLoanCOBBuildExecutionContextTasklet)
+  └── inlineLoanCOBStep                       (reader=InlineCOBLoanItemReader, processor=InlineCOBLoanItemProcessor, writer=InlineCOBLoanItemWriter)
+```
+
+`InlineCOBLoanItemReader` (`fineract-provider/.../cob/loan/InlineCOBLoanItemReader.java`) reads its loan ID list directly from the job execution context key `LoanCOBConstant.COB_PARAMETER` (set to a `List<Long>` by the calling code) rather than querying the database.
+
+The inline item listener is `InlineCOBLoanItemListener` (`fineract-provider/.../cob/listener/InlineCOBLoanItemListener.java`) which uses `LockOwner.LOAN_INLINE_COB_PROCESSING` for error recording.
+
+## Async COB Executor
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/cob/service/AsyncCOBExecutorService.java`
+
+```java
+public interface AsyncCOBExecutorService {
+    void executeLoanCOBCatchUpAsync(FineractContext context);
+}
+```
+
+The implementation propagates the Fineract multi-tenant context (`FineractContext`) into the new thread so the async catch-up loop has the correct tenant context.
+
+## Sequence Diagram — Full COB Job
+
+```mermaid
+sequenceDiagram
+    participant S as Scheduler
+    participant M as Manager Node
+    participant R as RemotePartitioningManager
+    participant W as Worker Node(s)
+    participant DB as Database
+
+    S->>M: trigger loanCOBJob
+    M->>M: resolveCustomJobParametersStep<br/>(load job params from CustomJobParameter table)
+    M->>M: loanCOBPartitioner.partition()<br/>(query DB for COBPartitions)
+    M->>R: dispatch partition_1..N via DirectChannel
+
+    loop for each partition
+        R->>W: ExecutionContext{COBParameter, businessSteps, ...}
+        W->>W: CobWorkerStepListener.beforeStep()
+        W->>W: InitialisationTasklet (set COB_DATE, BUSINESS_DATE, ActionContext.COB)
+        W->>DB: ApplyLoanLockTasklet INSERT m_loan_account_locks (LOAN_COB_CHUNK_PROCESSING)
+        W->>DB: LoanItemReader.beforeStep() → BeforeStepLockingItemReaderHelper filter
+        loop for each Loan in partition
+            W->>DB: load Loan entity
+            W->>W: LoanItemProcessor → run each COBBusinessStep
+            W->>DB: LoanItemWriter.write() → save Loan, DELETE lock
+        end
+        W->>W: CobWorkerStepListener.afterStep() → ResetContextTasklet
+        W->>R: partition complete signal
+    end
+
+    R->>M: all partitions complete
+    M->>M: stayedLockedStep → find loans still locked, fire event
+    M->>DB: unlockProcessedLoansStep → DELETE orphaned locks
+    M-->>S: Job COMPLETED
+```
+
+## Configuration Properties Summary
+
+All COB-specific batch properties are read via `PropertyService` using the job name `LoanCOBConstant.JOB_NAME = "LOAN_COB"`:
+
+| Property key (via PropertyService) | Used by |
+|------------------------------------|---------|
+| `getPartitionSize("LOAN_COB")` | `LoanCOBPartitioner` |
+| `getChunkSize("LOAN_COB")` | `LoanCOBWorkerConfiguration` |
+| `getRetryLimit("LOAN_COB")` | `LoanCOBWorkerConfiguration` |
+| `getPollInterval("LOAN_COB")` | Manager step polling interval |
+| `getThreadPoolCorePoolSize("LOAN_COB")` | `cobTaskExecutor()` |
+| `getThreadPoolMaxPoolSize("LOAN_COB")` | `cobTaskExecutor()` (>1 enables thread pool) |
+| `getThreadPoolQueueCapacity("LOAN_COB")` | `cobTaskExecutor()` |
+
+## Gotchas and Invariants
+
+- **`CobWorkerStepListener` vs. `FlowStep`** — Setup/teardown intentionally avoids `FlowStep` to prevent write-lock contention on `BATCH_JOB_EXECUTION_CONTEXT` during remote partitioning. The tasklets are run inline within `beforeStep`/`afterStep`.
+- **`RepositoryItemWriter` must have its repository set** — `LoanItemWriter` is constructed via `new LoanItemWriter(loanLockingService)` and then `repositoryItemWriter.setRepository(loanRepository)` is called explicitly in the configuration bean.
+- **Skip logic includes locks** — An exception during `LoanItemProcessor` causes the item to be skipped (up to `chunkSize + 1`). The `ChunkProcessingLoanItemListener` records the error in the lock row but the lock is NOT removed; the loan stays locked as "errored".
+- **Sentinel partition** — When no loans are due for COB, the partitioner creates `COBPartition(0L, 0L, 1L, 0L)`. The reader's `BeforeStepLockingItemReaderHelper` handles the `minId=0, maxId=0` case by returning an empty queue.
+- **Inline COB lock owner differs** — Inline COB uses `LOAN_INLINE_COB_PROCESSING`, not `LOAN_COB_CHUNK_PROCESSING`. The `BeforeStepLockingItemReaderHelper` explicitly filters for `LOAN_COB_CHUNK_PROCESSING` and would not process inline-locked loans in the main batch.

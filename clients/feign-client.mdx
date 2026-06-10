@@ -1,0 +1,628 @@
+---
+title: "fineract-client-feign: OpenFeign Java SDK Guide"
+sidebarTitle: Feign Client
+description: "Deep reference for fineract-client-feign: FineractFeignClient facade, FineractFeignClientConfig, connection pooling, interceptors, error decoding, and multipart encoding."
+---
+
+The `fineract-client-feign` module provides an OpenFeign-based alternative to the OkHttp/Retrofit client found in `fineract-client`. It targets scenarios requiring fine-grained HTTP connection-pool control (via Apache HttpClient 5), native Feign conventions, or the `InternalWorkingCapitalLoansApi` internal-testing endpoints absent from the OkHttp module. The module contains 17 hand-crafted Java source files plus a large set of OpenAPI-generated Feign service interfaces.
+
+## Module Layout
+
+```
+fineract-client-feign/src/main/java/org/apache/fineract/client/
+├── adapter/
+│   └── ExternalIdAdapter.java           # Jackson ExternalId module
+├── feign/
+│   ├── FineractFeignClient.java          # entry-point facade
+│   ├── FineractFeignClientConfig.java    # configuration + HTTP client factory
+│   ├── BasicAuthRequestInterceptor.java  # Base64 Basic Auth interceptor
+│   ├── TenantIdRequestInterceptor.java   # X-Fineract-Platform-TenantId injection
+│   ├── FineractErrorDecoder.java         # error body → FeignException mapping
+│   ├── FineractMultipartEncoder.java     # multipart/form-data encoder
+│   ├── FeignException.java               # structured exception type
+│   ├── ObjectMapperFactory.java          # shared Jackson ObjectMapper
+│   ├── services/
+│   │   ├── DocumentsApiFixed.java        # multipart-fixed document API
+│   │   ├── ImagesApi.java                # hand-written images API (data-URL)
+│   │   ├── InternalWorkingCapitalLoansApi.java  # internal test endpoints
+│   │   └── RunReportsApi.java            # run-reports with @QueryMap
+│   ├── support/
+│   │   └── ApiResponseDecoder.java       # ApiResponse<T> wrapping decoder
+│   └── util/
+│       ├── FeignCalls.java               # call-execution helpers
+│       └── CallFailedRuntimeException.java
+└── util/
+    └── FeignParts.java                   # file/media-type helpers
+```
+
+---
+
+## `FineractFeignClient` — the Entry-Point Facade
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/FineractFeignClient.java`
+**Package:** `org.apache.fineract.client.feign`
+
+`FineractFeignClient` is a `final` class with a private constructor. Each service is obtained by calling `create(Class<T> apiType)` which delegates to `FineractFeignClientConfig.createClient(apiType)`. Unlike the OkHttp `FineractClient` which eagerly creates all services in its constructor, `FineractFeignClient` creates service proxies lazily on each method call.
+
+### Architecture
+
+```
+FineractFeignClient
+  └── FineractFeignClientConfig  (built once, HTTP client cached lazily with DCL)
+        ├── Feign.builder()
+        │     ├── Client: ApacheHttp5Client OR feign.okhttp.OkHttpClient
+        │     ├── Encoder: FineractMultipartEncoder(JacksonEncoder)
+        │     ├── Decoder: ApiResponseDecoder(JacksonDecoder)
+        │     ├── ErrorDecoder: FineractErrorDecoder
+        │     ├── RequestInterceptor: BasicAuthRequestInterceptor
+        │     ├── RequestInterceptor: TenantIdRequestInterceptor
+        │     └── Logger: Slf4jLogger
+        └── ObjectMapperFactory.getShared()  (singleton Jackson ObjectMapper)
+```
+
+### Builder
+
+Obtain via `FineractFeignClient.builder()`. All builder methods delegate to an internal `FineractFeignClientConfig.Builder`:
+
+| Builder Method | Signature | Delegates to Config Builder |
+|---|---|---|
+| `baseUrl` | `Builder baseUrl(String)` | `configBuilder.baseUrl(...)` |
+| `credentials` | `Builder credentials(String username, String password)` | `configBuilder.credentials(...)` |
+| `connectTimeout` | `Builder connectTimeout(int, TimeUnit)` | `configBuilder.connectTimeout(...)` |
+| `readTimeout` | `Builder readTimeout(int, TimeUnit)` | `configBuilder.readTimeout(...)` |
+| `debug` | `Builder debug(boolean)` | `configBuilder.debugEnabled(...)` |
+| `disableSslVerification` | `Builder disableSslVerification(boolean)` | `configBuilder.disableSslVerification(...)` |
+| `tenantId` | `Builder tenantId(String)` | `configBuilder.tenantId(...)` |
+| `connectionTimeToLive` | `Builder connectionTimeToLive(long, TimeUnit)` | `configBuilder.connectionTimeToLive(...)` |
+| `idleConnectionEvictionTime` | `Builder idleConnectionEvictionTime(long, TimeUnit)` | `configBuilder.idleConnectionEvictionTime(...)` |
+| `maxConnections` | `Builder maxConnections(int)` | `configBuilder.maxConnTotal(...)` |
+| `maxConnectionsPerRoute` | `Builder maxConnectionsPerRoute(int)` | `configBuilder.maxConnPerRoute(...)` |
+| `httpClientType` | `Builder httpClientType(FineractFeignClientConfig.HttpClientType)` | `configBuilder.httpClientType(...)` |
+| `build` | `FineractFeignClient build()` | calls `new FineractFeignClient(this)` |
+
+### Service Accessor Methods
+
+`FineractFeignClient` exposes named accessor methods for every generated service interface, plus the three hand-crafted services. Selected key methods:
+
+```java
+// Generated APIs (each returns a new Feign proxy on every call)
+AccountNumberFormatApi    accountNumberFormat()
+AccountTransfersApi       accountTransfers()
+AccountingClosureApi      accountingClosure()
+AccountingRulesApi        accountingRules()
+AdhocQueryApiApi          adhocQuery()
+AuthenticationHttpBasicApi authenticationHttpBasic()
+BatchApiApi               batch()
+BulkImportApi             bulkImport()        // NOT in OkHttp client
+BulkLoansApi              bulkLoans()         // NOT in OkHttp client
+CalendarApi               calendar()          // NOT in OkHttp client
+ClientCollateralManagementApi clientCollateralManagement()
+ClientFamilyMemberApi     clientFamilyMember()
+CollateralManagementApi   collateralManagement()
+CollectionSheetApi        collectionSheet()
+DepositAccountOnHoldFundTransactionsApi depositAccountOnHoldFundTransactions()
+FineractEntityApi         fineractEntity()
+FundsApi                  funds()
+GroupsLevelApi            groupsLevel()
+GuarantorsApi             guarantors()
+InstanceModeApi           instanceMode()
+InterOperationApi         interOperation()
+LikelihoodApi             likelihood()
+LoanCollateralManagementApi loanCollateralManagement()
+LoanOriginatorsApi        loanOriginators()
+MeetingsApi               meetings()
+PovertyLineApi            povertyLine()
+ProductMixApi             productMix()
+RateApi                   rate()
+RepaymentWithPostDatedChecksApi repaymentWithPostDatedChecks()
+SmsApi                    sms()
+SurveyApi                 survey()
+TwoFactorApi              twoFactor()
+WorkingCapitalBreachApi   workingCapitalBreaches()
+WorkingCapitalLoanAccountLockApi workingCapitalLoanAccountLock()
+WorkingCapitalLoanBreachScheduleApi workingCapitalLoanBreachSchedule()
+WorkingCapitalLoanChargesApi workingCapitalLoanCharges()
+WorkingCapitalLoanCobCatchUpApi workingCapitalLoanCobCatchUpApi()
+WorkingCapitalLoanDelinquencyActionsApi workingCapitalLoanDelinquencyActions()
+WorkingCapitalLoanDelinquencyRangeScheduleApi workingCapitalLoanDelinquencyRangeSchedule()
+WorkingCapitalLoanInternalCobApiApi workingCapitalLoanInternalCobApi()
+WorkingCapitalLoanProductsApi workingCapitalLoanProducts()
+WorkingCapitalLoanTransactionsApi workingCapitalLoanTransactions()
+WorkingCapitalLoansApi    workingCapitalLoans()
+WorkingCapitalNearBreachApi workingCapitalNearBreaches()
+
+// Hand-crafted APIs
+DocumentsApiFixed         documentsFixed()
+ImagesApi                 images()            // feign.services.ImagesApi, not client.services
+InternalWorkingCapitalLoansApi internalWorkingCapitalLoans()
+
+// Generic back-door
+<T> T create(Class<T> apiType)
+```
+
+---
+
+## `FineractFeignClientConfig` — Configuration and HTTP Client Factory
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/FineractFeignClientConfig.java`
+**Package:** `org.apache.fineract.client.feign`
+
+A `final` class. Immutable after construction (builder validates required fields). The HTTP client is built lazily using double-checked locking (DCL) on `volatile Client cachedHttpClient`.
+
+### `HttpClientType` Enum
+
+```java
+public enum HttpClientType {
+    APACHE,   // uses Apache HttpClient 5 via feign.hc5.ApacheHttp5Client
+    OKHTTP    // uses OkHttp3 via feign.okhttp.OkHttpClient
+}
+```
+
+Default is `HttpClientType.APACHE`.
+
+### `FineractFeignClientConfig.Builder` — Fields and Defaults
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `baseUrl` | `String` | *(required)* | Base URL for all API calls |
+| `username` | `String` | *(required)* | Basic Auth username |
+| `password` | `String` | *(required, empty allowed)* | Basic Auth password |
+| `tenantId` | `String` | `"default"` | Fineract tenant identifier |
+| `connectTimeout` | `int` (ms) | `30000` | Connection establishment timeout |
+| `readTimeout` | `int` (ms) | `60000` | Socket read timeout |
+| `debugEnabled` | `boolean` | `false` | Feign logger level: `FULL` if true, `BASIC` if false |
+| `connectionTimeToLive` | `long` | `-1` | TTL for pooled connections; `-1` means no TTL |
+| `connectionTimeToLiveUnit` | `TimeUnit` | `MILLISECONDS` | Unit for `connectionTimeToLive` |
+| `disableSslVerification` | `boolean` | `false` | Trust-all SSL (dev only) |
+| `maxConnTotal` | `int` | `200` | Max total connections in the pool |
+| `maxConnPerRoute` | `int` | `20` | Max connections per route |
+| `idleConnectionEvictionTime` | `long` | `30` | Idle connection eviction threshold |
+| `idleConnectionEvictionTimeUnit` | `TimeUnit` | `SECONDS` | Unit for `idleConnectionEvictionTime` |
+| `clientType` | `HttpClientType` | `APACHE` | Which HTTP client implementation to use |
+
+`build()` throws `IllegalStateException` if `baseUrl` is null/blank, if `username` is null/blank, or if `password` is null.
+
+### `createClient(Class<T> apiType)` — Feign Assembly
+
+Every call to `create(Class<T>)` on `FineractFeignClientConfig` assembles a new Feign proxy via:
+
+```java
+Feign.builder()
+    .client(getOrCreateHttpClient())           // cached, thread-safe
+    .encoder(new FineractMultipartEncoder(new JacksonEncoder(ObjectMapperFactory.getShared())))
+    .decoder(new ApiResponseDecoder(new JacksonDecoder(ObjectMapperFactory.getShared())))
+    .errorDecoder(new FineractErrorDecoder())
+    .options(new Request.Options(connectTimeout, MILLISECONDS, readTimeout, MILLISECONDS, true))
+    .retryer(Retryer.NEVER_RETRY)
+    .requestInterceptor(new BasicAuthRequestInterceptor(username, password))
+    .requestInterceptor(new TenantIdRequestInterceptor(tenantId))
+    .logger(new Slf4jLogger(apiType))
+    .logLevel(debugEnabled ? FULL : BASIC)
+    .target(apiType, baseUrl)
+```
+
+---
+
+## Apache HttpClient 5 Connection Pooling
+
+When `clientType == APACHE`, `FineractFeignClientConfig.createApacheHttpClient()` builds a `CloseableHttpClient` using `PoolingHttpClientConnectionManagerBuilder`:
+
+```java
+PoolingHttpClientConnectionManagerBuilder.create()
+    .setMaxConnTotal(maxConnTotal)         // default 200
+    .setMaxConnPerRoute(maxConnPerRoute)   // default 20
+    // if connectionTimeToLive > 0:
+    .setConnectionTimeToLive(TimeValue.of(connectionTimeToLive, connectionTimeToLiveUnit))
+    // if disableSslVerification:
+    .setSSLSocketFactory(sslSocketFactory)
+    .build()
+
+HttpClients.custom()
+    .setConnectionManager(connectionManager)
+    .setDefaultRequestConfig(RequestConfig.custom()
+        .setConnectTimeout(Timeout.ofMilliseconds(connectTimeout))
+        .setResponseTimeout(Timeout.ofMilliseconds(readTimeout))
+        .build())
+    .evictIdleConnections(TimeValue.of(idleConnectionEvictionTime, idleConnectionEvictionTimeUnit))
+    .evictExpiredConnections()
+    .build()
+```
+
+The result is wrapped in `feign.hc5.ApacheHttp5Client`. Key imports: `org.apache.hc.client5.http.impl.classic.CloseableHttpClient`, `org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager`, `org.apache.hc.core5.util.TimeValue`, `org.apache.hc.core5.util.Timeout`.
+
+### OkHttp Client Path
+
+When `clientType == OKHTTP`, `createOkHttpClient()` builds a `feign.okhttp.OkHttpClient` wrapper around an `okhttp3.OkHttpClient` with:
+
+```java
+new okhttp3.OkHttpClient.Builder()
+    .connectTimeout(connectTimeout, MILLISECONDS)
+    .readTimeout(readTimeout, MILLISECONDS)
+    .connectionPool(new okhttp3.ConnectionPool(
+        maxConnTotal,
+        connectionTimeToLive > 0 ? connectionTimeToLive : 5,
+        connectionTimeToLive > 0 ? connectionTimeToLiveUnit : MINUTES))
+```
+
+---
+
+## `BasicAuthRequestInterceptor`
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/BasicAuthRequestInterceptor.java`
+**Package:** `org.apache.fineract.client.feign`
+
+Implements `feign.RequestInterceptor`. Constructor accepts `username` and `password`, encodes `username:password` as Base64 with `StandardCharsets.UTF_8`, and stores the resulting credentials string.
+
+`apply(RequestTemplate)` injects `Authorization: Basic <credentials>` only if the `Authorization` header is not already present — allowing callers to override authentication per-request.
+
+```java
+private static final String AUTHORIZATION_HEADER = "Authorization";
+private static final String BASIC_AUTH_PREFIX = "Basic ";
+```
+
+Constructor throws `IllegalArgumentException` if either `username` or `password` is `null`.
+
+---
+
+## `TenantIdRequestInterceptor`
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/TenantIdRequestInterceptor.java`
+**Package:** `org.apache.fineract.client.feign`
+
+Implements `feign.RequestInterceptor`. Injects three headers on every request:
+
+| Header | Value |
+|---|---|
+| `Fineract-Platform-TenantId` | value of `tenantId` field (default: `"default"`) |
+| `Content-Type` | `application/json` (only if not already present) |
+| `Accept` | `application/json` (only if not already present) |
+
+The header name is `Fineract-Platform-TenantId` (capitalized, with hyphens). This differs from the OkHttp client's `ApiKeyAuth` which uses the all-lowercase `fineract-platform-tenantid`.
+
+---
+
+## `FineractErrorDecoder` — Error Body Decoding
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/FineractErrorDecoder.java`
+**Package:** `org.apache.fineract.client.feign`
+
+Implements `feign.codec.ErrorDecoder`. Uses `ObjectMapperFactory.getShared()` (Jackson `ObjectMapper`) to parse error response bodies.
+
+### Decoding logic
+
+1. Reads the full response body as `byte[]` via `response.body().asInputStream().readAllBytes()`.
+2. Parses as JSON using `objectMapper.readTree(bodyData)`.
+3. Extracts fields: `developerMessage`, `userMessage`, `userMessageGlobalisationCode` (single string fields).
+4. Extracts `errors` array: for each element reads `parameterName`, `defaultUserMessage`, `developerMessage` and assembles a `"Validation errors: [param] message; ..."` string.
+5. If any Fineract-specific field is found, throws `FeignException` (the module-local class, not OpenFeign's built-in).
+6. Falls back to `new ErrorDecoder.Default().decode(methodKey, response)` on `IOException` or if no Fineract fields are present.
+
+---
+
+## `FeignException` — Structured HTTP Exception
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/FeignException.java`
+**Package:** `org.apache.fineract.client.feign`
+
+Extends `RuntimeException`. **This is the module's own exception class, not `feign.FeignException`.**
+
+### Fields and accessors
+
+| Field | Type | Accessor |
+|---|---|---|
+| `status` | `int` | `status()` |
+| `request` | `feign.Request` | `request()` |
+| `responseBody` | `byte[]` | `responseBody()`, `responseBodyAsString()` |
+| `developerMessage` | `String` | `getDeveloperMessage()` (Lombok `@Getter`) |
+| `userMessage` | `String` | `getUserMessage()` (Lombok `@Getter`) |
+| `userMessageGlobalisationCode` | `String` | `getUserMessageGlobalisationCode()` (Lombok `@Getter`) |
+
+`getMessage()` builds: `"status <code>: <userMessage> (<developerMessage>)"`. If both structured fields are null, falls back to `super.getMessage()`.
+
+---
+
+## `FineractMultipartEncoder` — Custom Multipart Encoder
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/FineractMultipartEncoder.java`
+**Package:** `org.apache.fineract.client.feign`
+
+Implements `feign.codec.Encoder`. Delegates to a `JacksonEncoder` for non-multipart cases.
+
+### Routing logic in `encode(Object, Type, RequestTemplate)`
+
+1. If `object instanceof MultipartData` → `encodeMultipart((MultipartData) object, template)`
+2. If `object instanceof File` → reads bytes, detects content type via `Files.probeContentType`, wraps in `MultipartData`, calls `encodeMultipart`
+3. If `object instanceof String` with `Content-Type` header starting with `text/html`, `text/plain`, or `application/json` → writes bytes directly to `template.body()`
+4. Otherwise → delegates to the wrapped `JacksonEncoder`
+
+`encodeMultipart` uses `org.apache.hc.client5.http.entity.mime.MultipartEntityBuilder` (Apache HttpClient 5) in `HttpMultipartMode.STRICT`. It calls `builder.addBinaryBody(name, fileData, ct, fileName)` for file parts and `builder.addTextBody(name, value, TEXT_PLAIN)` for text parts. It then serializes the entity to `ByteArrayOutputStream`, sets the body on the template, and reconstructs the `Content-Type` header extracting only the `boundary=...` parameter.
+
+### `MultipartData` Inner Class
+
+```java
+public static class MultipartData {
+    // Mutable builder-style:
+    public MultipartData addFile(String name, String fileName, byte[] data, String contentType)
+    public MultipartData addText(String name, String value)
+    public List<Part> getParts()
+
+    public static class Part {
+        // File constructor: Part(name, fileName, fileData, contentType)
+        // Text constructor: Part(name, textValue)
+        public String getName()
+        public String getFileName()
+        public byte[] getFileData()
+        public String getContentType()
+        public String getTextValue()
+    }
+}
+```
+
+---
+
+## `ApiResponseDecoder` — `ApiResponse<T>` Wrapping
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/support/ApiResponseDecoder.java`
+**Package:** `org.apache.fineract.client.feign.support`
+
+Implements `feign.codec.Decoder`. Wraps a delegate `JacksonDecoder`.
+
+If the declared Feign method return type is `ApiResponse<T>` (detected via `ParameterizedType` reflection), it:
+
+1. Extracts inner type `T` from the generic parameter.
+2. Decodes the response body as `T` using the delegate decoder.
+3. Returns `new ApiResponse<>(response.status(), response.headers(), body)`.
+
+For all other return types, delegates directly to the wrapped decoder. This enables `*WithHttpInfo` style methods that expose the HTTP status code and headers alongside the body.
+
+---
+
+## Hand-Crafted Service Interfaces
+
+### `DocumentsApiFixed`
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/services/DocumentsApiFixed.java`
+**Package:** `org.apache.fineract.client.feign.services`
+
+Fixes FINERACT-1227. Uses Feign annotations (`@RequestLine`, `@Param`) instead of Retrofit. The `createDocument` and `updateDocument` methods accept `FineractMultipartEncoder.MultipartData` directly instead of `MultipartBody.Part`.
+
+| Method | `@RequestLine` | Returns |
+|---|---|---|
+| `createDocument(entityType, entityId, multipartData)` | `POST /v1/{entityType}/{entityId}/documents` | `DocumentCreateResponse` |
+| `deleteDocument(entityType, entityId, documentId)` | `DELETE /v1/{entityType}/{entityId}/documents/{documentId}` | `DocumentDeleteResponse` |
+| `downloadFile(entityType, entityId, documentId)` | `GET /v1/{entityType}/{entityId}/documents/{documentId}/attachment` | `feign.Response` |
+| `getDocument(entityType, entityId, documentId)` | `GET /v1/{entityType}/{entityId}/documents/{documentId}` | `DocumentData` |
+| `retrieveAllDocuments(entityType, entityId)` | `GET /v1/{entityType}/{entityId}/documents` | `List<DocumentData>` |
+| `updateDocument(entityType, entityId, documentId, multipartData)` | `PUT /v1/{entityType}/{entityId}/documents/{documentId}` | `DocumentUpdateResponse` |
+
+`downloadFile` is annotated `@feign.Headers("Accept: */*")`.
+
+Accessed via `FineractFeignClient.documentsFixed()`.
+
+### `ImagesApi` (Feign)
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/services/ImagesApi.java`
+**Package:** `org.apache.fineract.client.feign.services`
+
+The Feign `ImagesApi` differs significantly from the Retrofit `ImagesApi`. Instead of multipart, it uses the Fineract server's data-URL format: images are sent as Base64-encoded Data URI strings with `Content-Type: text/html`.
+
+| Method | `@RequestLine` | Returns |
+|---|---|---|
+| `create(entityType, entityId, dataUrl)` | `POST /v1/{entityType}/{entityId}/images` | `feign.Response` |
+| `get(entityType, entityId, queryParams)` | `GET /v1/{entityType}/{entityId}/images` | `feign.Response` |
+| `update(entityType, entityId, dataUrl)` | `PUT /v1/{entityType}/{entityId}/images` | `feign.Response` |
+| `delete(entityType, entityId)` | `DELETE /v1/{entityType}/{entityId}/images` | `feign.Response` |
+
+`create` and `update` are annotated `@Headers("Content-Type: text/html")`. The static helper `ImagesApi.prepareFileUpload(File)` reads the file, detects the content type, and returns a `"data:<contentType>;base64,<base64Data>"` string.
+
+Accessed via `FineractFeignClient.images()`.
+
+### `RunReportsApi` (Feign)
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/services/RunReportsApi.java`
+**Package:** `org.apache.fineract.client.feign.services`
+
+Uses `@feign.QueryMap Map<String, String> parameters` for dynamic report parameters.
+
+| Method | `@RequestLine` | Returns |
+|---|---|---|
+| `runReportGetData(reportName, parameters)` | `GET /v1/runreports/{reportName}` | `RunReportsResponse` |
+| `runReportGetFile(reportName, parameters)` | `GET /v1/runreports/{reportName}` | `feign.Response` |
+
+Accessed via `FineractFeignClient.runReports()`.
+
+### `InternalWorkingCapitalLoansApi`
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/services/InternalWorkingCapitalLoansApi.java`
+**Package:** `org.apache.fineract.client.feign.services`
+
+**This interface has no equivalent in the OkHttp client.** It exposes internal endpoints only available when the Fineract server runs with the `TEST` Spring profile active.
+
+```java
+@RequestLine("POST v1/internal/working-capital-loans/{loanId}/activate?disbursementDate={disbursementDate}")
+@Headers("Content-Type: application/json")
+void activateLoan(@Param("loanId") Long loanId, @Param("disbursementDate") String disbursementDate);
+
+@RequestLine("POST v1/internal/working-capital-loans/{loanId}/generate-next-delinquency-period?businessDate={businessDate}")
+@Headers("Content-Type: application/json")
+void generateNextDelinquencyPeriod(@Param("loanId") Long loanId, @Param("businessDate") String businessDate);
+```
+
+Accessed via `FineractFeignClient.internalWorkingCapitalLoans()`.
+
+---
+
+## `FeignCalls` — Call Execution Utility
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/util/FeignCalls.java`
+**Package:** `org.apache.fineract.client.feign.util`
+
+Static utility class analogous to `org.apache.fineract.client.util.Calls`. Accepts `Supplier<T>` or `Runnable` lambdas (unlike `Calls` which takes `Call<T>` objects), because Feign methods return results directly rather than `Call<T>`.
+
+```java
+// Execute a call, throw CallFailedRuntimeException on FeignException
+public static <T> T ok(Supplier<T> feignCall) throws CallFailedRuntimeException
+
+// Execute a void call, throw CallFailedRuntimeException on FeignException
+public static void executeVoid(Runnable feignCall) throws CallFailedRuntimeException
+
+// Execute a call, propagate FeignException directly (caller handles it)
+public static <T> T execute(Supplier<T> feignCall) throws FeignException
+
+// Assert that a call fails; return the exception for further assertions (negative testing)
+public static CallFailedRuntimeException fail(Supplier<?> feignCall)
+
+// Assert that a void call fails; return the exception (negative testing)
+public static CallFailedRuntimeException failVoid(Runnable feignCall)
+```
+
+`fail()` and `failVoid()` throw `AssertionError` if the call succeeds.
+
+## `CallFailedRuntimeException` (Feign)
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/util/CallFailedRuntimeException.java`
+**Package:** `org.apache.fineract.client.feign.util`
+
+Extends `RuntimeException`. Annotated `@Slf4j @Getter` (Lombok). Wraps a `FeignException`.
+
+### Fields (all `@Getter`)
+
+| Field | Type | Source |
+|---|---|---|
+| `status` | `int` | `cause.status()` |
+| `developerMessage` | `String` | `cause.getDeveloperMessage()` or `cause.getMessage()` if null |
+| `userMessageGlobalisationCode` | `String` | `cause.getUserMessageGlobalisationCode()` |
+
+The exception message is: `"HTTP failed: status=<n>, request=<url>, errorBody=<body>"`.
+
+---
+
+## `FeignParts` — File/Media-Type Helpers
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/util/FeignParts.java`
+**Package:** `org.apache.fineract.client.util`
+
+Analogue to `org.apache.fineract.client.util.Parts` from the OkHttp module.
+
+```java
+// Returns MIME type string from file extension; "application/octet-stream" for unknown
+public static String mediaType(String fileName)
+
+// Extracts filename from Feign Response's Content-Disposition header
+public static Optional<String> fileName(feign.Response response)
+
+// Probes content type using Files.probeContentType, falls back to mediaType()
+public static String probeContentType(File file) throws IOException
+```
+
+The recognized extensions are identical to `Parts.mediaType()`: `jpg`/`jpeg`, `png`, `tif`/`tiff`, `gif`, `pdf`, `docx`, `doc`, `xlsx`, `xls`, `odt`, `ods`, `txt`. Unlike `Parts`, `FeignParts.mediaType()` returns `"application/octet-stream"` instead of `null` for unrecognized extensions.
+
+---
+
+## `ObjectMapperFactory` and `ExternalIdAdapter`
+
+### `ObjectMapperFactory`
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/feign/ObjectMapperFactory.java`
+**Package:** `org.apache.fineract.client.feign`
+
+Provides a shared, pre-configured `com.fasterxml.jackson.databind.ObjectMapper` singleton via `ObjectMapperFactory.getShared()`. Created once in a `static final` field.
+
+Configuration:
+
+```java
+mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+mapper.configure(DeserializationFeature.READ_UNKNOWN_ENUM_VALUES_AS_NULL, true);
+mapper.configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
+mapper.registerModule(new JavaTimeModule());
+mapper.registerModule(new JsonNullableModule());   // OpenAPI JsonNullable support
+mapper.registerModule(ExternalIdAdapter.createModule());
+mapper.disable(SerializationFeature.FAIL_ON_EMPTY_BEANS);
+```
+
+### `ExternalIdAdapter` (Feign module)
+
+**File:** `fineract-client-feign/src/main/java/org/apache/fineract/client/adapter/ExternalIdAdapter.java`
+**Package:** `org.apache.fineract.client.adapter`
+
+Jackson-based (not Gson). Contains static inner classes `Serializer extends JsonSerializer<ExternalId>` and `Deserializer extends JsonDeserializer<ExternalId>`. The factory method `ExternalIdAdapter.createModule()` returns a `SimpleModule("ExternalIdModule")` with both registered, ready to pass to `ObjectMapper.registerModule()`.
+
+---
+
+## OkHttp Client vs. Feign Client Comparison
+
+| Aspect | `fineract-client` (OkHttp) | `fineract-client-feign` (Feign) |
+|---|---|---|
+| **Entry class** | `org.apache.fineract.client.util.FineractClient` | `org.apache.fineract.client.feign.FineractFeignClient` |
+| **HTTP stack** | OkHttp3 only | Apache HttpClient 5 (default) or OkHttp3 |
+| **Code generation** | Retrofit2 | OpenFeign |
+| **Service proxy creation** | Eager (all services in constructor) | Lazy (created on each accessor call) |
+| **JSON library** | Gson (`JSON`, `GsonCustomConverterFactory`) | Jackson (`ObjectMapperFactory`, `JacksonEncoder/Decoder`) |
+| **Auth interceptor type** | `ApiKeyAuth` (OkHttp `Interceptor`) | `BasicAuthRequestInterceptor` (Feign `RequestInterceptor`) |
+| **Tenant header name** | `fineract-platform-tenantid` (lowercase) | `Fineract-Platform-TenantId` (title case) |
+| **Error handling** | `Calls.ok(Call<T>)` → `CallFailedRuntimeException` | `FeignCalls.ok(Supplier<T>)` → `CallFailedRuntimeException` |
+| **Exception class** | `org.apache.fineract.client.util.CallFailedRuntimeException` | `org.apache.fineract.client.feign.util.CallFailedRuntimeException` |
+| **Multipart encoding** | OkHttp `MultipartBody.Part` + `Parts.fromFile()` | `FineractMultipartEncoder.MultipartData` + Apache `MultipartEntityBuilder` |
+| **Image upload format** | Binary multipart | Base64 Data URL string |
+| **Connection pooling config** | Via `OkHttpClient.Builder` escape hatch | `maxConnTotal`, `maxConnPerRoute`, `connectionTimeToLive`, `idleConnectionEvictionTime` |
+| **`InternalWorkingCapitalLoansApi`** | ❌ Not present | ✅ `internalWorkingCapitalLoans()` |
+| **Hand-crafted services count** | 3 (`DocumentsApiFixed`, `ImagesApi`, `RunReportsApi`) | 4 (+ `InternalWorkingCapitalLoansApi`) |
+| **`ApiResponse<T>` support** | ❌ | ✅ via `ApiResponseDecoder` |
+| **Total hand-crafted source files** | 9 | 17 |
+
+---
+
+## Complete Usage Example
+
+```java
+import static org.apache.fineract.client.feign.util.FeignCalls.ok;
+import static org.apache.fineract.client.feign.util.FeignCalls.executeVoid;
+import org.apache.fineract.client.feign.FineractFeignClient;
+import org.apache.fineract.client.feign.FineractFeignClientConfig;
+import org.apache.fineract.client.feign.FineractMultipartEncoder.MultipartData;
+import org.apache.fineract.client.feign.services.InternalWorkingCapitalLoansApi;
+import java.util.concurrent.TimeUnit;
+
+// 1. Build the client (APACHE is default)
+FineractFeignClient client = FineractFeignClient.builder()
+    .baseUrl("https://localhost:8443/fineract-provider/api/v1")
+    .credentials("mifos", "password")
+    .tenantId("default")
+    .connectTimeout(30, TimeUnit.SECONDS)
+    .readTimeout(60, TimeUnit.SECONDS)
+    .maxConnections(100)
+    .maxConnectionsPerRoute(10)
+    .connectionTimeToLive(5, TimeUnit.MINUTES)
+    .idleConnectionEvictionTime(30, TimeUnit.SECONDS)
+    .disableSslVerification(true)   // dev only
+    .debug(false)
+    .httpClientType(FineractFeignClientConfig.HttpClientType.APACHE)
+    .build();
+
+// 2. Call a generated API
+var offices = ok(() -> client.offices().retrieveAllOffices(false, null));
+
+// 3. Upload a document using the hand-crafted DocumentsApiFixed
+byte[] pdfBytes = java.nio.file.Files.readAllBytes(java.nio.file.Path.of("/tmp/contract.pdf"));
+MultipartData multipart = new MultipartData()
+    .addFile("file", "contract.pdf", pdfBytes, "application/pdf")
+    .addText("name", "Contract")
+    .addText("description", "Signed client contract");
+var docResponse = ok(() -> client.documentsFixed().createDocument("clients", 1L, multipart));
+
+// 4. Use the InternalWorkingCapitalLoansApi (TEST profile only)
+InternalWorkingCapitalLoansApi internal = client.internalWorkingCapitalLoans();
+executeVoid(() -> internal.activateLoan(42L, "2024-01-15"));
+
+// 5. Run a report
+var reportResult = ok(() ->
+    client.runReports().runReportGetData("Client Listing", java.util.Map.of("R_officeId", "1"))
+);
+
+// 6. Assert a call fails (negative test)
+var ex = org.apache.fineract.client.feign.util.FeignCalls.fail(
+    () -> client.loans().retrieveLoan(999999L, false)
+);
+assert ex.getStatus() == 404;
+```

@@ -1,0 +1,438 @@
+---
+title: "Apache Fineract Authorization: Roles, Permissions, Context"
+sidebarTitle: "Authorization"
+description: "Complete reference for Fineract's role-permission model, PlatformSecurityContext, AppUser authority checks, permission code conventions, and method-level security wiring."
+---
+
+Fineract's authorization model is a flat role-permission system layered on top of Spring Security's authority infrastructure. Every API call that passes authentication is further gated by permission codes stored in the `m_permission` table and assigned to roles via `m_role_permission`. The `PlatformSecurityContext` interface (and its `SpringSecurityPlatformSecurityContext` implementation) is the canonical in-process API for checking who the current user is and what they may do.
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformSecurityContext.java` | Interface defining all authorization entry points for service-layer code |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformUserRightsContext.java` | Parent interface of `PlatformSecurityContext`; declares `isAuthenticated()` and `hasReadPermission()` etc. |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/SpringSecurityPlatformSecurityContext.java` | Sole `@Service` implementation of `PlatformSecurityContext`; reads from `SecurityContextHolder` |
+| `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/AppUser.java` | JPA entity (`m_appuser`); implements `UserDetails`; contains all permission-check helpers |
+| `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Role.java` | JPA entity (`m_role`); has a many-to-many to `Permission` via `m_role_permission` |
+| `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Permission.java` | JPA entity (`m_permission`); holds `code`, `grouping`, `entityName`, `actionName`, `canMakerChecker` |
+| `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/RolesApiResource.java` | REST resource for CRUD on roles (`/api/v1/roles`) |
+| `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/PermissionsApiResource.java` | REST resource for listing/updating permissions (`/api/v1/permissions`) |
+| `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/UsersApiResource.java` | REST resource for user management (`/api/v1/users`) |
+| `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/PasswordPreferencesApiResource.java` | REST resource for password policy configuration |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/ForcePasswordResetException.java` | Domain rule exception for password-reset policy violations |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/ResetPasswordException.java` | Thrown by `SpringSecurityPlatformSecurityContext.authenticatedUser()` when password has expired |
+| `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/NoAuthorizationException.java` | Thrown when office-hierarchy access check fails |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` | Declares `@EnableMethodSecurity` and URL-level authority rules |
+
+---
+
+## PlatformSecurityContext Interface
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/security/service/PlatformSecurityContext.java`
+
+Extends `PlatformUserRightsContext`. All service-layer code should inject this interface — never `SpringSecurityPlatformSecurityContext` directly.
+
+```java
+public interface PlatformSecurityContext extends PlatformUserRightsContext {
+    AppUser authenticatedUser();
+    AppUser getAuthenticatedUserIfPresent();
+    void validateAccessRights(String resourceOfficeHierarchy);
+    String officeHierarchy();
+    boolean doesPasswordHasToBeRenewed(AppUser currentUser);
+    AppUser authenticatedUser(CommandWrapper commandWrapper);
+}
+```
+
+| Method | Throws | Notes |
+|---|---|---|
+| `authenticatedUser()` | `UnAuthenticatedUserException`, `ResetPasswordException` | Standard entry point; throws on expired passwords |
+| `authenticatedUser(CommandWrapper)` | same + password-reset-exempt check | Used by command handlers that need context-aware password-reset bypass |
+| `getAuthenticatedUserIfPresent()` | `ResetPasswordException` (if password expired) | Returns `null` rather than throwing when no user is authenticated; used for batch jobs |
+| `validateAccessRights(String)` | `NoAuthorizationException` | Checks that `resourceOfficeHierarchy` starts with the user's own office hierarchy string |
+| `officeHierarchy()` | `UnAuthenticatedUserException` | Convenience wrapper over `authenticatedUser().getOffice().getHierarchy()` |
+| `doesPasswordHasToBeRenewed(AppUser)` | — | Returns `true` if `passwordResetRequired` flag is set OR if force-reset is enabled globally and the password is older than the configured period |
+
+---
+
+## SpringSecurityPlatformSecurityContext
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/SpringSecurityPlatformSecurityContext.java`
+
+**Bean:** `@Service` — single implementation of `PlatformSecurityContext`.
+
+The implementation reads the current principal from `SecurityContextHolder.getContext().getAuthentication().getPrincipal()` and casts it to `AppUser`. This works because both `TenantAwareBasicAuthenticationFilter` (basic auth) and `FineractJwtAuthenticationTokenConverter` (JWT/OIDC) set an `AppUser` instance as the principal.
+
+### Password Reset Logic
+
+```java
+// SpringSecurityPlatformSecurityContext.java
+@Override
+public boolean doesPasswordHasToBeRenewed(AppUser currentUser) {
+    if (currentUser.isPasswordResetRequired()) {
+        return true;
+    }
+    if (this.configurationDomainService.isPasswordForcedResetEnable()
+            && !currentUser.getPasswordNeverExpires()) {
+        Long passwordDurationDays = this.configurationDomainService.retrievePasswordLiveTime();
+        LocalDate passWordLastUpdateDate = currentUser.getLastTimePasswordUpdated();
+        LocalDate passwordExpirationDate = passWordLastUpdateDate.plusDays(passwordDurationDays);
+        if (DateUtils.isBeforeTenantDate(passwordExpirationDate)) {
+            return true;
+        }
+    }
+    return false;
+}
+```
+
+Commands that are *exempt* from the password-reset check are declared in:
+```java
+protected static final List<CommandWrapper> EXEMPT_FROM_PASSWORD_RESET_CHECK =
+    new ArrayList<>(List.of(new CommandWrapperBuilder().changeUserPassword(null).build()));
+```
+
+This exempts the "change own password" command — a user whose password has expired must still be able to change it.
+
+---
+
+## AppUser Domain Entity
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/AppUser.java`
+
+**Table:** `m_appuser`
+
+**Implements:** `UserDetails`, `PlatformUser` (from `fineract-core/.../security/domain/PlatformUser.java`)
+
+### Key Fields
+
+| Column | Java field | Type | Notes |
+|---|---|---|---|
+| `username` | `username` | `String` | Unique within tenant; natural key |
+| `password` | `password` | `String` | Stored with `{bcrypt}` or `{noop}` prefix |
+| `email` | `email` | `String` | Required |
+| `firstname` / `lastname` | `firstname`, `lastname` | `String` | Display only |
+| `enabled` | `enabled` | `boolean` | Soft-disable without deletion |
+| `is_deleted` | `deleted` | `boolean` | Soft-delete; `loadUserByUsername` filters `deleted=false` |
+| `nonexpired` | `accountNonExpired` | `boolean` | Spring Security account expiry |
+| `nonlocked` | `accountNonLocked` | `boolean` | Set to `false` after excessive failed logins |
+| `failed_login_attempts` | `failedLoginAttempts` | `int` | Incremented by `registerFailedLoginAttempt()` |
+| `is_login_retries_enabled` | `loginRetryLimitEnabled` | `boolean` | Activates the lock-out counter |
+| `last_time_password_updated` | `lastTimePasswordUpdated` | `LocalDate` | Used by force-reset period check |
+| `password_never_expires` | `passwordNeverExpires` | `boolean` | Exempts user from force-reset |
+| `password_reset_required` | `passwordResetRequired` | `boolean` | Admin-forced reset flag |
+| `office_id` | `office` | `@ManyToOne Office` | Office hierarchy root |
+| `staff_id` | `staff` | `@ManyToOne Staff` | Optional link to a staff member |
+
+### Roles Relationship
+
+```java
+@ManyToMany(fetch = FetchType.EAGER)
+@JoinTable(name = "m_appuser_role",
+    joinColumns = @JoinColumn(name = "appuser_id"),
+    inverseJoinColumns = @JoinColumn(name = "role_id"))
+private Set<Role> roles;
+```
+
+Roles are loaded **eagerly**. This means every `AppUser` load also fetches all its roles and their permissions — be aware of the N+1 implication in queries returning many users.
+
+### getAuthorities() — How Permissions Become Spring Authorities
+
+```java
+@Override
+public Collection<GrantedAuthority> getAuthorities() {
+    return populateGrantedAuthorities();
+}
+
+private List<GrantedAuthority> populateGrantedAuthorities() {
+    List<GrantedAuthority> grantedAuthorities = new ArrayList<>();
+    for (Role role : this.roles) {
+        for (Permission permission : role.getPermissions()) {
+            grantedAuthorities.add(new SimpleGrantedAuthority(permission.getCode()));
+        }
+    }
+    return grantedAuthorities;
+}
+```
+
+Each `Permission.code` becomes one `SimpleGrantedAuthority`. There is no deduplication — if two roles share the same permission, it appears twice in the authority list (harmless for `hasAuthority` checks).
+
+### Permission Helper Methods on AppUser
+
+| Method | Semantics |
+|---|---|
+| `hasSpecificPermissionTo(String permissionCode)` | Iterates roles; returns `true` if any role has a `Permission` with `code.equalsIgnoreCase(permissionCode)` |
+| `validateHasReadPermission(String resourceType)` | Throws `NoAuthorizationException` unless user has `ALL_FUNCTIONS`, `ALL_FUNCTIONS_READ`, or `READ_{resourceType}` |
+| `validateHasCreatePermission(String resourceType)` | Checks `ALL_FUNCTIONS`, `ALL_FUNCTIONS_READ`, `CREATE_{resourceType}` |
+| `validateHasUpdatePermission(String resourceType)` | Checks `ALL_FUNCTIONS`, `ALL_FUNCTIONS_READ`, `UPDATE_{resourceType}` |
+| `validateHasDeletePermission(String resourceType)` | Checks `ALL_FUNCTIONS`, `ALL_FUNCTIONS_READ`, `DELETE_{resourceType}` |
+| `validateHasPermissionTo(String permission)` | Checks `ALL_FUNCTIONS` or the exact `permission` code |
+| `hasNotPermissionForReport(String reportName)` | Returns `true` unless user has `ALL_FUNCTIONS`, `ALL_FUNCTIONS_READ`, `REPORTING_SUPER_USER`, or `READ_{reportName}` |
+| `hasNotPermissionForDatatable(String datatable, String accessType)` | Read access also accepts `ALL_FUNCTIONS_READ` |
+
+---
+
+## Role Entity
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Role.java`
+
+**Table:** `m_role`
+
+```java
+@Entity @Table(name = "m_role")
+public class Role extends AbstractPersistableCustom<Long> {
+    @Column(name = "name", unique = true, nullable = false, length = 100)
+    private String name;
+
+    @Column(name = "description", nullable = false, length = 500)
+    private String description;
+
+    @Column(name = "is_disabled", nullable = false)
+    private Boolean disabled;
+
+    @ManyToMany(fetch = FetchType.EAGER)
+    @JoinTable(name = "m_role_permission",
+        joinColumns = @JoinColumn(name = "role_id"),
+        inverseJoinColumns = @JoinColumn(name = "permission_id"))
+    private Set<Permission> permissions = new HashSet<>();
+}
+```
+
+A disabled role (`is_disabled = true`) still exists but its permissions should not be effective — however the current `populateGrantedAuthorities()` in `AppUser` does **not** filter out disabled roles. Disabling a role alone does not revoke permissions for users who hold it; those users must be reassigned.
+
+---
+
+## Permission Entity
+
+**File:** `fineract-core/src/main/java/org/apache/fineract/useradministration/domain/Permission.java`
+
+**Table:** `m_permission`
+
+```java
+@Entity @Table(name = "m_permission")
+public class Permission extends AbstractPersistableCustom<Long> {
+    @Column(name = "grouping")       private String grouping;
+    @Column(name = "code")           private String code;        // e.g. "READ_LOAN"
+    @Column(name = "entity_name")    private String entityName;  // e.g. "LOAN"
+    @Column(name = "action_name")    private String actionName;  // e.g. "READ"
+    @Column(name = "can_maker_checker") private boolean canMakerChecker;
+}
+```
+
+The `code` is the canonical authority string used everywhere. It is constructed as:
+```java
+this.code = actionName + "_" + entityName;
+```
+
+### Permission Code Convention: `{ACTION}_{RESOURCE}`
+
+| Example code | actionName | entityName | Meaning |
+|---|---|---|---|
+| `READ_LOAN` | `READ` | `LOAN` | View loan details |
+| `CREATE_CLIENT` | `CREATE` | `CLIENT` | Create a new client |
+| `UPDATE_SAVINGSPRODUCT` | `UPDATE` | `SAVINGSPRODUCT` | Edit savings product |
+| `DELETE_ROLE` | `DELETE` | `ROLE` | Remove a role |
+| `ALL_FUNCTIONS` | — | — | Superuser: all read and write |
+| `ALL_FUNCTIONS_READ` | — | — | All read operations |
+| `ALL_FUNCTIONS_WRITE` | — | — | All write operations |
+| `BYPASS_TWOFACTOR` | — | — | Skip 2FA token check |
+| `REPORTING_SUPER_USER` | — | — | Access all reports |
+| `MANAGE_TENANT_OIDC_CONFIG` | — | — | Create/edit per-tenant OIDC config |
+
+### Authority Tiers
+
+Three special permission codes act as wildcards in `SecurityConfig` and in `AppUser` helper methods:
+
+| Code | Where enforced | What it bypasses |
+|---|---|---|
+| `ALL_FUNCTIONS` | `SecurityConfig` URL rules + `AppUser.validateHas*` | All permission checks — equivalent to superuser |
+| `ALL_FUNCTIONS_READ` | `SecurityConfig` URL rules (GET patterns) + `validateHasReadPermission` | All read-only permission checks |
+| `ALL_FUNCTIONS_WRITE` | `SecurityConfig` URL rules (POST/PUT/DELETE patterns) | All write permission checks |
+
+In `SecurityConfig` these appear as:
+```java
+private static final String ALL_FUNCTIONS = "ALL_FUNCTIONS";
+private static final String ALL_FUNCTIONS_READ = "ALL_FUNCTIONS_READ";
+private static final String ALL_FUNCTIONS_WRITE = "ALL_FUNCTIONS_WRITE";
+// used in every .hasAnyAuthority(ALL_FUNCTIONS, ALL_FUNCTIONS_READ, "READ_LOAN")
+```
+
+---
+
+## Method-Level Security
+
+`@EnableMethodSecurity` is declared on `SecurityConfig` in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`:
+
+```java
+@Configuration
+@ConditionalOnProperty("fineract.security.basicauth.enabled")
+@EnableMethodSecurity  // ← enables @PreAuthorize, @PostAuthorize, @Secured
+public class SecurityConfig { … }
+```
+
+This activates Spring Security's method interceptors for any Spring-managed bean. Usage in the codebase is sparse — most permission enforcement happens inside service methods via `platformSecurityContext.authenticatedUser().validateHasReadPermission(…)` rather than annotations. However `@PreAuthorize` is available for use on any `@Service` or `@RestController`.
+
+---
+
+## URL-Level Authorization Rules
+
+`SecurityConfig.filterChain` encodes several hundred URL-pattern-to-authority mappings. The pattern is:
+
+```java
+.requestMatchers(API_MATCHER.matcher(HttpMethod.GET, "/api/*/businessdate/*"))
+    .hasAnyAuthority(ALL_FUNCTIONS, ALL_FUNCTIONS_READ, "READ_BUSINESS_DATE")
+.requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/businessdate"))
+    .hasAnyAuthority(ALL_FUNCTIONS, ALL_FUNCTIONS_WRITE, "UPDATE_BUSINESS_DATE")
+```
+
+The wildcard `*` in the path is a single-segment Spring `PathPattern` wildcard. All rules are evaluated **in order of declaration** — the first matching rule wins. The catch-all rule at the bottom:
+
+```java
+.requestMatchers(API_MATCHER.matcher("/api/**"))
+    .access(allOfRequestManagers(authorizationManagers))
+```
+
+uses a custom `allOfRequestManagers` combinator that requires **all** managers to grant access (AND semantics). When 2FA is enabled, `authorizationManagers` contains both `fullyAuthenticated()` and `hasAuthority("TWOFACTOR_AUTHENTICATED")`.
+
+---
+
+## REST Resources for Role/Permission Administration
+
+### RolesApiResource
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/RolesApiResource.java`
+
+**Base path:** `/api/v1/roles`
+
+Operations: list all roles, retrieve single role, retrieve role permissions, create role, update role, delete role, enable/disable role, update role permissions.
+
+### PermissionsApiResource
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/PermissionsApiResource.java`
+
+**Base path:** `/api/v1/permissions`
+
+Operations: list all permissions (with current `canMakerChecker` state), update maker-checker flag on one or more permissions.
+
+### UsersApiResource
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/UsersApiResource.java`
+
+**Base path:** `/api/v1/users`
+
+Operations: list users, retrieve user, create user (assigns roles), update user (reassigns roles), delete user, retrieve current user's template.
+
+---
+
+## Password Policy Enforcement
+
+### PasswordPreferencesApiResource
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/useradministration/api/PasswordPreferencesApiResource.java`
+
+**Base path:** `/api/v1/passwordpreferences`
+
+Configures the password complexity validation rules (minimum length, uppercase requirement, etc.).
+
+### ForcePasswordResetException
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/ForcePasswordResetException.java`
+
+Extends `AbstractPlatformDomainRuleException`. Thrown when an operator attempts to enable the "Force Password Reset" feature with a configured duration of 0 days (which would immediately expire all passwords). Error code: `error.msg.password.reset.days.value.must.be.greater.than.zero`.
+
+### ResetPasswordException
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/ResetPasswordException.java`
+
+Thrown by `SpringSecurityPlatformSecurityContext.authenticatedUser()` when `doesPasswordHasToBeRenewed(user)` returns `true`. Carries the `userId` so the caller can redirect to the password-change flow.
+
+### PasswordResetRequiredException
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/exception/PasswordResetRequiredException.java`
+
+Thrown by `AuthenticationApiResource` with a partially populated `AuthenticatedUserData` (only `userId`, `base64EncodedAuthenticationKey`, `shouldRenewPassword=true`, `twoFactorAuthenticationRequired`). Mapped by `PasswordResetRequiredExceptionMapper` (`fineract-security/.../exception/PasswordResetRequiredExceptionMapper.java`) to HTTP 403.
+
+---
+
+## Office Hierarchy Authorization
+
+`SpringSecurityPlatformSecurityContext.validateAccessRights(String resourceOfficeHierarchy)` enforces that users can only act on resources within their own office sub-tree:
+
+```java
+@Override
+public void validateAccessRights(final String resourceOfficeHierarchy) {
+    AppUser user = authenticatedUser();
+    String userOfficeHierarchy = user.getOffice().getHierarchy();
+    if (!resourceOfficeHierarchy.startsWith(userOfficeHierarchy)) {
+        throw new NoAuthorizationException(
+            "The user doesn't have enough permissions to access the resource.");
+    }
+}
+```
+
+Office hierarchies are stored as path strings (e.g., `".1.2.3."`). A user at office `".1.2."` can access anything under `".1.2.*"` but not `".1.3.*"`.
+
+---
+
+## Control Flow: Service-Layer Permission Check
+
+```mermaid
+sequenceDiagram
+    participant Resource as LoanApiResource
+    participant Context as SpringSecurityPlatformSecurityContext
+    participant SecurityHolder as SecurityContextHolder
+    participant AppUser
+
+    Resource->>Context: authenticatedUser()
+    Context->>SecurityHolder: getContext().getAuthentication()
+    SecurityHolder-->>Context: UsernamePasswordAuthenticationToken
+    Context->>Context: cast principal to AppUser
+    Context->>Context: doesPasswordHasToBeRenewed(appUser)?
+    alt password expired
+        Context-->>Resource: throws ResetPasswordException
+    else ok
+        Context-->>Resource: AppUser
+    end
+
+    Resource->>AppUser: validateHasReadPermission("LOAN")
+    AppUser->>AppUser: hasNotPermissionForAnyOf("ALL_FUNCTIONS","ALL_FUNCTIONS_READ","READ_LOAN")
+    alt has permission
+        AppUser-->>Resource: (no exception)
+    else no permission
+        AppUser-->>Resource: throws NoAuthorizationException
+    end
+```
+
+---
+
+## Connections
+
+### What depends on `PlatformSecurityContext`
+
+Every service class that needs the current user calls `context.authenticatedUser()`. Notable consumers:
+- All command handlers in `fineract-provider` and `fineract-loan`
+- `TwoFactorApiResource` and `TwoFactorConfigurationApiResource`
+- `TenantOidcConfigApiResource`
+
+### What `SpringSecurityPlatformSecurityContext` depends on
+
+- `SecurityContextHolder` (Spring Security)
+- `ConfigurationDomainService` — for `isPasswordForcedResetEnable()` and `retrievePasswordLiveTime()`
+- `DateUtils` — for tenant-timezone-aware date comparisons
+
+---
+
+## Gotchas and Invariants
+
+1. **Disabled roles are not filtered during authority population.** `AppUser.populateGrantedAuthorities()` does not check `Role.disabled`. A user with a disabled role still holds all its permissions until the role is removed from the user.
+
+2. **`ALL_FUNCTIONS_READ` does not bypass write checks in `SecurityConfig`.** When a URL rule checks `hasAnyAuthority(ALL_FUNCTIONS, ALL_FUNCTIONS_WRITE, "CREATE_X")`, `ALL_FUNCTIONS_READ` is intentionally absent. An operator with only `ALL_FUNCTIONS_READ` will get 403 on write endpoints.
+
+3. **`getAuthorities()` recomputes on every call.** There is no caching inside `AppUser.populateGrantedAuthorities()`. Each invocation iterates all roles and permissions. If `AppUser` is not cached by the `usersByUsername` cache, this runs on every Spring Security authorization check.
+
+4. **The `m_appuser_role` join table uses eager fetch.** Fetching a list of users loads all their roles and permissions in additional queries. Use projections or pagination when querying for many users.
+
+5. **`validateHas*Permission` delegates `ALL_FUNCTIONS_READ` as a read bypass.** Both `validateHasReadPermission` and `validateHasCreatePermission` check `ALL_FUNCTIONS_READ` — this is intentional because `ALL_FUNCTIONS_READ` was historically used as a "view anything" permission, but it means `ALL_FUNCTIONS_READ` also bypasses the `CREATE_*` check. This is a legacy quirk; do not rely on `ALL_FUNCTIONS_READ` to block write operations at the `AppUser` level.
+
+6. **`@EnableMethodSecurity` is only declared in `SecurityConfig`** — which is conditional on `fineract.security.basicauth.enabled`. If only OIDC is enabled, method-level security annotations will not be active unless a separate `@EnableMethodSecurity` configuration is provided.

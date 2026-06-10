@@ -1,0 +1,344 @@
+---
+title: "Provisioning: Criteria, Entries & GL Integration"
+sidebarTitle: "Provisioning"
+description: "Complete reference for ProvisioningCriteria, ProvisioningEntry, LoanProductProvisioningEntry entities, all provisioning API endpoints, read/write services, and GL account integration in Apache Fineract."
+---
+
+Provisioning in Fineract implements allowance-for-loan-losses (ALL) calculations: for each active loan, the system determines which "provisioning category" (e.g., Standard, Sub-standard, Doubtful, Loss) applies based on the loan's days-past-due, then computes a reserve amount as a percentage of the outstanding balance. The result is persisted as `ProvisioningEntry` / `LoanProductProvisioningEntry` rows and, optionally, converted to debit/credit journal entries against configured liability and expense GL accounts.
+
+---
+
+## Responsibility
+
+Provisioning spans three modules:
+
+- **`fineract-accounting`**: Holds the `ProvisioningEntriesApiResource`, `ProvisioningEntriesReadPlatformService` interface, its implementation, and the DTOs.
+- **`fineract-provider`**: Holds the domain entities (`ProvisioningEntry`, `LoanProductProvisioningEntry`), the write service, and the `ProvisioningCriteria` / `ProvisioningCategory` domain objects.
+- **`fineract-core`**: Holds `ProvisioningCategoryData` and `ProvisioningCategoryReadPlatformService` interface.
+
+---
+
+## File Inventory
+
+| File | Module | Purpose |
+|---|---|---|
+| `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/domain/ProvisioningCriteria.java` | fineract-provider | Criteria entity; `m_provisioning_criteria` |
+| `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/domain/ProvisioningCriteriaDefinition.java` | fineract-provider | Per-band definition; `m_provisioning_criteria_definition` |
+| `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/domain/ProvisioningCategory.java` | fineract-provider | Category entity; `m_provision_category` |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/domain/ProvisioningEntry.java` | fineract-provider | Provisioning history record; `m_provisioning_history` |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/domain/LoanProductProvisioningEntry.java` | fineract-provider | Per-loan-product reserve line; `m_loanproduct_provisioning_entry` |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/domain/ProvisioningEntryRepository.java` | fineract-provider | Spring Data repository for `ProvisioningEntry` |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/api/ProvisioningEntriesApiResource.java` | fineract-accounting | JAX-RS `/v1/provisioningentries` |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesReadPlatformService.java` | fineract-accounting | Read service interface |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesReadPlatformServiceImpl.java` | fineract-accounting | JDBC read implementation |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesWritePlatformService.java` | fineract-provider | Write service interface |
+| `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesWritePlatformServiceJpaRepositoryImpl.java` | fineract-provider | JPA/JDBC write implementation |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/data/ProvisioningEntryData.java` | fineract-accounting | Read DTO for a provisioning history record |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/data/LoanProductProvisioningEntryData.java` | fineract-accounting | Read DTO for a per-product reserve line |
+| `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/constant/ProvisioningEntriesApiConstants.java` | fineract-accounting | String constants: `CREATE_JOURNAL_ENTRY`, `RECREATE_PROVISION_IN_ENTRY` |
+| `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/api/ProvisioningCriteriaApiResource.java` | fineract-provider | JAX-RS `/v1/provisioningcriteria` |
+| `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/api/ProvisioningCategoryApiResource.java` | fineract-provider | JAX-RS `/v1/provisioningcategory` |
+| `fineract-loan/src/main/java/org/apache/fineract/accounting/productaccountmapping/service/LoanProductToGLAccountMappingHelper.java` | fineract-loan | Handles provisioning category → GL account mappings |
+
+---
+
+## `ProvisioningCriteria` Entity
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/domain/ProvisioningCriteria.java`  
+**Table:** `m_provisioning_criteria`  
+**Unique constraint:** `criteria_name`
+
+A `ProvisioningCriteria` is a named set of DPD (days-past-due) bands, each mapped to a provisioning percentage and a pair of GL accounts. It can be assigned to one or more loan products.
+
+| Field | Type | Notes |
+|---|---|---|
+| `criteriaName` | `String` | Unique |
+| `provisioningCriteriaDefinition` | `Set<ProvisioningCriteriaDefinition>` | `@OneToMany(cascade=ALL, fetch=EAGER)` — the DPD bands |
+| `loanProductMapping` | `Set<LoanProductProvisionCriteria>` | `@OneToMany(cascade=ALL, fetch=EAGER)` — which loan products use this criteria |
+
+Extends `AbstractAuditableCustom` — carries `createdby_id`, `created_date`, `lastmodifiedby_id`, `lastmodified_date`.
+
+### `ProvisioningCriteriaDefinition`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/domain/ProvisioningCriteriaDefinition.java`  
+**Table:** `m_provisioning_criteria_definition`
+
+One row per DPD band within a `ProvisioningCriteria`.
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `criteria_id` | `criteria` | `ProvisioningCriteria` (FK) | Owning criteria |
+| `category_id` | `provisioningCategory` | `ProvisioningCategory` (FK) | e.g., Standard, Sub-standard |
+| `min_age` | `minimumAge` | `Long` | Minimum DPD (inclusive) |
+| `max_age` | `maximumAge` | `Long` | Maximum DPD (inclusive) |
+| `provision_percentage` | `provisioningPercentage` | `BigDecimal` | Percentage of outstanding balance to reserve |
+| `liability_account` | `liabilityAccount` | `GLAccount` (FK) | Credit GL account for the provision journal entry |
+| `expense_account` | `expenseAccount` | `GLAccount` (FK) | Debit GL account for the provision journal entry |
+
+---
+
+## `ProvisioningEntry` Entity
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/domain/ProvisioningEntry.java`  
+**Table:** `m_provisioning_history`
+
+A `ProvisioningEntry` represents one provisioning run — the snapshot of all loan reserve amounts on a given date.
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `id` | (inherited) | `Long` | PK |
+| `journal_entry_created` | `isJournalEntryCreated` | `Boolean` | `true` after GL journal entries have been posted for this provisioning run |
+| `createdby_id` | `createdBy` | `AppUser` (FK) | User who triggered the provisioning run |
+| `created_date` | `createdDate` | `LocalDate` | Date of the provisioning run |
+| `lastmodifiedby_id` | `lastModifiedBy` | `AppUser` (FK) | |
+| `lastmodified_date` | `lastModifiedDate` | `LocalDate` | |
+| *(virtual)* | `provisioningEntries` | `Set<LoanProductProvisioningEntry>` | `@OneToMany(cascade=ALL, mappedBy="entry", fetch=EAGER)` |
+
+---
+
+## `LoanProductProvisioningEntry` Entity
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/domain/LoanProductProvisioningEntry.java`  
+**Table:** `m_loanproduct_provisioning_entry`
+
+One row per (office × loan product × provisioning category × currency) combination within a provisioning run.
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `history_id` | `entry` | `ProvisioningEntry` (FK) | The parent provisioning run |
+| `criteria_id` | `criteriaId` | `Long` | FK to `m_provisioning_criteria.id` |
+| `office_id` | `office` | `Office` (FK) | |
+| `currency_code` | `currencyCode` | `String(3)` | |
+| `product_id` | `loanProduct` | `LoanProduct` (FK) | |
+| `category_id` | `provisioningCategory` | `ProvisioningCategory` (FK) | |
+| `overdue_in_days` | `overdueInDays` | `Long` | DPD at time of provisioning |
+| `reseve_amount` | `reservedAmount` | `BigDecimal` | Note: column name has typo — `reseve_amount` |
+| `liability_account` | `liabilityAccount` | `GLAccount` (FK) | Credit account |
+| `expense_account` | `expenseAccount` | `GLAccount` (FK) | Debit account |
+
+`LoanProductProvisioningEntry` implements a custom `equals`/`hashCode` and also a `partialHashCode()` method. The partial hash excludes `reservedAmount` so that entries that are identical except for their computed reserve amount can be grouped and aggregated.
+
+---
+
+## `ProvisioningEntriesApiResource` — `/v1/provisioningentries`
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/api/ProvisioningEntriesApiResource.java`
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/v1/provisioningentries` | Creates a new provisioning run for a date. Mandatory body fields: `date`, `dateFormat`, `locale`. Optional: `createjournalentries` (boolean — immediately post GL journal entries). |
+| `POST` | `/v1/provisioningentries/{entryId}?command=createjournalentry` | For an existing provisioning entry that did not have journal entries created, this creates the GL journal entries now. |
+| `POST` | `/v1/provisioningentries/{entryId}?command=recreateprovisioningentry` | Recomputes (deletes and recreates) all `LoanProductProvisioningEntry` rows for the given history record. Used when loan data has changed since the original provisioning run. |
+| `GET` | `/v1/provisioningentries/{entryId}` | Returns metadata of a single `ProvisioningEntry` (total reserved amount, creation info, whether journal entries exist). |
+| `GET` | `/v1/provisioningentries/entries` | Returns paginated `LoanProductProvisioningEntryData` rows for a given `?entryId=`. Supports filtering by `officeId`, `productId`, `categoryId`, `offset`, `limit`. |
+| `GET` | `/v1/provisioningentries` | Lists all provisioning history records (metadata only, no per-product detail). Supports `offset`, `limit`. |
+
+---
+
+## `ProvisioningEntriesReadPlatformService` — All Query Methods
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesReadPlatformService.java`  
+**Implementation:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesReadPlatformServiceImpl.java`
+
+| Method | Returns | Description |
+|---|---|---|
+| `retrieveLoanProductsProvisioningData(LocalDate date)` | `Collection<LoanProductProvisioningEntryData>` | Computes the provisioning data for the given date directly from loan schedule tables. Runs the SQL query against `m_loan_repayment_schedule`, `m_loan`, `m_loanproduct_provisioning_mapping`, and `m_provisioning_criteria_definition`. Does not read `m_loanproduct_provisioning_entry`. |
+| `retrieveProvisioningEntryData(Long entryId)` | `ProvisioningEntryData` | Returns metadata + `SUM(reseve_amount)` for a specific provisioning history ID. |
+| `retrieveAllProvisioningEntries(Integer offset, Integer limit)` | `Page<ProvisioningEntryData>` | Paginated list of all provisioning history records ordered by `created_date`. |
+| `retrieveProvisioningEntryData(String date)` | `ProvisioningEntryData` | Finds the provisioning history entry for a specific date string (LIKE match). |
+| `retrieveProvisioningEntryDataByCriteriaId(Long criteriaId)` | `ProvisioningEntryData` | Finds the history entry associated with a specific criteria ID, including its `LoanProductProvisioningEntryData` collection. |
+| `retrieveExistingProvisioningIdDateWithJournals()` | `ProvisioningEntryData` | Returns the most recent provisioning history entry that has journal entries created (`journal_entry_created='1'`). Used to determine whether to reverse existing provisioning entries before recreating. |
+| `retrieveProvisioningEntries(SearchParameters)` | `Page<LoanProductProvisioningEntryData>` | Paginated per-product provisioning line items for a given `SearchParameters` (can filter by `provisioningEntryId`, `officeId`, `productId`, `categoryId`). |
+
+### Key SQL Pattern in `retrieveLoanProductsProvisioningData`
+
+```sql
+SELECT
+    (CASE WHEN loan.loan_type_enum=1 THEN mclient.office_id
+          ELSE mgroup.office_id END) as office_id,
+    GREATEST(DATEDIFF(?, sch.duedate), 0) as numberofdaysoverdue,
+    pcd.category_id, pcd.provision_percentage,
+    loan.total_outstanding_derived as outstandingbalance,
+    pcd.liability_account, pcd.expense_account
+FROM m_loan_repayment_schedule sch
+LEFT JOIN m_loan loan ON sch.loan_id = loan.id
+JOIN m_loanproduct_provisioning_mapping lpm ON lpm.product_id = loan.product_id
+JOIN m_provisioning_criteria_definition pcd
+    ON pcd.criteria_id = lpm.criteria_id
+    AND (pcd.min_age <= GREATEST(DATEDIFF(?, sch.duedate), 0)
+     AND GREATEST(DATEDIFF(?, sch.duedate), 0) <= pcd.max_age)
+WHERE loan.loan_status_id = 300   -- ACTIVE
+  AND sch.duedate = (
+    SELECT MIN(sch1.duedate)
+    FROM m_loan_repayment_schedule sch1
+    WHERE sch1.loan_id = loan.id
+      AND sch1.completed_derived = false
+  )
+```
+
+This selects only the earliest incomplete installment per loan and classifies it into the correct DPD band by comparing against the criteria definitions.
+
+---
+
+## `ProvisioningEntriesWritePlatformService`
+
+**Interface:** `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesWritePlatformService.java`  
+**Implementation:** `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/service/ProvisioningEntriesWritePlatformServiceJpaRepositoryImpl.java`
+
+| Method | Description |
+|---|---|
+| `createProvisioningEntries(JsonCommand command)` | Parses `date` and `createjournalentries` from the request body. Calls `createProvisioningEntry(date, addJournalEntries)`. Returns a `CommandProcessingResult` with the new `ProvisioningEntry` ID. |
+| `createProvisioningEntry(LocalDate date, boolean addJournalEntries)` | Core logic: (1) calls `ProvisioningEntriesReadPlatformService.retrieveLoanProductsProvisioningData(date)` to compute reserves, (2) constructs `LoanProductProvisioningEntry` objects, (3) persists a `ProvisioningEntry` aggregate, (4) if `addJournalEntries=true`, calls `JournalEntryWritePlatformService.createProvisioningJournalEntries(entry)`. |
+| `reCreateProvisioningEntries(Long provisioningEntryId, JsonCommand command)` | Deletes all `LoanProductProvisioningEntry` rows for the given entry and calls `createProvisioningEntry` again with the same date. Also reverses any existing GL journal entries via `JournalEntryWritePlatformService.revertProvisioningJournalEntries(...)`. |
+| `createProvisioningJournalEntries(Long provisioningEntryId, JsonCommand command)` | If the `ProvisioningEntry` does not yet have journal entries (`isJournalEntryCreated=false`), calls `JournalEntryWritePlatformService.createProvisioningJournalEntries(entry)` and sets `isJournalEntryCreated=true`. |
+
+---
+
+## `ProvisioningEntryData` DTO
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/data/ProvisioningEntryData.java`
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | `Long` | Matches `m_provisioning_history.id` |
+| `journalEntry` | `Boolean` | Whether GL journal entries have been created |
+| `createdById` | `Long` | |
+| `createdUser` | `String` | Username |
+| `createdDate` | `LocalDate` | Provisioning run date |
+| `modifiedById` | `Long` | |
+| `modifiedUser` | `String` | |
+| `reservedAmount` | `BigDecimal` | Total of all `reseve_amount` values (from `SUM` query) |
+| `provisioningEntries` | `Collection<LoanProductProvisioningEntryData>` | Only populated by `retrieveProvisioningEntryDataByCriteriaId` |
+
+---
+
+## `LoanProductProvisioningEntryData` DTO
+
+**File:** `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/data/LoanProductProvisioningEntryData.java`
+
+| Field | Type | Notes |
+|---|---|---|
+| `historyId` | `Long` | Parent `m_provisioning_history.id` |
+| `officeId` / `officeName` | `Long` / `String` | |
+| `currencyCode` | `String` | |
+| `productId` / `productName` | `Long` / `String` | |
+| `categoryId` / `categoryName` | `Long` / `String` | |
+| `overdueInDays` | `Long` | DPD at provisioning time |
+| `percentage` | `BigDecimal` | Provisioning % from `ProvisioningCriteriaDefinition` |
+| `balance` | `BigDecimal` | `total_outstanding_derived` (used during calculation) |
+| `amountreserved` | `BigDecimal` | Computed reserve = `balance × percentage / 100` |
+| `liablityAccount` / `liabilityAccountCode` / `liabilityAccountName` | `Long` / `String` / `String` | Credit GL account details |
+| `expenseAccount` / `expenseAccountCode` / `expenseAccountName` | `Long` / `String` / `String` | Debit GL account details |
+| `criteriaId` | `Long` | Parent `m_provisioning_criteria.id` |
+
+---
+
+## `ProvisioningCriteriaApiResource` — `/v1/provisioningcriteria`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/api/ProvisioningCriteriaApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/provisioningcriteria/template` | Returns a template for creating a new criteria (available categories, loan products). |
+| `GET` | `/v1/provisioningcriteria` | Lists all defined provisioning criteria. |
+| `GET` | `/v1/provisioningcriteria/{criteriaId}` | Returns a single criteria with its DPD band definitions and linked loan products. `?template=true` merges template options. |
+| `POST` | `/v1/provisioningcriteria` | Creates a new criteria. Mandatory: `criteriaName`, `provisioningcriteria` (array of band definitions). Optional: `loanProducts` (array of loan product IDs). |
+| `PUT` | `/v1/provisioningcriteria/{criteriaId}` | Updates the criteria name, loan products, or band definitions. |
+| `DELETE` | `/v1/provisioningcriteria/{criteriaId}` | Deletes a criteria. Fails if provisioning entries reference it. |
+
+---
+
+## `ProvisioningCategoryApiResource` — `/v1/provisioningcategory`
+
+**File:** `fineract-provider/src/main/java/org/apache/fineract/organisation/provisioning/api/ProvisioningCategoryApiResource.java`
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/provisioningcategory` | Lists all provisioning categories (e.g., Standard, Sub-standard, Doubtful, Loss). |
+| `POST` | `/v1/provisioningcategory` | Creates a new category. Body: category name. |
+| `PUT` | `/v1/provisioningcategory/{categoryId}` | Updates a category name. |
+| `DELETE` | `/v1/provisioningcategory/{categoryId}` | Deletes a category. Fails with `ProvisioningCategoryCannotBeDeletedException` if the category is referenced by any provisioning criteria definition. |
+
+---
+
+## GL Account Integration
+
+### Journal Entry Pattern
+
+When `createProvisioningJournalEntries` is called, `JournalEntryWritePlatformService.createProvisioningJournalEntries(ProvisioningEntry entry)` iterates over every `LoanProductProvisioningEntry` and creates two `JournalEntry` rows per line:
+
+```
+DEBIT  expenseAccount   (provision expense)
+CREDIT liabilityAccount (allowance for loan losses)
+```
+
+Both accounts come directly from the `LoanProductProvisioningEntry.expenseAccount` and `.liabilityAccount` fields, which were copied from the matching `ProvisioningCriteriaDefinition` at provisioning time.
+
+The `transactionId` format is `"P" + provisioningHistoryId`. This allows `GET /v1/journalentries?transactionId=P123` and the dedicated `GET /v1/journalentries/provisioning?entryId=123` endpoint to retrieve all journal entries for a provisioning run.
+
+The `entityType` on these journal entries is `PortfolioProductType.PROVISIONING.getValue()` (= 3). The `entityId` is the `ProvisioningEntry.id`.
+
+### GL Account Classification Requirements
+
+| GL Account Role | Required `GLAccountType` |
+|---|---|
+| `liabilityAccount` (credit) | `LIABILITY` |
+| `expenseAccount` (debit) | `EXPENSE` |
+
+These constraints are enforced by `LoanProductToGLAccountMappingHelper` when setting up provisioning category account mappings on a criteria definition. Validation uses `GLAccountType.isLiabilityType()` and `GLAccountType.isExpenseType()`.
+
+### `LoanProductToGLAccountMappingHelper` — Provisioning Mappings
+
+**File:** `fineract-loan/src/main/java/org/apache/fineract/accounting/productaccountmapping/service/LoanProductToGLAccountMappingHelper.java`  
+Extends `ProductToGLAccountMappingHelper` (`fineract-accounting/.../service/ProductToGLAccountMappingHelper.java`).
+
+While provisioning GL accounts are stored on `ProvisioningCriteriaDefinition` (not in `acc_product_mapping`), `LoanProductToGLAccountMappingHelper` is involved in setting up standard loan product accounting and in validating that any GL accounts referenced in provisioning definitions have the correct account type. The helper also maps provisioning reserve accounts for any product-level overrides.
+
+---
+
+## Asset Classification by DPD
+
+The provisioning engine classifies each loan's outstanding balance into a category by:
+
+1. Finding the earliest incomplete repayment schedule installment (`completed_derived = false`).
+2. Computing `GREATEST(DATEDIFF(today, duedate), 0)` = days overdue.
+3. Looking up the `ProvisioningCriteriaDefinition` row for the loan product's criteria where `min_age <= days_overdue <= max_age`.
+4. Applying the `provision_percentage` to `total_outstanding_derived`.
+
+This means a loan with no overdue installments (DPD = 0) will match the "Standard" band (typically `min_age=0, max_age=30`). The `GREATEST(..., 0)` clause ensures loans ahead of schedule do not produce negative DPD.
+
+---
+
+## Handler Wiring
+
+| Command | Handler | Write Service Method |
+|---|---|---|
+| `createProvisioningEntries` | `CreateProvisioningEntriesRequestCommandHandler` | `ProvisioningEntriesWritePlatformService.createProvisioningEntries` |
+| `createProvisioningJournalEntries` | `CreateProvisioningJournalEntriesRequestCommandHandler` | `ProvisioningEntriesWritePlatformService.createProvisioningJournalEntries` |
+| `reCreateProvisioningEntries` | `ReCreateProvisioningEntryRequestCommandHandler` | `ProvisioningEntriesWritePlatformService.reCreateProvisioningEntries` |
+
+All handlers are in `fineract-provider/src/main/java/org/apache/fineract/accounting/provisioning/handler/`.
+
+---
+
+## Connections to Other Domains
+
+| Connected System | How |
+|---|---|
+| **Journal Entries** | `JournalEntryWritePlatformService.createProvisioningJournalEntries(ProvisioningEntry)` and `revertProvisioningJournalEntries(...)` |
+| **Loan Products** | `LoanProductProvisionCriteria` links `ProvisioningCriteria` to `LoanProduct` via `m_loanproduct_provisioning_mapping` |
+| **GL Accounts** | Each `ProvisioningCriteriaDefinition` directly stores `liabilityAccount` and `expenseAccount` FK references |
+| **Provisioning Category** | `ProvisioningCategory` (`m_provision_category`) is the named risk bucket; managed by `ProvisioningCategoryApiResource` |
+
+---
+
+## Gotchas & Invariants
+
+1. **Column name typo:** `m_loanproduct_provisioning_entry.reseve_amount` (missing an 'r') — this is the actual column name in the schema. Any direct SQL must use this spelling.
+2. **One provisioning run per date.** `ProvisioningEntriesWritePlatformServiceJpaRepositoryImpl` checks whether an entry already exists for the target date via `retrieveProvisioningEntryData(String date)`. Attempting to create a second run for the same date throws `ProvisioningEntryAlreadyCreatedException`.
+3. **Journal entries require explicit trigger.** Creating a provisioning entry does NOT automatically create GL journal entries unless `createjournalentries=true` is in the POST body, or `POST /v1/provisioningentries/{entryId}?command=createjournalentry` is called separately.
+4. **Re-creation reverses existing journal entries.** `reCreateProvisioningEntries` calls `revertProvisioningJournalEntries` before recomputing. If the original provisioning run had journal entries, they will be reversed. If it did not, no reversal happens but a check via `retrieveExistingProvisioningIdDateWithJournals()` occurs.
+5. **Criteria must be assigned to loan products.** A `ProvisioningCriteria` with no loan products linked via `LoanProductProvisionCriteria` will produce no provisioning data because the SQL joins on `m_loanproduct_provisioning_mapping`.
+6. **Only active loans (status 300).** The provisioning SQL hard-codes `loan.loan_status_id = 300` (ACTIVE). Written-off, closed, or pending-approval loans are excluded.
+7. **`NoProvisioningCriteriaDefinitionFound`** is thrown by the write service when an active loan's product has no criteria assigned. This exception is in `fineract-accounting/src/main/java/org/apache/fineract/accounting/provisioning/exception/NoProvisioningCriteriaDefinitionFound.java`.
+8. **`ProvisioningJournalEntriesCannotbeCreatedException`** is thrown when journal entries are requested for a provisioning entry that already has them (`isJournalEntryCreated=true`). File: `fineract-accounting/.../exception/ProvisioningJournalEntriesCannotbeCreatedException.java`.

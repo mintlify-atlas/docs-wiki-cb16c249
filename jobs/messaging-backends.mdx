@@ -1,0 +1,429 @@
+---
+title: "Job Messaging Backends: Spring Events, JMS, Kafka"
+sidebarTitle: "Messaging Backends"
+description: "Configure Fineract's three partition-dispatch backends — in-process Spring Events, ActiveMQ JMS, and Apache Kafka — including AWS MSK SASL/IAM setup and all environment variables."
+---
+
+Fineract's partitioned job system (primarily `LOAN_COB`) distributes `StepExecutionRequest` messages from a manager node to worker nodes through a pluggable messaging layer. Three backends are available: in-process Spring Application Events (default, single-node), JMS via Apache ActiveMQ (multi-node), and Apache Kafka (multi-node, high-throughput). Exactly one backend should be enabled per deployment. The backend is selected entirely through environment variables and requires an application restart to change.
+
+All messaging config classes live under `fineract-provider/src/main/java/org/apache/fineract/infrastructure/springbatch/messagehandler/`.
+
+---
+
+## Architecture Overview
+
+Every message is a `ContextualMessage` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/springbatch/ContextualMessage.java`) — a serializable wrapper carrying:
+- `StepExecutionRequest stepExecutionRequest` — Spring Batch partition step request
+- `FineractContext context` — tenant identifier, business dates, action context
+
+On the manager side, `OutputChannelInterceptor` wraps outbound messages with the current `FineractContext` before they reach the messaging backend. On the worker side, `InputChannelInterceptor` unwraps the context and calls `ThreadLocalContextUtil.init(context)` and `ThreadLocalContextUtil.setActionContext(ActionContext.COB)` before delegating to `StepExecutionRequestHandler`.
+
+```
+Manager → DirectChannel (outboundRequests) → [backend-specific handler] → broker/in-process
+Worker  → [backend-specific listener] → QueueChannel (inboundRequests) → StepExecutionRequestHandler
+```
+
+`ManagerConfig` (`fineract-provider/.../springbatch/ManagerConfig.java`) creates the `DirectChannel outboundRequests` and `OutputChannelInterceptor` beans, activated by `@ConditionalOnProperty(value = "fineract.mode.batch-manager-enabled", havingValue = "true")`.
+
+`WorkerConfig` (`fineract-provider/.../springbatch/WorkerConfig.java`) creates the `QueueChannel inboundRequests` and `InputChannelInterceptor` beans, activated by `@ConditionalOnProperty(value = "fineract.mode.batch-worker-enabled", havingValue = "true")`.
+
+---
+
+<Tabs>
+  <Tab title="Spring Events (Default)">
+
+## Spring Events Backend
+
+**Use when**: Running a single Fineract instance where both `batch-manager-enabled=true` and `batch-worker-enabled=true`. No external broker required. This is the out-of-the-box default.
+
+**Property**: `fineract.remote-job-message-handler.spring-events.enabled`  
+**Env var**: `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED`  
+**Default**: `true`
+
+### Configuration Classes
+
+**Manager side** — `SpringEventManagerConfig`  
+Path: `fineract-provider/.../springbatch/messagehandler/spring/SpringEventManagerConfig.java`  
+Condition: `SpringEventManagerCondition` — requires both `fineract.mode.batch-manager-enabled=true` AND `fineract.remote-job-message-handler.spring-events.enabled=true`.
+
+```java
+@Configuration
+@EnableBatchIntegration
+@Conditional(SpringEventManagerCondition.class)
+public class SpringEventManagerConfig {
+    @Bean
+    public IntegrationFlow outboundFlow() {
+        ApplicationEventPublishingMessageHandler handler =
+            new ApplicationEventPublishingMessageHandler();
+        return IntegrationFlow.from(outboundRequests)
+            .intercept(outputInterceptor)
+            .log(LoggingHandler.Level.DEBUG)
+            .handle(handler)
+            .get();
+    }
+}
+```
+
+`ApplicationEventPublishingMessageHandler` publishes a Spring `MessagingEvent` to the `ApplicationContext`.
+
+**Worker side** — `SpringEventWorkerConfig`  
+Path: `fineract-provider/.../springbatch/messagehandler/spring/SpringEventWorkerConfig.java`  
+Condition: `SpringEventWorkerCondition` — requires both `fineract.mode.batch-worker-enabled=true` AND `fineract.remote-job-message-handler.spring-events.enabled=true`.
+
+```java
+@Bean
+public ApplicationEventListeningMessageProducer eventListener() {
+    ApplicationEventListeningMessageProducer producer =
+        new ApplicationEventListeningMessageProducer();
+    producer.setEventTypes(MessagingEvent.class);
+    return producer;
+}
+
+@Bean
+public IntegrationFlow inboundFlow() {
+    return IntegrationFlow.from(eventListener())
+        .log(LoggingHandler.Level.DEBUG)
+        .channel(inboundRequests)
+        .intercept(inputInterceptor)
+        .get();
+}
+```
+
+### Condition Classes
+
+- `SpringEventManagerCondition` — `fineract-provider/.../conditions/spring/SpringEventManagerCondition.java`
+- `SpringEventWorkerCondition` — `fineract-provider/.../conditions/spring/SpringEventWorkerCondition.java`
+
+Both extend `AllNestedConditions` and check `fineract.mode.batch-manager-enabled` / `fineract.mode.batch-worker-enabled` plus the Spring Events flag.
+
+### When Not to Use
+
+Spring Events dispatches synchronously within the same JVM. With large partition counts, all partitions block the manager thread until the worker `QueueChannel` drains them. In multi-node deployments (`fineract-manager.env` sets `FINERACT_MODE_BATCH_WORKER_ENABLED=false`), Spring Events cannot route to remote workers — set this to `false` and enable JMS or Kafka instead.
+
+  </Tab>
+  <Tab title="JMS / ActiveMQ">
+
+## JMS / ActiveMQ Backend
+
+**Use when**: Multi-node deployments with Apache ActiveMQ as the message broker. Simpler than Kafka; suited for smaller deployments.
+
+**Property**: `fineract.remote-job-message-handler.jms.enabled`  
+**Env var**: `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED`  
+**Default**: `false`
+
+### Environment Variables
+
+| Env Var | Property | Default | Description |
+|---|---|---|---|
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED` | `fineract.remote-job-message-handler.jms.enabled` | `false` | Enable JMS backend |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_QUEUE_NAME` | `fineract.remote-job-message-handler.jms.request-queue-name` | `JMS-request-queue` | Queue name for partition requests |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_URL` | `fineract.remote-job-message-handler.jms.broker-url` | `tcp://127.0.0.1:61616` | ActiveMQ broker TCP URL |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_USERNAME` | `fineract.remote-job-message-handler.jms.broker-username` | _(empty)_ | Optional broker username |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_PASSWORD` | `fineract.remote-job-message-handler.jms.broker-password` | _(empty)_ | Optional broker password |
+
+Password protection is detected by `FineractRemoteJobMessageHandlerJmsProperties.isBrokerPasswordProtected()` — true if either `brokerUsername` or `brokerPassword` is non-blank.
+
+### Configuration Classes
+
+**Broker** — `JmsBrokerConfiguration`  
+Path: `fineract-provider/.../messagehandler/jms/JmsBrokerConfiguration.java`  
+Condition: `@ConditionalOnProperty(value = "fineract.remote-job-message-handler.jms.enabled", havingValue = "true")`
+
+```java
+@Bean
+public ActiveMQConnectionFactory connectionFactory() {
+    ActiveMQConnectionFactory cf = new ActiveMQConnectionFactory();
+    cf.setBrokerURL(fineractProperties.getRemoteJobMessageHandler().getJms().getBrokerUrl());
+    cf.setTrustAllPackages(true);
+    ActiveMQPrefetchPolicy policy = new ActiveMQPrefetchPolicy();
+    policy.setAll(1); // PREFETCH_MESSAGE_NUMBER = 1
+    cf.setPrefetchPolicy(policy);
+    // conditionally sets username/password
+    return cf;
+}
+```
+
+`setTrustAllPackages(true)` is required so ActiveMQ can deserialize `ContextualMessage` objects. The prefetch of `1` ensures fair distribution: each worker receives one message at a time before acknowledging.
+
+**Manager side** — `JmsManagerConfig`  
+Path: `fineract-provider/.../messagehandler/jms/JmsManagerConfig.java`  
+Condition: `JmsManagerCondition` (`batch-manager-enabled=true` AND `jms.enabled=true`). Imports `JmsBrokerConfiguration`.
+
+```java
+@Bean
+public IntegrationFlow outboundFlow(ConnectionFactory connectionFactory) {
+    return IntegrationFlow.from(outboundRequests)
+        .intercept(outputInterceptor)
+        .log(LoggingHandler.Level.DEBUG)
+        .handle(Jms.outboundAdapter(connectionFactory)
+            .destination(fineractProperties.getRemoteJobMessageHandler()
+                .getJms().getRequestQueueName()))
+        .get();
+}
+```
+
+**Worker side** — `JmsWorkerConfig` + `JmsBatchWorkerMessageListener`  
+Path: `fineract-provider/.../messagehandler/jms/JmsWorkerConfig.java`  
+Condition: `JmsWorkerCondition` (`batch-worker-enabled=true` AND `jms.enabled=true`). Imports `JmsBrokerConfiguration`.
+
+```java
+// Factory: concurrency "1-1" (at most 1 consumer), CLIENT_ACKNOWLEDGE mode
+// Endpoint destination = requestQueueName from properties
+```
+
+`JmsBatchWorkerMessageListener` (`fineract-provider/.../messagehandler/jms/JmsBatchWorkerMessageListener.java`) implements `MessageListener`. It uses `MessagingMessageConverter` to deserialize the JMS message to `Message<ContextualMessage>`, calls `inputInterceptor.beforeHandleMessage(msg)` to extract `StepExecutionRequest` and set ThreadLocal context, executes via `StepExecutionRequestHandler.handle()`, then calls `message.acknowledge()`.
+
+### Condition Classes
+
+- `JmsManagerCondition` — `fineract-provider/.../conditions/jms/JmsManagerCondition.java`
+- `JmsWorkerCondition` — `fineract-provider/.../conditions/jms/JmsWorkerCondition.java`
+
+### Reference Configuration (`activemq.env`)
+
+```bash
+# config/docker/env/activemq.env
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED=false
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED=true
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_URL=tcp://activemq:61616
+FINERACT_EXTERNAL_EVENTS_ENABLED=true
+FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED=true
+FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME=events
+FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_URL=tcp://activemq:61616
+```
+
+Note: Spring Events **must** be disabled when switching to JMS.
+
+  </Tab>
+  <Tab title="Apache Kafka">
+
+## Apache Kafka Backend
+
+**Use when**: High-throughput multi-node deployments, or when Kafka is already in the infrastructure. Required for AWS MSK environments.
+
+**Property**: `fineract.remote-job-message-handler.kafka.enabled`  
+**Env var**: `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED`  
+**Default**: `false`
+
+### Environment Variables — Complete Reference
+
+| Env Var | Property | Default | Description |
+|---|---|---|---|
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED` | `fineract.remote-job-message-handler.kafka.enabled` | `false` | Enable Kafka backend |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS` | `fineract.remote-job-message-handler.kafka.bootstrap-servers` | `localhost:9092` | Comma-separated broker list |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_NAME` | `fineract.remote-job-message-handler.kafka.topic.name` | `job-topic` | Topic for partition step requests |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_AUTO_CREATE` | `fineract.remote-job-message-handler.kafka.topic.auto-create` | `true` | Create topic on startup if absent |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_REPLICAS` | `fineract.remote-job-message-handler.kafka.topic.replicas` | `1` | Replication factor |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_PARTITIONS` | `fineract.remote-job-message-handler.kafka.topic.partitions` | `10` | Kafka partition count |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_GROUPID` | `fineract.remote-job-message-handler.kafka.consumer.group-id` | `fineract-consumer-group-id` | Kafka consumer group |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES` | `fineract.remote-job-message-handler.kafka.consumer.extra-properties` | _(empty)_ | Pipe-separated `key=value` pairs injected into consumer config |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES_SEPARATOR` | `fineract.remote-job-message-handler.kafka.consumer.extra-properties-separator` | `\|` | Separator between entries |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES_KEY_VALUE_SEPARATOR` | `fineract.remote-job-message-handler.kafka.consumer.extra-properties-key-value-separator` | `=` | Separator within each entry |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_PRODUCER_EXTRA_PROPERTIES` | `fineract.remote-job-message-handler.kafka.producer.extra-properties` | _(empty)_ | Pipe-separated `key=value` pairs for producer |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_PRODUCER_EXTRA_PROPERTIES_SEPARATOR` | `fineract.remote-job-message-handler.kafka.producer.extra-properties-separator` | `\|` | |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_PRODUCER_EXTRA_PROPERTIES_KEY_VALUE_SEPARATOR` | `fineract.remote-job-message-handler.kafka.producer.extra-properties-key-value-separator` | `=` | |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ADMIN_EXTRA_PROPERTIES` | `fineract.remote-job-message-handler.kafka.admin.extra-properties` | _(empty)_ | Pipe-separated `key=value` pairs for admin client |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ADMIN_EXTRA_PROPERTIES_SEPARATOR` | `fineract.remote-job-message-handler.kafka.admin.extra-properties-separator` | `\|` | |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ADMIN_EXTRA_PROPERTIES_KEY_VALUE_SEPARATOR` | `fineract.remote-job-message-handler.kafka.admin.extra-properties-key-value-separator` | `=` | |
+
+The extra-properties mechanism is handled by `KafkaProperties.getExtraPropertiesMap()` (inner class of `FineractProperties`). It splits `extraProperties` by `extraPropertiesSeparator`, then splits each token by `extraPropertiesKeyValueSeparator`. Both separators must be single characters and must differ; otherwise `KafkaProperties` logs a warning and returns an empty map.
+
+### Configuration Classes
+
+**Manager side** — `KafkaManagerConfig`  
+Path: `fineract-provider/.../messagehandler/kafka/KafkaManagerConfig.java`  
+Condition: `KafkaManagerCondition` (`batch-manager-enabled=true` AND `kafka.enabled=true`).
+
+```java
+@Bean
+public ProducerFactory<Object, Object> producerFactory() {
+    Map<String, Object> props = new HashMap<>(
+        fineractProperties.getRemoteJobMessageHandler().getKafka()
+            .getProducer().getExtraPropertiesMap());
+    props.put(BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+    props.put(KEY_SERIALIZER_CLASS_CONFIG, IntegerSerializer.class);
+    props.put(VALUE_SERIALIZER_CLASS_CONFIG, JsonSerializer.class);
+    return new DefaultKafkaProducerFactory<>(props);
+}
+
+@Bean
+public IntegrationFlow outboundFlow(KafkaTemplate<?, ?> kafkaTemplate) {
+    KafkaProducerMessageHandler<?, ?> handler =
+        new KafkaProducerMessageHandler<>(kafkaTemplate);
+    handler.setTopicExpression(new LiteralExpression(topic.getName()));
+    // Partition key = stepExecutionId % topic.partitions
+    handler.setPartitionIdExpression(
+        new FunctionExpression<GenericMessage<ContextualMessage>>(
+            m -> m.getPayload().getStepExecutionRequest()
+                     .getStepExecutionId() % topic.getPartitions()));
+    return IntegrationFlow.from(outboundRequests)
+        .intercept(outputInterceptor)
+        .log(LoggingHandler.Level.DEBUG)
+        .handle(handler).get();
+}
+```
+
+The partition assignment strategy distributes step executions across Kafka partitions by `stepExecutionId % topicPartitions`. This ensures work is spread evenly across worker consumers in the same consumer group.
+
+**Worker side** — `KafkaWorkerConfig` + `KafkaRemoteMessageListener`  
+Path: `fineract-provider/.../messagehandler/kafka/KafkaWorkerConfig.java`  
+Condition: `KafkaWorkerCondition` (`batch-worker-enabled=true` AND `kafka.enabled=true`).
+
+```java
+@Bean
+public ConsumerFactory<Integer, Object> consumerFactory() {
+    Map<String, Object> props = new HashMap<>(
+        kafkaProperties.getConsumer().getExtraPropertiesMap());
+    props.put(BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+    props.put(GROUP_ID_CONFIG, consumer.getGroupId());
+    props.put(KEY_DESERIALIZER_CLASS_CONFIG, IntegerDeserializer.class);
+    props.put(VALUE_DESERIALIZER_CLASS_CONFIG, JsonDeserializer.class);
+    props.put(TRUSTED_PACKAGES, "*");
+    props.put(AUTO_OFFSET_RESET_CONFIG, "earliest");
+    return new DefaultKafkaConsumerFactory<>(props);
+}
+// AckMode = MANUAL
+```
+
+`KafkaRemoteMessageListener` (`fineract-provider/.../messagehandler/kafka/KafkaRemoteMessageListener.java`) uses `@KafkaListener(topics = "${fineract.remote-job-message-handler.kafka.topic.name}")`. After calling `inputInterceptor.beforeHandleMessage(contextualMessage)` and `stepExecutionRequestHandler.handle(...)`, it calls `acknowledgment.acknowledge()` (manual ACK).
+
+**Topic auto-creation** — `KafkaJobTopicConfig`  
+Path: `fineract-provider/.../messagehandler/kafka/KafkaJobTopicConfig.java`  
+Condition: `KafkaRemoteJobTopicAutoCreateCondition` — activated only when `kafka.enabled=true` AND `kafka.topic.auto-create=true`.
+
+Creates `KafkaAdmin` (using `admin.extraPropertiesMap`) and a `NewTopic` bean with the configured name, partitions, and replicas.
+
+### Condition Classes
+
+- `KafkaManagerCondition` — `fineract-provider/.../conditions/kafka/KafkaManagerCondition.java`
+- `KafkaWorkerCondition` — `fineract-provider/.../conditions/kafka/KafkaWorkerCondition.java`
+- `KafkaRemoteJobTopicAutoCreateCondition` — `fineract-provider/.../conditions/kafka/KafkaRemoteJobTopicAutoCreateCondition.java`
+
+### Reference Configuration (`kafka-client.env`)
+
+```bash
+# config/docker/env/kafka-client.env
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED=false
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED=false
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED=true
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_NAME=job-topic
+FINERACT_EXTERNAL_EVENTS_ENABLED=true
+FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED=true
+FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_NAME=external-events
+```
+
+  </Tab>
+</Tabs>
+
+---
+
+## AWS MSK (Managed Streaming for Kafka) — SASL/IAM
+
+For AWS MSK clusters using IAM authentication, the extra-properties mechanism injects SASL configuration into all three Kafka clients (consumer, producer, admin). Reference file: `config/docker/env/kafka-client-msk.env`.
+
+```bash
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED=false
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED=false
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED=true
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS=\
+  b-3-public.democluster1.am2oyx.c4.kafka.eu-central-1.amazonaws.com:9198,\
+  b-2-public.democluster1.am2oyx.c4.kafka.eu-central-1.amazonaws.com:9198,\
+  b-1-public.democluster1.am2oyx.c4.kafka.eu-central-1.amazonaws.com:9198
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_NAME=job-topic
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_REPLICAS=2
+
+# Admin, Producer, Consumer all receive the same SASL/IAM block via extra-properties:
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ADMIN_EXTRA_PROPERTIES=\
+  security.protocol=SASL_SSL|\
+  sasl.mechanism=AWS_MSK_IAM|\
+  sasl.jaas.config=software.amazon.msk.auth.iam.IAMLoginModule required;|\
+  sasl.client.callback.handler.class=software.amazon.msk.auth.iam.IAMClientCallbackHandler
+
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_PRODUCER_EXTRA_PROPERTIES=\
+  security.protocol=SASL_SSL|sasl.mechanism=AWS_MSK_IAM|...
+
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_CONSUMER_EXTRA_PROPERTIES=\
+  security.protocol=SASL_SSL|sasl.mechanism=AWS_MSK_IAM|...
+```
+
+The `|` separator and `=` key-value separator (defaults) split the extra properties into a `Map<String, String>` merged into the Kafka client's properties map before the factory is instantiated.
+
+---
+
+## External Events Messaging — Separate Configuration
+
+The **partition dispatch** messaging (above) is distinct from the **external events** messaging used by `SendAsynchronousEventsTasklet`. External events use their own set of env vars under `FINERACT_EXTERNAL_EVENTS_*` and `FINERACT_EVENTS_*`.
+
+### `SendAsynchronousEventsTasklet`
+
+Path: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/event/external/jobs/SendAsynchronousEventsTasklet.java`
+
+`SendAsynchronousEventsTasklet` is a Spring Batch `Tasklet` that runs as part of the `SEND_ASYNCHRONOUS_EVENTS` job (step name `SEND_ASYNCHRONOUS_EVENTS_STEP`). It:
+
+1. Calls `isDownstreamChannelEnabled()` — returns true if `fineract.events.external.producer.jms.enabled` OR `fineract.events.external.producer.kafka.enabled` is true
+2. Loads a batch of `ExternalEventView` records with status `TO_BE_SENT` (batch size from `ConfigurationDomainService.retrieveExternalEventBatchSize()`)
+3. Groups events by `aggregateRootId` into partitions
+4. Serializes each event to `MessageV1` (Avro) via `MessageFactory.createMessage(event)` and converts to `byte[]`
+5. Calls `ExternalEventProducer.sendEvents(Map<Long, List<byte[]>> partitions)`
+6. Marks sent events via `repository.markEventsSent(eventIds, sentAt)` in parallel using `threadPoolTaskExecutor` (bean name `TaskExecutorConstant.EVENT_MARKS_AS_SENT_EXECUTOR_BEAN_NAME`)
+7. Partitions the update into lists of `fineract.events.external.partition-size` to avoid exceeding the 65,535-parameter limit of `PreparedStatement`
+
+### External Events JMS Producer Configuration
+
+| Env Var | Property | Default | Description |
+|---|---|---|---|
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ENABLED` | `fineract.events.external.producer.jms.enabled` | `false` | Enable JMS event publishing |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_QUEUE_NAME` | `fineract.events.external.producer.jms.event-queue-name` | _(empty)_ | Queue name for events |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_TOPIC_NAME` | `fineract.events.external.producer.jms.event-topic-name` | _(empty)_ | Topic name (pub-sub) |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_URL` | `fineract.events.external.producer.jms.broker-url` | `tcp://127.0.0.1:61616` | Broker URL |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_USERNAME` | `fineract.events.external.producer.jms.broker-username` | _(empty)_ | |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_BROKER_PASSWORD` | `fineract.events.external.producer.jms.broker-password` | _(empty)_ | |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_PRODUCER_COUNT` | `fineract.events.external.producer.jms.producer-count` | `1` | Number of JMS producers |
+| `FINERACT_EXTERNAL_EVENTS_PRODUCER_JMS_ASYNC_SEND_ENABLED` | `fineract.events.external.producer.jms.async-send-enabled` | `false` | Non-blocking JMS send |
+| `FINERACT_EVENT_TASK_EXECUTOR_CORE_POOL_SIZE` | `fineract.events.external.producer.jms.thread-pool-task-executor-core-pool-size` | `10` | Core threads for event marking |
+| `FINERACT_EVENT_TASK_EXECUTOR_MAX_POOL_SIZE` | `fineract.events.external.producer.jms.thread-pool-task-executor-max-pool-size` | `100` | Max threads for event marking |
+
+### External Events Kafka Producer Configuration
+
+| Env Var | Property | Default | Description |
+|---|---|---|---|
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_ENABLED` | `fineract.events.external.producer.kafka.enabled` | `false` | Enable Kafka event publishing |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_BOOTSTRAP_SERVERS` | `fineract.events.external.producer.kafka.bootstrap-servers` | `localhost:9092` | Broker list |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_NAME` | `fineract.events.external.producer.kafka.topic.name` | `external-events` | Topic name |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_AUTO_CREATE` | `fineract.events.external.producer.kafka.topic.auto-create` | `true` | Create topic on startup |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_REPLICAS` | `fineract.events.external.producer.kafka.topic.replicas` | `1` | Replication factor |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TOPIC_PARTITIONS` | `fineract.events.external.producer.kafka.topic.partitions` | `10` | Kafka partition count |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_TIMEOUT_IN_SECONDS` | `fineract.events.external.producer.kafka.timeout-in-seconds` | `10` | Send timeout |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_PRODUCER_EXTRA_PROPERTIES` | `fineract.events.external.producer.kafka.producer.extra-properties` | `linger.ms=10\|batch.size=16384` | Default batching settings |
+| `FINERACT_EXTERNAL_EVENTS_KAFKA_ADMIN_EXTRA_PROPERTIES` | `fineract.events.external.producer.kafka.admin.extra-properties` | _(empty)_ | Admin client overrides |
+
+The `FineractExternalEventsProducerKafkaProperties` inner class mirrors the structure of `FineractRemoteJobMessageHandlerKafkaProperties` but is entirely separate and only used by `SendAsynchronousEventsTasklet`'s underlying `ExternalEventProducer`.
+
+---
+
+## Switching Backends
+
+To switch from Spring Events to Kafka (for example):
+
+1. Set `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED=false`
+2. Set `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_ENABLED=true`
+3. Set `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS=<brokers>`
+4. Restart all Fineract instances
+
+All three backends can technically be enabled simultaneously at the property level, but this results in duplicate message dispatch and is not supported. Only one backend should have `enabled=true` at a time.
+
+The `FineractModeProperties.isReadOnlyMode()` method returns `true` only when `readEnabled=true` and all three of `writeEnabled`, `batchWorkerEnabled`, `batchManagerEnabled` are `false`. Read-only mode instances never consume or dispatch partition messages.
+
+---
+
+## Gotchas & Invariants
+
+- **Spring Events requires co-location**: The `ApplicationEventPublishingMessageHandler` publishes within the same `ApplicationContext`. If the manager and worker beans live in separate Spring contexts (separate JVMs), messages are never received. Always disable Spring Events and use JMS or Kafka in distributed deployments.
+- **Kafka partition count vs step execution count**: The Kafka topic partition count (`FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_PARTITIONS`, default 10) must be ≥ the number of worker nodes × their consumer thread count. Under-partitioned topics starve some workers.
+- **Partition assignment by `stepExecutionId % partitions`**: The `KafkaManagerConfig` routes each `StepExecutionRequest` to a Kafka partition using `stepExecutionId % topic.getPartitions()`. Kafka topic partition count changes require recreating the topic and restarting.
+- **Manual acknowledgment**: Both `KafkaRemoteMessageListener` and `JmsBatchWorkerMessageListener` use manual acknowledgment. A partition message is acknowledged only after `StepExecutionRequestHandler.handle()` returns. If the handler throws (logged, not rethrown for Kafka), the message is still acknowledged — partition failures must be detected via Spring Batch job status, not via unacknowledged messages.
+- **`TRUSTED_PACKAGES = "*"`**: `KafkaWorkerConfig` sets `JsonDeserializer.TRUSTED_PACKAGES` to `"*"`, allowing any class to be deserialized. This is intentional but means Kafka messages must come from trusted sources.
+- **JMS prefetch = 1**: `JmsBrokerConfiguration` sets `ActiveMQPrefetchPolicy.setAll(1)`. This is critical for fair distribution: without it, one worker grabs all prefetched messages and others are starved.
+- **External events vs job messaging**: `FINERACT_EXTERNAL_EVENTS_KAFKA_*` and `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_*` are completely separate Kafka clients with different topics, consumer groups, and producers. Mixing up their env vars is a common misconfiguration.
+- **`FineractExternalEventsProperties.partitionSize`** (under `fineract.events.external.partition-size`) is unrelated to `PartitionedJobProperty.partitionSize`. The former limits the `IN` clause size when updating sent event statuses; the latter controls loan ID partition sizes for COB.

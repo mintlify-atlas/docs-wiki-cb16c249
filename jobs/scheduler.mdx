@@ -1,0 +1,267 @@
+---
+title: "Fineract Scheduler: Jobs, APIs & Audit Tables"
+sidebarTitle: "Scheduler"
+description: "Deep reference for Fineract's Quartz-backed job scheduler: JobName enum, REST endpoints, m_job and job_run_history table schemas, stuck-job retry logic, and all feature flags."
+---
+
+Apache Fineract uses a hybrid scheduling system: the Quartz `Scheduler` engine drives per-tenant cron execution, while Spring Batch (`JobRepository`, `JobLauncher`) tracks execution state and history. The two are bridged by `JobRegisterServiceImpl`, which builds Quartz `JobDetail` objects whose trigger method delegates to the Spring Batch `JobStarter`. Every job is stored in the `job` table and every run is recorded in `job_run_history`.
+
+## File Inventory
+
+| File | Package / Path | Role |
+|---|---|---|
+| `JobName.java` | `fineract-core/.../jobs/service/JobName.java` | Enum of all known job names |
+| `StepName.java` | `fineract-core/.../jobs/service/StepName.java` | Enum of Spring Batch step names |
+| `SchedulerApiResource.java` | `fineract-provider/.../jobs/api/SchedulerApiResource.java` | `GET/POST /v1/scheduler` |
+| `SchedulerJobApiResource.java` | `fineract-provider/.../jobs/api/SchedulerJobApiResource.java` | `GET/POST/PUT /v1/jobs` |
+| `SchedulerJobApiConstants.java` | `fineract-provider/.../jobs/api/SchedulerJobApiConstants.java` | String constants & response field sets |
+| `InlineJobApiResource.java` | `fineract-provider/.../jobs/api/InlineJobApiResource.java` | `POST /v1/jobs/{jobName}/inline` |
+| `SchedulerJobRunnerReadService.java` | `fineract-core/.../jobs/service/SchedulerJobRunnerReadService.java` | Read interface |
+| `SchedulerJobRunnerReadServiceImpl.java` | `fineract-provider/.../jobs/service/SchedulerJobRunnerReadServiceImpl.java` | JDBC read impl |
+| `JobRegisterService.java` | `fineract-provider/.../jobs/service/JobRegisterService.java` | Start/stop/reschedule interface |
+| `JobRegisterServiceImpl.java` | `fineract-provider/.../jobs/service/JobRegisterServiceImpl.java` | Quartz integration |
+| `ScheduledJobRunnerConfig.java` | `fineract-provider/.../jobs/ScheduledJobRunnerConfig.java` | Spring Batch `JobRepository`, `JobExplorer`, `TaskExecutorJobLauncher` beans |
+| `ScheduledJobDetail.java` | `fineract-provider/.../jobs/domain/ScheduledJobDetail.java` | JPA entity for `job` table |
+| `ScheduledJobRunHistory.java` | `fineract-provider/.../jobs/domain/ScheduledJobRunHistory.java` | JPA entity for `job_run_history` table |
+| `SchedulerServiceConstants.java` | `fineract-provider/.../jobs/service/SchedulerServiceConstants.java` | Trigger type, thread-count, status constants |
+| `StuckJobListener.java` | `fineract-provider/.../jobs/service/StuckJobListener.java` | On-startup stuck-job recovery |
+| `StuckJobExecutorServiceImpl.java` | `fineract-provider/.../jobs/service/StuckJobExecutorServiceImpl.java` | Restart logic for stuck jobs |
+| `SchedularWritePlatformServiceJpaRepositoryImpl.java` | `fineract-provider/.../jobs/service/SchedularWritePlatformServiceJpaRepositoryImpl.java` | Write-side with Resilience4j retry |
+| `JournalEntryAggregationJobConfiguration.java` | `fineract-provider/.../jobs/service/aggregationjob/` | Journal entry aggregation job wiring |
+| `application.properties` | `fineract-provider/src/main/resources/application.properties` | All env-var defaults for jobs |
+
+---
+
+## `JobName` Enum — Complete Reference
+
+Defined in `fineract-core/src/main/java/org/apache/fineract/infrastructure/jobs/service/JobName.java`. The enum constant is used as the `job-name` key in `PartitionedJobProperty` configuration and as a display string via `toString()`.
+
+| Enum Constant | Display Name String |
+|---|---|
+| `UPDATE_LOAN_ARREARS_AGEING` | `Update Loan Arrears Ageing` |
+| `APPLY_ANNUAL_FEE_FOR_SAVINGS` | `Apply Annual Fee For Savings` |
+| `APPLY_HOLIDAYS_TO_LOANS` | `Apply Holidays To Loans` |
+| `POST_INTEREST_FOR_SAVINGS` | `Post Interest For Savings` |
+| `TRANSFER_FEE_CHARGE_FOR_LOANS` | `Transfer Fee For Loans From Savings` |
+| `ACCOUNTING_RUNNING_BALANCE_UPDATE` | `Update Accounting Running Balances` |
+| `PAY_DUE_SAVINGS_CHARGES` | `Pay Due Savings Charges` |
+| `APPLY_CHARGE_TO_OVERDUE_LOAN_INSTALLMENT` | `Apply penalty to overdue loans` |
+| `EXECUTE_STANDING_INSTRUCTIONS` | `Execute Standing Instruction` |
+| `ADD_ACCRUAL_ENTRIES` | `Add Accrual Transactions` |
+| `UPDATE_NPA` | `Update Non Performing Assets` |
+| `UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS` | `Update Deposit Accounts Maturity details` |
+| `TRANSFER_INTEREST_TO_SAVINGS` | `Transfer Interest To Savings` |
+| `ADD_PERIODIC_ACCRUAL_ENTRIES` | `Add Periodic Accrual Transactions` |
+| `RECALCULATE_INTEREST_FOR_LOAN` | `Recalculate Interest For Loans` |
+| `GENERATE_RD_SCEHDULE` | `Generate Mandatory Savings Schedule` |
+| `GENERATE_LOANLOSS_PROVISIONING` | `Generate Loan Loss Provisioning` |
+| `POST_DIVIDENTS_FOR_SHARES` | `Post Dividends For Shares` |
+| `UPDATE_SAVINGS_DORMANT_ACCOUNTS` | `Update Savings Dormant Accounts` |
+| `ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_LOANS_WITH_INCOME_POSTED_AS_TRANSACTIONS` | `Add Accrual Transactions For Loans With Income Posted As Transactions` |
+| `EXECUTE_REPORT_MAILING_JOBS` | `Execute Report Mailing Jobs` |
+| `UPDATE_SMS_OUTBOUND_WITH_CAMPAIGN_MESSAGE` | `Update SMS Outbound with Campaign Message` |
+| `SEND_MESSAGES_TO_SMS_GATEWAY` | `Send Messages to SMS Gateway` |
+| `GET_DELIVERY_REPORTS_FROM_SMS_GATEWAY` | `Get Delivery Reports from SMS Gateway` |
+| `GENERATE_ADHOC_CLIENT_SCHEDULE` | `Generate AdhocClient Schedule` |
+| `UPDATE_EMAIL_OUTBOUND_WITH_CAMPAIGN_MESSAGE` | `Update Email Outbound with campaign message` |
+| `EXECUTE_EMAIL` | `Execute Email` |
+| `UPDATE_TRIAL_BALANCE_DETAILS` | `Update Trial Balance Details` |
+| `EXECUTE_DIRTY_JOBS` | `Execute All Dirty Jobs` |
+| `INCREASE_BUSINESS_DATE_BY_1_DAY` | `Increase Business Date by 1 day` |
+| `INCREASE_COB_DATE_BY_1_DAY` | `Increase COB Date by 1 day` |
+| `LOAN_COB` | `Loan COB` |
+| `LOAN_DELINQUENCY_CLASSIFICATION` | `Loan Delinquency Classification` |
+| `SEND_ASYNCHRONOUS_EVENTS` | `Send Asynchronous Events` |
+| `PURGE_EXTERNAL_EVENTS` | `Purge External Events` |
+| `PURGE_PROCESSED_COMMANDS` | `Purge Processed Commands` |
+| `ACCRUAL_ACTIVITY_POSTING` | `Accrual Activity Posting` |
+| `ADD_PERIODIC_ACCRUAL_ENTRIES_FOR_SAVINGS_WITH_INCOME_POSTED_AS_TRANSACTIONS` | `Add Accrual Transactions For Savings` |
+| `JOURNAL_ENTRY_AGGREGATION` | `Journal Entry Aggregation` |
+| `WORKING_CAPITAL_LOAN_COB_JOB` | `Working Capital Loan COB` |
+
+`StepName.java` defines two step-level enum values used within Spring Batch step configuration:
+
+| Enum Constant | Usage |
+|---|---|
+| `PURGE_PROCESSED_COMMANDS_STEP` | Step name in Purge Processed Commands job |
+| `SEND_ASYNCHRONOUS_EVENTS_STEP` | Step name in Send Asynchronous Events job |
+
+---
+
+## REST API Reference
+
+### `SchedulerApiResource` — `/v1/scheduler`
+
+Located in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/api/SchedulerApiResource.java`.
+
+| Method | Path | Command | Permission | Description |
+|---|---|---|---|---|
+| `GET` | `/v1/scheduler` | — | `READ_SCHEDULER` | Returns `{"active": true/false}` — whether Quartz is running |
+| `POST` | `/v1/scheduler?command=start` | `start` | `ALL_FUNCTIONS` or `UPDATE_SCHEDULER` | Calls `JobRegisterService.startScheduler()`; also re-fires misfired jobs |
+| `POST` | `/v1/scheduler?command=stop` | `stop` | `ALL_FUNCTIONS` or `UPDATE_SCHEDULER` | Calls `JobRegisterService.pauseScheduler()` |
+
+`SchedulerDetailData` is a simple data class with a single boolean `active` field. The response parameter set is `SCHEDULER_DETAIL_RESPONSE_DATA_PARAMETERS = {"active"}`.
+
+### `SchedulerJobApiResource` — `/v1/jobs`
+
+Located in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/api/SchedulerJobApiResource.java`. Jobs can be addressed by numeric `jobId` **or** by `shortName` (a unique short identifier stored in `job.short_name`).
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/jobs` | List all jobs via `SchedulerJobRunnerReadService.findAllJobDetails()` |
+| `GET` | `/v1/jobs/{jobId}` | Get one job by numeric ID |
+| `GET` | `/v1/jobs/short-name/{shortName}` | Get one job by `shortName` |
+| `GET` | `/v1/jobs/{jobId}/runhistory` | Paginated run history (`offset`, `limit`, `orderBy`, `sortOrder` query params) |
+| `GET` | `/v1/jobs/short-name/{shortName}/runhistory` | Same but by shortName |
+| `POST` | `/v1/jobs/{jobId}?command=executeJob` | Trigger immediate execution; requires `EXECUTEJOB_SCHEDULER` or `ALL_FUNCTIONS`; only works when `fineract.mode.batch-manager-enabled=true` |
+| `POST` | `/v1/jobs/short-name/{shortName}?command=executeJob` | Same but by shortName |
+| `PUT` | `/v1/jobs/{jobId}` | Update `displayName`, `cronExpression`, or `active` status; calls `JobRegisterService.rescheduleJob()` if cron or active changes |
+| `PUT` | `/v1/jobs/short-name/{shortName}` | Same but by shortName |
+
+**Response data parameters** (`JOB_DETAIL_RESPONSE_DATA_PARAMETERS`): `jobId`, `displayName`, `nextRunTime`, `initializingError`, `cronExpression`, `active`, `currentlyRunning`, `lastRunHistory`.
+
+**History response parameters** (`JOB_HISTORY_RESPONSE_DATA_PARAMETERS`): `id`, `version`, `jobRunStartTime`, `jobRunEndTime`, `status`, `jobRunErrorMessage`, `triggerType`, `jobRunErrorLog`.
+
+The `executeJob` path creates a `CommandWrapper` via `CommandWrapperBuilder.executeSchedulerJob(jobId)` and routes through the command bus (`PortfolioCommandSourceWritePlatformService`), which is eventually handled by `ExecuteJobCommandHandler`.
+
+### `InlineJobApiResource` — `/v1/jobs/{jobName}/inline`
+
+Located in `fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/api/InlineJobApiResource.java`.
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/v1/jobs/{jobName}/inline` | Runs a job inline (synchronously in the request thread); used primarily for `LOAN_COB` catch-up. Body size is capped by `fineract.api.body-item-size-limit.inline-loan-cob` (env: `FINERACT_API_REQUEST_BODY_SIZE_LIMIT_INLINE_COB`, default `1000`). Returns `LoanIdsResponseDTO` serialized via `DefaultToApiJsonSerializer`. |
+
+The command is routed via `CommandWrapperBuilder.executeInlineJob(jobName)`.
+
+---
+
+## `SchedulerJobRunnerReadService`
+
+Interface in `fineract-core/src/main/java/org/apache/fineract/infrastructure/jobs/service/SchedulerJobRunnerReadService.java`. Implemented by `SchedulerJobRunnerReadServiceImpl` (JDBC-backed, `@Transactional(readOnly = true)`).
+
+| Method | SQL Target | Notes |
+|---|---|---|
+| `findAllJobDetails()` | `ScheduledJobDetailRepository.getAllData()` | JPA projection |
+| `retrieveOne(idType, identifier)` | `getDataById(Long)` or `getDataByShortName(String)` | Throws `JobNotFoundException` |
+| `retrieveJobHistory(idType, identifier, searchParameters)` | `job JOIN job_run_history` via JDBC | Paginated via `PaginationHelper` |
+| `retrieveId(idType, identifier)` | `findIdByShortName(String)` for SHORT_NAME | Throws `JobNotFoundException` |
+| `isUpdatesAllowed()` | `SELECT display_name FROM job WHERE currently_running=true AND updates_allowed=false` | Throws `OperationNotAllowedException` if any blocking job is running |
+
+---
+
+## Database Tables
+
+### `job` Table
+
+Mapped by `ScheduledJobDetail` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/domain/ScheduledJobDetail.java`).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | BIGINT PK | Auto-increment |
+| `name` | VARCHAR | Full job name string (from `JobName.toString()`) |
+| `display_name` | VARCHAR | Human-readable name, editable via API |
+| `short_name` | VARCHAR UNIQUE | Short identifier (`job_short_name_key` constraint); used in `short-name/{shortName}` endpoints |
+| `node_id` | INT | Fineract node that owns this job (`FINERACT_NODE_ID`) |
+| `cron_expression` | VARCHAR | Standard Quartz cron expression |
+| `create_time` | TIMESTAMP | |
+| `task_priority` | SMALLINT | Quartz trigger priority |
+| `group_name` | VARCHAR | Quartz job group |
+| `previous_run_start_time` | TIMESTAMP | |
+| `next_run_time` | TIMESTAMP | Computed by Quartz trigger |
+| `job_key` | VARCHAR | Quartz job key string |
+| `initializing_errorlog` | VARCHAR | Error encountered during Quartz scheduler registration |
+| `is_active` | BOOLEAN | Whether cron trigger is active |
+| `currently_running` | BOOLEAN | Set true when execution starts, false on completion |
+| `updates_allowed` | BOOLEAN | If false and `currently_running`, blocks other updates via `isUpdatesAllowed()` |
+| `scheduler_group` | SMALLINT | |
+| `is_misfired` | BOOLEAN | Quartz misfire flag |
+| `is_mismatched_job` | BOOLEAN | Set when node ID doesn't match |
+
+### `job_run_history` Table
+
+Mapped by `ScheduledJobRunHistory` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/domain/ScheduledJobRunHistory.java`).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | BIGINT PK | |
+| `job_id` | BIGINT FK | References `job.id` |
+| `version` | BIGINT | Incremented per execution attempt |
+| `start_time` | TIMESTAMP | |
+| `end_time` | TIMESTAMP | |
+| `status` | VARCHAR | `success` or `failed` (see `SchedulerServiceConstants.STATUS_SUCCESS/STATUS_FAILED`) |
+| `error_message` | VARCHAR | Short error description |
+| `trigger_type` | VARCHAR | `cron` or `application` (see `SchedulerServiceConstants.TRIGGER_TYPE_CRON/TRIGGER_TYPE_APPLICATION`) |
+| `error_log` | LONGTEXT | Full stack trace on failure |
+
+---
+
+## Job Scheduling Engine
+
+`ScheduledJobRunnerConfig` (annotated `@EnableBatchProcessing`) wires up:
+- `JobRepositoryFactoryBean` → `JobRepository` (isolation `ISOLATION_READ_COMMITTED`, serializer `Jackson2ExecutionContextStringSerializer`)
+- `JobExplorerFactoryBean` → `JobExplorer`
+- `TaskExecutorJobLauncher` → `JobLauncher`
+- `FineractDataFieldMaxValueIncrementerFactory` — overrides the default Spring 6 MariaDB incrementer which is incompatible with Spring Batch 4.x
+
+`JobRegisterServiceImpl` creates a dedicated Quartz `Scheduler` per `scheduler_group` value using `SchedulerFactoryBean`. It registers each `ScheduledJobDetail` as a `MethodInvokingJobDetailFactoryBean` whose target method is `JobStarter.run(...)`. The static `SCHEDULERS` map (`HashMap<String, Scheduler>`) is keyed by scheduler name. When a job is triggered manually and has no pre-existing scheduler, a temporary scheduler named `"temp" + scheduledJobDetail.getId()` is created and cleaned up by `SchedulerStopListener`.
+
+Trigger types tracked in `SchedulerServiceConstants`:
+- `TRIGGER_TYPE_CRON = "cron"` — scheduled execution
+- `TRIGGER_TYPE_APPLICATION = "application"` — manual via API
+
+---
+
+## Feature Flags and Environment Variables
+
+All sourced from `fineract-provider/src/main/resources/application.properties`.
+
+| Property Key | Env Var | Default | Effect |
+|---|---|---|---|
+| `fineract.job.stuck-retry-threshold` | `FINERACT_JOB_STUCK_RETRY_THRESHOLD` | `5` | Maximum number of retry attempts before `StuckJobExecutorServiceImpl` gives up |
+| `fineract.job.loan-cob-enabled` | `FINERACT_JOB_LOAN_COB_ENABLED` | `true` | Enables/disables `LOAN_COB` job registration; checked in `FineractProperties.FineractJobProperties.loanCobEnabled` |
+| `fineract.job.journal-entry-aggregation.enabled` | `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_ENABLED` | `true` | Gates `JournalEntryAggregationJobConfiguration` via `@ConditionalOnProperty` |
+| `fineract.job.journal-entry-aggregation.chunk-size` | `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_CHUNK_SIZE` | `2000` | Items per chunk in aggregation job |
+| `fineract.job.journal-entry-aggregation.exclude-recent-N-days` | `FINERACT_JOB_JOURNAL_ENTRY_AGGREGATION_EXCLUDE_RECENT_N_DAYS` | `1` | Days to exclude from aggregation window |
+| `fineract.mode.batch-manager-enabled` | `FINERACT_MODE_BATCH_MANAGER_ENABLED` | `true` | Enables `StuckJobListener`, `ManagerConfig`, and all manager-side message handler conditions |
+| `fineract.mode.batch-worker-enabled` | `FINERACT_MODE_BATCH_WORKER_ENABLED` | `true` | Enables `WorkerConfig` and `MessageHandlerConfig` |
+
+The `FineractJobProperties` class (inner static class in `FineractProperties`) aggregates `stuckRetryThreshold`, `loanCobEnabled`, and `journalEntryAggregation`.
+
+---
+
+## Stuck-Job Recovery
+
+`StuckJobListener` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/jobs/service/StuckJobListener.java`) implements `ApplicationListener<ContextRefreshedEvent>` and is only registered when `fineract.mode.batch-manager-enabled=true`. On every application start, it:
+
+1. Queries all tenants via `TenantDetailsService.findAllTenants()`
+2. For each tenant, calls `JobExecutionRepository.getStuckJobNames(namedParameterJdbcTemplate)` to find Spring Batch `STARTED` executions that never completed
+3. Authenticates as the system user (`AppUserRepositoryWrapper.fetchSystemUser()`) via `SecurityContextHolder`
+4. Delegates each stuck job name to `StuckJobExecutorService.resumeStuckJob(jobName)`
+
+`StuckJobExecutorServiceImpl` distinguishes two cases:
+
+- **Tasklet jobs** — calls `JobOperator.restart(stuckJobId)` directly for each stuck execution ID
+- **Partitioned jobs** — detected via `PartitionedJob.existsByJobName(jobName)`:
+  1. Waits (polling 1 second) until all partitions of the stuck execution have completed (`JobExecutionRepository.getNotCompletedPartitionsCount`)
+  2. Opens a new transaction and calls `JobExecutionRepository.updateJobStatusToFailed(stuckJobId, partitionerStepName)`
+  3. Calls `JobOperator.restart(stuckJobId)` to create a fresh execution
+
+The `stuckRetryThreshold` from `FineractJobProperties` defines the upper bound on retry attempts tracked externally.
+
+---
+
+## `SchedularWritePlatformServiceJpaRepositoryImpl` — Resilience4j Integration
+
+This service (path `fineract-provider/.../jobs/service/SchedularWritePlatformServiceJpaRepositoryImpl.java`) uses `@Retry(name = "processJobDetailForExecution", fallbackMethod = "fallbackProcessJobDetailForExecution")` from `io.github.resilience4j.retry.annotation.Retry` on the `processJobDetailForExecution` method that updates `job.currently_running`. The retry config name is `"processJobDetailForExecution"` and is configured in the standard Resilience4j `application.properties` tree.
+
+---
+
+## Gotchas & Invariants
+
+- **Node ID isolation**: `ScheduledJobDetail.nodeId` must match `FINERACT_NODE_ID` for a job to be scheduled on a given node. Jobs registered with a different node ID are marked `is_mismatched_job = true`.
+- **`updates_allowed = false`**: Some jobs set `updates_allowed = false` to block concurrent updates while running. `SchedulerJobRunnerReadServiceImpl.isUpdatesAllowed()` queries this flag and throws `OperationNotAllowedException` if violated.
+- **Quartz trigger misfires**: If the scheduler was suspended and a trigger fired during the pause, `is_misfired` is set to `true`. When `startScheduler()` is called, `SchedulerDetail.executeInstructionForMisfiredJobs` is checked; if true, all misfired active jobs are immediately executed.
+- **Temp schedulers**: Each ad-hoc job execution creates a `"temp{jobId}"` Quartz scheduler that must be removed by `SchedulerStopListener` after execution, otherwise it leaks a thread pool.
+- **`short_name` uniqueness**: The `job_short_name_key` constraint means any migration adding a new job must supply a globally unique `short_name`.
+- **`LOAN_COB` inline size**: The `InlineJobApiResource` body is limited by `FINERACT_API_REQUEST_BODY_SIZE_LIMIT_INLINE_COB` (default 1000). Exceeding it returns HTTP 400.

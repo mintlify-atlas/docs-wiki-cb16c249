@@ -1,0 +1,385 @@
+---
+title: "Fineract Docker Compose Files and Environment Reference"
+sidebarTitle: "Docker Compose"
+description: "Complete reference for all 17 Fineract docker-compose variants, every env file in config/docker/env/, service specs, healthchecks, and JVM tuning for local dev and CI."
+---
+
+Fineract ships 17 `docker-compose*.yml` files at the repository root plus reusable service fragments under `config/docker/compose/` and 20 environment-variable files under `config/docker/env/`. Each top-level compose file assembles a specific deployment topology by extending the canonical fragments and layering env files. All files carry the header **"FOR TESTING PURPOSES ONLY! NOT SUITABLE FOR PRODUCTION USAGE!"**
+
+---
+
+## All `docker-compose*.yml` Files
+
+| File | Purpose |
+|---|---|
+| `docker-compose.yml` | Default single-node: PostgreSQL + Fineract, ports 8443 + 5000 |
+| `docker-compose-postgresql.yml` | Explicit PostgreSQL variant (same as default but named) |
+| `docker-compose-postgresql-kafka.yml` | Manager + 2 Workers + PostgreSQL + Kafka (`apache/kafka:4.2.0-rc2`) |
+| `docker-compose-postgresql-activemq.yml` | Manager + 2 Workers + PostgreSQL + ActiveMQ |
+| `docker-compose-postgresql-kafka-msk.yml` | PostgreSQL + Kafka pointing at AWS MSK endpoints |
+| `docker-compose-postgresql-test.yml` | PostgreSQL stack used by CI integration tests |
+| `docker-compose-postgresql-test-activemq.yml` | PostgreSQL + ActiveMQ stack for CI |
+| `docker-compose-mysql.yml` | MySQL variant |
+| `docker-compose-mysql-test.yml` | MySQL CI test variant |
+| `docker-compose-mariadb.yml` | MariaDB variant |
+| `docker-compose-mariadb-test.yml` | MariaDB CI test variant |
+| `docker-compose-oauth2-test.yml` | OAuth2 test stack |
+| `docker-compose-twofactor-test.yml` | Two-factor authentication test stack |
+| `docker-compose-development.yml` | Full observability stack: Loki + Prometheus + Grafana + Tempo + Fineract |
+| `docker-compose-custom.yml` | Uses `fineract-custom` image built by `:custom:docker:jibDockerBuild` |
+| `docker-compose-community-app.yml` | Includes Mifos Community web UI container |
+| `docker-compose-web-app.yml` | Alternative web-app frontend variant |
+
+---
+
+## Default `docker-compose.yml`
+
+The default file wires `db` (PostgreSQL) and `fineract` using `extends` to pull in the canonical service specs, then adds port mappings and health-check ordering.
+
+```yaml
+# docker-compose.yml
+services:
+  db:
+    extends:
+      file: ./config/docker/compose/postgresql.yml
+      service: postgresql
+
+  fineract:
+    extends:
+      file: ./config/docker/compose/fineract.yml
+      service: fineract
+    ports:
+      - "8443:8443"   # HTTPS API
+      - "5000:5000"   # JDWP remote debug
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - ./config/docker/env/fineract.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-postgresql.env
+```
+
+Env files are merged in order; later files override earlier ones for the same key.
+
+---
+
+## `config/docker/compose/fineract.yml` — Canonical Fineract Service
+
+```yaml
+services:
+  fineract:
+    image: fineract:latest
+    user: "${FINERACT_USER:-1000}:${FINERACT_GROUP:-1000}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${PWD}/config/docker/logback/logback-override.xml:/app/logback-override.xml
+      - ${PWD}/config/docker/aws/etc/credentials:/etc/aws/credentials:ro
+      - ${PWD}/build/fineract/logs:/var/logs/fineract:rw
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+    healthcheck:
+      test: ["CMD", "sh", "-c",
+             "while ! nc -z localhost 8443; do sleep 1; done"]
+      timeout: 1s
+      retries: 60
+```
+
+Key details:
+- **Image**: `fineract:latest` — built by `./gradlew :fineract-provider:jibDockerBuild`
+- **User**: UID/GID resolved from `FINERACT_USER` / `FINERACT_GROUP` (default `1000:1000`)
+- **Logback override**: `config/docker/logback/logback-override.xml` is mounted at `/app/logback-override.xml`
+- **AWS credentials**: `config/docker/aws/etc/credentials` mounted read-only at `/etc/aws/credentials`
+- **Log directory**: `build/fineract/logs` mapped to `/var/logs/fineract`
+- **`/tmp` tmpfs**: 256 MB, `nosuid`, used by `FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER=/tmp`
+- **Health check**: polls `nc -z localhost 8443` every second, up to 60 retries
+
+---
+
+## `config/docker/compose/postgresql.yml` — Canonical PostgreSQL Service
+
+```yaml
+services:
+  postgresql:
+    image: postgres:18.3
+    volumes:
+      - ${PWD}/config/docker/postgresql/docker-entrypoint-initdb.d/01-init.sh:
+          /docker-entrypoint-initdb.d/01-init.sh:Z,ro
+    restart: always
+    env_file:
+      - ${PWD}/config/docker/env/postgresql.env
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-d", "postgres", "-U", "root"]
+      timeout: 10s
+      retries: 10
+    ports:
+      - "5432:5432"
+```
+
+- **Image**: `postgres:18.3`
+- **Init script**: `config/docker/postgresql/docker-entrypoint-initdb.d/01-init.sh` creates databases and grants
+- **Health check**: uses `pg_isready` targeting user `root` (set by `POSTGRES_USER=root` in `postgresql.env`)
+- **Port**: `5432:5432`
+
+Other compose files substitute `mariadb` (`image: mariadb:12.2`) or `mysql` as the `db` service in the same pattern.
+
+---
+
+## `config/docker/compose/` — All Fragment Files
+
+| File | Purpose |
+|---|---|
+| `fineract.yml` | Canonical Fineract service definition (image, user, volumes, healthcheck) |
+| `postgresql.yml` | PostgreSQL 18.3 service with init script |
+| `mariadb.yml` | MariaDB service |
+| `activemq.yml` | Apache ActiveMQ broker service |
+| `fineract-custom.yml` | Fineract service using `fineract-custom` image |
+| `logging-loki.yml` | Loki log aggregation service |
+| `observability.yml` | Loki + Prometheus + Grafana + Tempo services |
+
+---
+
+## All 20 Environment Files in `config/docker/env/`
+
+### `fineract-common.env` — Master Defaults
+
+The most important env file; sets HikariCP pool, tenant database bootstrap, JVM flags, and JDWP debug.
+
+| Variable | Default Value | Effect |
+|---|---|---|
+| `FINERACT_USER` | `1000` | UID for container process |
+| `FINERACT_GROUP` | `1000` | GID for container process |
+| `FINERACT_HIKARI_MINIMUM_IDLE` | `3` | HikariCP minimum idle connections |
+| `FINERACT_HIKARI_MAXIMUM_POOL_SIZE` | `10` | HikariCP max pool size |
+| `FINERACT_HIKARI_IDLE_TIMEOUT` | `60000` | Connection idle timeout (ms) |
+| `FINERACT_HIKARI_CONNECTION_TIMEOUT` | `20000` | Connection acquisition timeout (ms) |
+| `FINERACT_HIKARI_TEST_QUERY` | `SELECT 1` | Validation query |
+| `FINERACT_HIKARI_AUTO_COMMIT` | `true` | HikariCP auto-commit |
+| `FINERACT_SERVER_SSL_ENABLED` | `true` | Enables TLS on port 8443 |
+| `FINERACT_HIKARI_USERNAME` | `root` | Default DB username (overridden by DB-specific files) |
+| `FINERACT_HIKARI_PASSWORD` | `skdcnwauicn2ucnaecasdsajdnizucawencascdca` | Default DB password |
+| `FINERACT_HIKARI_DS_PROPERTIES_CACHE_PREP_STMTS` | `true` | MySQL/MariaDB prepared statement cache |
+| `FINERACT_HIKARI_DS_PROPERTIES_PREP_STMT_CACHE_SIZE` | `250` | Max cached prepared statements |
+| `FINERACT_HIKARI_DS_PROPERTIES_PREP_STMT_CACHE_SQL_LIMIT` | `2048` | Max SQL length to cache |
+| `FINERACT_HIKARI_DS_PROPERTIES_REWRITE_BATCHED_STATEMENTS` | `true` | MySQL batched INSERT rewriting |
+| `FINERACT_HIKARI_DS_PROPERTIES_LOG_SLOW_QUERIES` | `true` | Log slow queries |
+| `FINERACT_DEFAULT_TENANTDB_CONN_PARAMS` | _(empty)_ | Extra JDBC connection params |
+| `FINERACT_DEFAULT_TENANTDB_TIMEZONE` | `Asia/Kolkata` | Tenant DB timezone |
+| `FINERACT_DEFAULT_TENANTDB_IDENTIFIER` | `default` | Tenant identifier string |
+| `FINERACT_DEFAULT_TENANTDB_NAME` | `fineract_default` | Tenant schema/database name |
+| `FINERACT_DEFAULT_TENANTDB_DESCRIPTION` | `Default Demo Tenant` | Tenant display name |
+| `FINERACT_DEFAULT_TENANTDB_HOSTNAME` | `db` | Tenant DB hostname (Docker service name) |
+| `FINERACT_DEFAULT_TENANTDB_PWD` | `skdcnwauicn2ucnaecasdsajdnizucawencascdca` | Tenant DB password |
+| `FINERACT_DEFAULT_MASTER_PASSWORD` | `fineract` | Master encryption password |
+| `FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE` | `health,info,prometheus` | Actuator endpoints exposed |
+| `FINERACT_MANAGEMENT_METRICS_TAGS_APPLICATION` | `fineract` | Micrometer tag `application` |
+| `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED` | `true` | Use Spring events for job dispatch |
+| `FINERACT_INSECURE_HTTP_CLIENT` | `true` | Skip TLS verification on HTTP client calls |
+| `FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER` | `/tmp` | Root path for uploaded files |
+| `SPRING_PROFILES_ACTIVE` | `test,diagnostics` | Active Spring profiles |
+| `OTEL_SERVICE_NAME` | `fineract` | OpenTelemetry service name |
+| `JAVA_TOOL_OPTIONS` | `-Xmx1G -XX:MinRAMPercentage=25 -XX:MaxRAMPercentage=80 -XX:TieredStopAtLevel=1 -XX:+UseContainerSupport -XX:+UseStringDeduplication -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5000 ...` | JVM startup flags including JDWP debug on port 5000 |
+
+### Database-Specific Env Files
+
+| File | Key Variables Set |
+|---|---|
+| `fineract-postgresql.env` | `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.postgresql.Driver`, `FINERACT_HIKARI_JDBC_URL=jdbc:postgresql://db:5432/fineract_tenants`, username `postgres`, port `5432` |
+| `fineract-mysql.env` | `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=com.mysql.cj.jdbc.Driver`, `FINERACT_HIKARI_JDBC_URL=jdbc:mysql://db:3306/fineract_tenants`, port `3306` |
+| `fineract-mariadb.env` | `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.mariadb.jdbc.Driver`, `FINERACT_HIKARI_JDBC_URL=jdbc:mariadb://db:3306/fineract_tenants`, port `3306` |
+| `postgresql.env` | `POSTGRES_USER=root`, `POSTGRES_PASSWORD=...`, `FINERACT_DB_USER=postgres`, `FINERACT_TENANTS_DB_NAME=fineract_tenants`, `FINERACT_TENANT_DEFAULT_DB_NAME=fineract_default` |
+| `mysql.env` | `MYSQL_ROOT_PASSWORD=skdcnwauicn2ucnaecasdsajdnizucawencascdca` |
+| `mariadb.env` | `MARIADB_ROOT_PASSWORD=mysql` |
+
+### Node and Mode Env Files
+
+| File | Key Variables Set |
+|---|---|
+| `fineract.env` | `FINERACT_NODE_ID=1` — single-node, combined manager+worker mode |
+| `fineract-manager.env` | `FINERACT_NODE_ID=1`, `FINERACT_MODE_BATCH_MANAGER_ENABLED=true`, `FINERACT_MODE_BATCH_WORKER_ENABLED=false`, `LOAN_COB_CHUNK_SIZE=10`, `LOAN_COB_PARTITION_SIZE=10`, `LOAN_COB_POLL_INTERVAL=1000`, `OTEL_SERVICE_NAME=fineract-manager` |
+| `fineract-worker.env` | `FINERACT_NODE_ID=2`, `FINERACT_MODE_BATCH_MANAGER_ENABLED=false`, `FINERACT_MODE_BATCH_WORKER_ENABLED=true`, `FINERACT_LIQUIBASE_ENABLED=false`, `OTEL_SERVICE_NAME=fineract-worker` |
+
+### Messaging Env Files
+
+| File | Key Variables Set |
+|---|---|
+| `activemq.env` | Disables Spring events, enables JMS: `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_ENABLED=true`, `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_JMS_BROKER_URL=tcp://activemq:61616`, external events via JMS topic `events` |
+| `kafka-client.env` | Enables Kafka handler: `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_BOOTSTRAP_SERVERS=kafka:9092`, `FINERACT_REMOTE_JOB_MESSAGE_HANDLER_KAFKA_TOPIC_NAME=job-topic`, external events to Kafka topic `external-events` |
+| `kafka-server.env` | KRaft-mode Kafka: `KAFKA_PROCESS_ROLES=controller,broker`, `KAFKA_NODE_ID=0`, `KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092` |
+| `kafka-client-msk.env` | Same as `kafka-client.env` but with MSK IAM SASL authentication and public MSK broker endpoints |
+
+### Observability and Cloud Env Files
+
+| File | Key Variables Set |
+|---|---|
+| `aws.env` | `AWS_EC2_METADATA_DISABLED=true`, `AWS_ENDPOINT_URL=http://localstack:4666`, `FINERACT_AWS_REGION_STATIC=us-east-1`, credential profile at `/etc/aws/credentials` |
+| `cloudwatch.env` | `FINERACT_MANAGEMENT_CLOUDWATCH_ENABLED=true`, namespace `fineract`, region `us-east-1`, step `1m` |
+| `prometheus.env` | `FINERACT_MANAGEMENT_PROMETHEUS_ENABLED=true` |
+| `tracing.env` | `FINERACT_MANAGEMENT_TRACIING_ENABLED=true`, `FINERACT_MANAGEMENT_METRICS_DISTRIBUTION_HTTP_SERVER_REQUESTS=true` |
+| `oltp.env` | `FINERACT_MANAGEMENT_OLTP_ENABLED=true`, traces exported to `http://tempo:4318/v1/traces` (Grafana Tempo) |
+| `debug.env` | Overrides `JAVA_TOOL_OPTIONS` with `Xmx2G`, `-XX:+UnlockDiagnosticVMOptions`, `-XX:+DebugNonSafepoints`; also has a commented JFR recording example |
+
+---
+
+## Env File Composition Pattern
+
+Top-level compose files layer env files from general to specific:
+
+```
+fineract-common.env   ← base: pool, tenant bootstrap, JVM flags
+fineract-postgresql.env  ← DB driver + JDBC URL
+fineract.env          ← node ID (single-node case)
+```
+
+For the manager/worker split:
+
+```
+fineract-manager.env  ← node ID + manager flags
+fineract-common.env   ← pool + JVM
+fineract-postgresql.env
+kafka-client.env      ← or activemq.env
+```
+
+Later files in the `env_file:` list override earlier ones when the same variable appears in both.
+
+---
+
+## Manager/Worker Split: `docker-compose-postgresql-kafka.yml`
+
+```yaml
+services:
+  kafka:
+    image: "apache/kafka:4.2.0-rc2"
+    ports: ["9092:9092"]
+    env_file: [./config/docker/env/kafka-server.env]
+
+  db:
+    extends: { file: ./config/docker/compose/postgresql.yml, service: postgresql }
+
+  fineract-manager:
+    extends: { file: ./config/docker/compose/fineract.yml, service: fineract }
+    ports: ["8443:8443"]
+    depends_on:
+      db: { condition: service_healthy }
+      kafka: { condition: service_started }
+    env_file:
+      - ./config/docker/env/fineract-manager.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-postgresql.env
+      - ./config/docker/env/kafka-client.env
+
+  fineract-worker:
+    extends: { file: ./config/docker/compose/fineract.yml, service: fineract }
+    deploy:
+      mode: replicated
+      replicas: 2
+    ports: ["8444-8445:8443"]
+    depends_on:
+      fineract-manager: { condition: service_healthy }
+    env_file:
+      - ./config/docker/env/fineract-worker.env
+      - ./config/docker/env/fineract-common.env
+      - ./config/docker/env/fineract-postgresql.env
+      - ./config/docker/env/kafka-client.env
+```
+
+The manager node exposes port 8443; workers expose 8444–8445 (2 replicas). Workers set `FINERACT_LIQUIBASE_ENABLED=false` to prevent concurrent schema migration.
+
+The ActiveMQ variant (`docker-compose-postgresql-activemq.yml`) uses the same manager/worker topology but substitutes `activemq.env` for `kafka-client.env` and adds an ActiveMQ broker service from `config/docker/compose/activemq.yml`.
+
+---
+
+## Development Stack: `docker-compose-development.yml`
+
+The development compose adds a full observability stack (Loki, Prometheus, Grafana, Tempo) and routes all container logs through the Loki Docker logging driver.
+
+```yaml
+x-logging: &default-logging
+  driver: loki
+  options:
+    loki-url: 'http://localhost:3100/api/prom/push'
+    loki-pipeline-stages: |
+      - multiline:
+          firstline: '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}.\d{3}'
+```
+
+The `fineract` container is named `fineract-development` and adds a Docker network alias `fineract-server`. Env file stack includes `aws.env`, `tracing.env`, `oltp.env`, `prometheus.env`, and `debug.env` (2 GB heap, JDWP on port 5000).
+
+---
+
+## JVM Options Breakdown (`JAVA_TOOL_OPTIONS` in `fineract-common.env`)
+
+```
+-Xmx1G                          # Hard heap ceiling: 1 GB
+-XX:MinRAMPercentage=25         # Minimum heap as % of container RAM
+-XX:MaxRAMPercentage=80         # Maximum heap as % of container RAM (80%)
+-XX:TieredStopAtLevel=1         # Faster startup: skip C2 JIT compilation
+-XX:+UseContainerSupport        # Respect cgroup memory limits
+-XX:+UseStringDeduplication     # Reduce GC pressure from duplicate strings
+-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5000
+                                # JDWP remote debug on port 5000 (non-suspending)
+--add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED
+--add-opens=java.base/java.lang=ALL-UNNAMED
+... (additional module opens for Spring / Hibernate)
+```
+
+The `debug.env` file overrides `JAVA_TOOL_OPTIONS` with `-Xmx2G -Xms2G` and JFR flags for profiling.
+
+---
+
+## Health Check Detail
+
+The `fineract.yml` health check tests TCP reachability on port 8443 using `nc`:
+
+```bash
+nc -z localhost 8443
+```
+
+- **Timeout**: 1 second per attempt
+- **Retries**: 60 (effectively waits up to 60 seconds for startup)
+
+Downstream services that use `depends_on: fineract-manager: condition: service_healthy` will block until this check passes.
+
+---
+
+## Starting Specific Compose Stacks
+
+<Steps>
+  <Step title="Default PostgreSQL single-node">
+    ```bash
+    docker compose up
+    # API: https://localhost:8443/fineract-provider/
+    # Debug: localhost:5000
+    ```
+  </Step>
+
+  <Step title="Manager + Worker + Kafka">
+    ```bash
+    docker compose -f docker-compose-postgresql-kafka.yml up
+    # Manager: https://localhost:8443
+    # Workers: https://localhost:8444, https://localhost:8445
+    ```
+  </Step>
+
+  <Step title="Manager + Worker + ActiveMQ">
+    ```bash
+    docker compose -f docker-compose-postgresql-activemq.yml up
+    ```
+  </Step>
+
+  <Step title="Development (full observability)">
+    ```bash
+    docker compose -f docker-compose-development.yml up
+    # Grafana: http://localhost:3000
+    # Prometheus: http://localhost:9090
+    ```
+  </Step>
+
+  <Step title="Custom extensions image">
+    ```bash
+    ./gradlew :custom:docker:jibDockerBuild
+    docker compose -f docker-compose-custom.yml up
+    ```
+  </Step>
+</Steps>

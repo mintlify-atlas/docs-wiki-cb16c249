@@ -1,0 +1,404 @@
+---
+title: "Document Management: Files Attached to Entities"
+sidebarTitle: "Document Management"
+description: "Deep reference for Apache Fineract's document management subsystem: JPA entities, REST endpoints, CQRS handlers, service contracts, DTOs, business events, and exceptions."
+---
+
+The document management subsystem in the `fineract-document` module lets callers attach arbitrary files (PDFs, images, spreadsheets, etc.) to any first-class Fineract entity—clients, loans, savings accounts, groups, staff, and client identifiers. Two parallel APIs exist: a general-purpose **Documents API** backed by `DocumentApiResource` and a legacy **Images API** backed by `ImagesApiResource` that was kept for backward compatibility and is now `@Deprecated`. Both delegate to `ContentStoreService` for the actual byte storage; the database rows only record metadata and a storage path, never file bytes.
+
+## File Inventory
+
+| Path (relative to `fineract-document/src/main/java`) | Role |
+|---|---|
+| `…/documentmanagement/domain/Document.java` | JPA entity, `m_document` table |
+| `…/documentmanagement/domain/Image.java` | JPA entity, `m_image` table |
+| `…/documentmanagement/domain/DocumentRepository.java` | Spring Data repository for `Document` |
+| `…/documentmanagement/domain/ImageRepository.java` | Spring Data repository for `Image` |
+| `…/documentmanagement/api/DocumentApiResource.java` | JAX-RS REST resource, path `/v1/{entityType}/{entityId}/documents` |
+| `…/documentmanagement/api/ImagesApiResource.java` | JAX-RS REST resource, path `/v1/{entityType}/{entityId}/images` (`@Deprecated`) |
+| `…/documentmanagement/api/FileUploadValidator.java` | Validates multipart upload prerequisites |
+| `…/documentmanagement/api/DocumentApiConstants.java` | Path/form-param constant strings |
+| `…/documentmanagement/api/ImageApiConstants.java` | Image-specific query-param constants |
+| `…/documentmanagement/service/DocumentWritePlatformService.java` | Write interface |
+| `…/documentmanagement/service/DocumentWritePlatformServiceImpl.java` | Write implementation |
+| `…/documentmanagement/service/DocumentReadPlatformService.java` | Read interface |
+| `…/documentmanagement/service/DocumentReadPlatformServiceImpl.java` | Read implementation |
+| `…/documentmanagement/service/ImageWritePlatformService.java` | Image write interface |
+| `…/documentmanagement/service/ImageWritePlatformServiceImpl.java` | Image write implementation |
+| `…/documentmanagement/service/ImageReadPlatformService.java` | Image read interface |
+| `…/documentmanagement/service/ImageReadPlatformServiceImpl.java` | Image read implementation |
+| `…/documentmanagement/handler/DocumentCreateCommandHandler.java` | CQRS handler |
+| `…/documentmanagement/handler/DocumentUpdateCommandHandler.java` | CQRS handler |
+| `…/documentmanagement/handler/DocumentDeleteCommandHandler.java` | CQRS handler |
+| `…/documentmanagement/handler/ImageCreateCommandHandler.java` | CQRS handler |
+| `…/documentmanagement/handler/ImageDeleteCommandHandler.java` | CQRS handler |
+| `…/documentmanagement/command/DocumentCreateCommand.java` | Command wrapper |
+| `…/documentmanagement/command/DocumentUpdateCommand.java` | Command wrapper |
+| `…/documentmanagement/command/DocumentDeleteCommand.java` | Command wrapper |
+| `…/documentmanagement/command/ImageCreateCommand.java` | Command wrapper |
+| `…/documentmanagement/command/ImageDeleteCommand.java` | Command wrapper |
+| `…/documentmanagement/data/DocumentData.java` | Read DTO |
+| `…/documentmanagement/data/DocumentContent.java` | Binary-content wrapper returned on download |
+| `…/documentmanagement/data/DocumentCreateRequest.java` | Validated request object |
+| `…/documentmanagement/data/DocumentCreateResponse.java` | Response (resourceId + resourceIdentifier) |
+| `…/documentmanagement/data/DocumentUpdateRequest.java` | Validated update request |
+| `…/documentmanagement/data/DocumentUpdateResponse.java` | Response |
+| `…/documentmanagement/data/DocumentDeleteRequest.java` | Validated delete request |
+| `…/documentmanagement/data/DocumentDeleteResponse.java` | Response |
+| `…/documentmanagement/data/ImageCreateRequest.java` | Image-specific create request |
+| `…/documentmanagement/data/ImageCreateResponse.java` | Image create response |
+| `…/documentmanagement/data/ImageDeleteRequest.java` | Image delete request |
+| `…/documentmanagement/data/ImageDeleteResponse.java` | Image delete response |
+| `…/documentmanagement/mapping/DocumentMapper.java` | MapStruct mapper: `Document` → `DocumentData` / `DocumentContent` |
+| `…/documentmanagement/exception/DocumentNotFoundException.java` | 404-style exception |
+| `…/documentmanagement/exception/DocumentInvalidRequestException.java` | Domain-rule violation exception |
+| `…/event/business/domain/document/DocumentBusinessEvent.java` | Base business event |
+| `…/event/business/domain/document/DocumentCreatedBusinessEvent.java` | Post-create notification |
+| `…/event/business/domain/document/DocumentDeletedBusinessEvent.java` | Post-delete notification |
+
+---
+
+## Domain Entities
+
+### `Document` — table `m_document`
+
+Defined in `org.apache.fineract.infrastructure.documentmanagement.domain.Document`. Uses Spring Data JDBC (`@Table`, `@Column`, `@Id`); it does **not** extend `AbstractPersistableCustom`.
+
+| Column (`@Column`) | Java field | Type | Notes |
+|---|---|---|---|
+| `id` | `id` | `Long` | `@Id`, surrogate PK |
+| `parent_entity_type` | `parentEntityType` | `String` | Logical entity name (e.g. `"clients"`) |
+| `parent_entity_id` | `parentEntityId` | `Long` | FK to the owning entity row |
+| `name` | `name` | `String` | Display name (defaults to `fileName` if not provided) |
+| `file_name` | `fileName` | `String` | Original file name from the multipart upload |
+| `size` | `size` | `Long` | File size in bytes |
+| `type` | `type` | `String` | MIME type string |
+| `description` | `description` | `String` | Optional free-text description |
+| `location` | `location` | `String` | Storage-backend path returned by `ContentStoreService.upload()` |
+| `storage_type_enum` | `storageType` | `Integer` | `1` = FILE_SYSTEM, `2` = S3 (from `ContentStoreType`) |
+
+Lombok annotations: `@Getter`, `@Setter`, `@NoArgsConstructor`, `@AllArgsConstructor`, `@Accessors(chain = true)`, `@FieldNameConstants`.
+
+### `Image` — table `m_image`
+
+Defined in `org.apache.fineract.infrastructure.documentmanagement.domain.Image`. Much sparser than `Document`; it stores only the storage location and type. The entity-to-image link is maintained externally via `EntityImageIdAdapter` (an injectable SPI adapter) rather than a foreign key column on `m_image` itself.
+
+| Column | Java field | Type | Notes |
+|---|---|---|---|
+| `id` | `id` | `Long` | `@Id` |
+| `location` | `location` | `String` | Storage path in `ContentStoreService` |
+| `storage_type_enum` | `storageType` | `Integer` | Same enum values as `Document` |
+
+---
+
+## Entity Types (parentEntityType values)
+
+The `@Tag` Javadoc on `DocumentApiResource` enumerates the officially supported `entityType` URL segments:
+
+| URL segment | Entity |
+|---|---|
+| `clients` | Client records |
+| `staff` | Staff records |
+| `loans` | Loan accounts |
+| `savings` | Savings accounts |
+| `client_identifiers` | Client identity documents |
+| `groups` | Groups |
+
+The value is stored as-is in `m_document.parent_entity_type`. No database-level enum or FK constraint restricts it; any string can be stored. `DocumentRepository.findAllByParentEntityTypeAndParentEntityId` queries by exact string match.
+
+---
+
+## REST API
+
+### `DocumentApiResource`
+
+Base path: `/v1/{entityType}/{entityId}/documents`  
+Class: `org.apache.fineract.infrastructure.documentmanagement.api.DocumentApiResource`  
+Component model: JAX-RS `@Component`, `@RequiredArgsConstructor`, uses `CommandDispatcher` for writes.
+
+| Method | Path | Produces | Summary |
+|---|---|---|---|
+| `GET` | `/v1/{entityType}/{entityId}/documents` | `application/json` | List all `DocumentData` for the entity |
+| `GET` | `/v1/{entityType}/{entityId}/documents/{documentId}` | `application/json` | Retrieve single `DocumentData` |
+| `GET` | `/v1/{entityType}/{entityId}/documents/{documentId}/attachment` | `application/octet-stream` | Download raw bytes; uses `StreamResponseUtil.ok()` with `DISPOSITION_TYPE_ATTACHMENT` |
+| `POST` | `/v1/{entityType}/{entityId}/documents` | `application/json` | Create document (multipart/form-data). Mandatory: `file`, `description`. Optional: `name`. Validates with `FileUploadValidator`, detects MIME via `ContentDetectorManager` if part has no media type. |
+| `PUT` | `/v1/{entityType}/{entityId}/documents/{documentId}` | `application/json` | Update metadata and/or file bytes (multipart/form-data). |
+| `DELETE` | `/v1/{entityType}/{entityId}/documents/{documentId}` | — | Delete document and its stored bytes. |
+
+All write operations go through `CommandDispatcher.dispatch()` → the appropriate `CommandHandler` → `DocumentWritePlatformService`.
+
+Form parameters defined in `DocumentApiConstants`:
+
+| Constant | Value |
+|---|---|
+| `DOCUMENT_API_PARAM_ENTITY_TYPE` | `"entityType"` |
+| `DOCUMENT_API_PARAM_ENTITY_ID` | `"entityId"` |
+| `DOCUMENT_API_PARAM_DOCUMENT_ID` | `"documentId"` |
+| `DOCUMENT_API_PARAM_FILE` | `"file"` |
+| `DOCUMENT_API_PARAM_NAME` | `"name"` |
+| `DOCUMENT_API_PARAM_DESCRIPTION` | `"description"` |
+
+### `ImagesApiResource`
+
+Base path: `/v1/{entityType}/{entityId}/images`  
+Class: `org.apache.fineract.infrastructure.documentmanagement.api.ImagesApiResource`  
+Marked `@Deprecated` — "left for backward compatibility only, could be unified with documents".
+
+| Method | Consumes | Summary |
+|---|---|---|
+| `GET` | — | Retrieve image; supports `maxWidth`, `maxHeight`, `output` query params. Returns base64-encoded data URL by default, or raw octet-stream when `output=octet\|inline_octet` or `Accept: application/octet-stream`. Applies `ImageResizeContentProcessor` → `Base64EncoderContentProcessor` → `DataUrlEncoderContentProcessor` pipeline on the fly. |
+| `POST` (multipart) | `multipart/form-data` | Create image from raw binary upload. Validates with `FileUploadValidator`. |
+| `POST` (text) | `text/plain`, `text/html`, `application/json` | Create image from data-URL body. Applies `DataUrlDecoderContentProcessor` → `Base64DecoderContentProcessor`. |
+| `PUT` (multipart) | `multipart/form-data` | Update image (delegates to multipart POST). |
+| `PUT` (text) | `text/plain`, `text/html`, `application/json` | Update image from data-URL body. |
+| `DELETE` | — | Delete image. |
+
+Query parameter constants in `ImageApiConstants`:
+
+| Constant | Value |
+|---|---|
+| `IMAGE_API_PARAM_MAX_WIDTH` | `"maxWidth"` |
+| `IMAGE_API_PARAM_MAX_HEIGHT` | `"maxHeight"` |
+| `IMAGE_API_PARAM_OUTPUT` | `"output"` |
+| `IMAGE_API_VALUE_OUTPUT_INLINE_OCTET` | `"inline_octet"` |
+| `IMAGE_API_VALUE_ENCODING_BASE64` | `"base64"` |
+
+---
+
+## Service Contracts
+
+### `DocumentWritePlatformService`
+
+Interface: `org.apache.fineract.infrastructure.documentmanagement.service.DocumentWritePlatformService`  
+Implementation: `DocumentWritePlatformServiceImpl` (annotated `@Service`, `@Transactional` on all methods).
+
+| Method | Signature | Behaviour |
+|---|---|---|
+| `createDocument` | `DocumentCreateResponse createDocument(DocumentCreateRequest)` | Builds storage path as `documents/{entityType}/{entityId}/{fileName}`, calls `ContentStoreService.upload()`, saves `Document`, fires `DocumentCreatedBusinessEvent`. |
+| `updateDocument` | `DocumentUpdateResponse updateDocument(DocumentUpdateRequest)` | Loads existing `Document` by `id`, optionally deletes old file and re-uploads, patches fields, saves. |
+| `deleteDocument` | `DocumentDeleteResponse deleteDocument(DocumentDeleteRequest)` | Loads document, calls `ContentStoreService.delete()`, deletes DB row, fires `DocumentDeletedBusinessEvent`. |
+
+Storage path format: `String.join(delimiter, "documents", entityType, entityId.toString(), fileName)` where `delimiter` is `ContentStoreService.getDelimiter()` (`"/"`). Constant prefix `"documents"` is a private static field `STORE_PREFIX` in `DocumentWritePlatformServiceImpl`.
+
+### `DocumentReadPlatformService`
+
+Interface: `org.apache.fineract.infrastructure.documentmanagement.service.DocumentReadPlatformService`  
+Implementation: `DocumentReadPlatformServiceImpl`.
+
+| Method | Signature | Notes |
+|---|---|---|
+| `retrieveAllDocuments` | `List<DocumentData> retrieveAllDocuments(String entityType, Long entityId)` | Delegates to `DocumentRepository.findAllByParentEntityTypeAndParentEntityId` + `DocumentMapper.map(Document)`. |
+| `retrieveDocument(Long)` | `DocumentData retrieveDocument(Long id)` | By surrogate PK only; throws `DocumentNotFoundException(id)` if absent. |
+| `retrieveDocument(String,Long,Long)` | `DocumentData retrieveDocument(String entityType, Long entityId, Long documentId)` | Scoped lookup via `DocumentRepository.findByIdAndParentEntityTypeAndParentEntityId`. |
+| `retrieveDocumentContent` | `DocumentContent retrieveDocumentContent(String entityType, Long entityId, Long documentId)` | Returns `DocumentContent` wrapping an `InputStream` from `ContentStoreService.download(doc.getLocation())`. |
+
+### `ImageWritePlatformService`
+
+Interface: `org.apache.fineract.infrastructure.documentmanagement.service.ImageWritePlatformService`  
+Implementation: `ImageWritePlatformServiceImpl`.
+
+| Method | Signature | Notes |
+|---|---|---|
+| `createImage` | `ImageCreateResponse createImage(ImageCreateRequest)` | Normalises entity type (`staff` or `clients`). Defaults `fileName` to `UUID.randomUUID() + ".jpg"` if absent. Storage path prefix is `"images"`. Uses `EntityImageIdAdapter` to resolve existing image row; replaces it if present. |
+| `deleteImage` | `ImageDeleteResponse deleteImage(ImageDeleteRequest)` | Nulls the entity's image FK via `EntityImageIdAdapter.set(entityId, null)`, deletes file, deletes `Image` row. |
+
+### `ImageReadPlatformService`
+
+Interface: `org.apache.fineract.infrastructure.documentmanagement.service.ImageReadPlatformService`  
+Implementation: `ImageReadPlatformServiceImpl`.
+
+| Method | Returns | Notes |
+|---|---|---|
+| `retrieveImage(String entityType, Long entityId)` | `DocumentContent` | Finds the first matching `EntityImageIdAdapter`, resolves image ID, loads `Image`, downloads bytes from store, populates `DocumentContent` including `contentType` (via `ContentDetectorManager`) and `format` (file extension via `FilenameUtils.getExtension`). |
+
+---
+
+## CQRS Command Handlers
+
+All handlers are in `org.apache.fineract.infrastructure.documentmanagement.handler`. Each extends `CommandHandler<REQUEST, RESPONSE>` and is annotated with `@Component`, `@Retry`, `@Transactional`.
+
+| Handler | Command Class | Payload Type | Resilience4j name |
+|---|---|---|---|
+| `DocumentCreateCommandHandler` | `DocumentCreateCommand` | `DocumentCreateRequest` | `commandDocumentCreate` |
+| `DocumentUpdateCommandHandler` | `DocumentUpdateCommand` | `DocumentUpdateRequest` | `commandDocumentUpdate` |
+| `DocumentDeleteCommandHandler` | `DocumentDeleteCommand` | `DocumentDeleteRequest` | `commandDocumentDelete` |
+| `ImageCreateCommandHandler` | `ImageCreateCommand` | `ImageCreateRequest` | `commandImageCreate` |
+| `ImageDeleteCommandHandler` | `ImageDeleteCommand` | `ImageDeleteRequest` | `commandImageDelete` |
+
+Command classes (`DocumentCreateCommand`, etc.) are thin wrappers: `class DocumentCreateCommand extends Command<DocumentCreateRequest> {}`. They carry no logic — just the typed payload. The `CommandDispatcher` in `DocumentApiResource` dispatches them and returns a `Supplier<RESPONSE>`.
+
+---
+
+## Data Transfer Objects
+
+### `DocumentData`
+
+`org.apache.fineract.infrastructure.documentmanagement.data.DocumentData` — mirrors every column in `m_document`.
+
+| Field | Type |
+|---|---|
+| `id` | `Long` |
+| `parentEntityType` | `String` |
+| `parentEntityId` | `Long` |
+| `name` | `String` |
+| `fileName` | `String` |
+| `size` | `Long` |
+| `type` | `String` |
+| `location` | `String` |
+| `description` | `String` |
+| `storageType` | `Integer` |
+
+### `DocumentContent`
+
+`org.apache.fineract.infrastructure.documentmanagement.data.DocumentContent` — returned by `retrieveDocumentContent` and `retrieveImage`. Wraps the raw byte stream so the REST layer can stream bytes to the HTTP response without loading them into memory.
+
+| Field | Type | Notes |
+|---|---|---|
+| `displayName` | `String` | Human-facing name (mapped from `Document.name`) |
+| `fileName` | `String` | Actual file name on disk/S3 |
+| `contentType` | `String` | MIME type |
+| `format` | `String` | File extension (e.g. `"jpg"`) |
+| `size` | `Long` | Byte count |
+| `stream` | `InputStream` | `@JsonIgnore @Hidden` — not serialised to JSON |
+
+### Request / Response DTOs
+
+| DTO | Key Fields | Bean Validation |
+|---|---|---|
+| `DocumentCreateRequest` | `entityType`, `entityId`, `name`, `description`, `fileName`, `size`, `type`, `stream` | `@NotNull` on `entityType`, `entityId`, `size`; `@Size(max=250)` on names; `@Min(1)` on `size` |
+| `DocumentCreateResponse` | `resourceId` (Long), `resourceIdentifier` (String) | None |
+| `DocumentUpdateRequest` | `id`, `entityType`, `entityId`, `name`, `description`, `fileName`, `size`, `type`, `stream` | Same constraints as create |
+| `DocumentUpdateResponse` | `resourceId`, `resourceIdentifier` | None |
+| `DocumentDeleteRequest` | `id`, `entityType`, `entityId` | `@NotNull` on all three |
+| `DocumentDeleteResponse` | `resourceId`, `resourceIdentifier` | None |
+| `ImageCreateRequest` | `entityType`, `entityId`, `fileName`, `size`, `type`, `stream` | `@Pattern(regexp="^(image/gif|image/jpeg|image/png)$")` on `type` |
+| `ImageCreateResponse` | `resourceId`, `resourceIdentifier` | None |
+| `ImageDeleteRequest` | `entityType`, `entityId` | `@NotNull` on both |
+| `ImageDeleteResponse` | `resourceId`, `resourceIdentifier` | None |
+
+---
+
+## `DocumentMapper`
+
+`org.apache.fineract.infrastructure.documentmanagement.mapping.DocumentMapper` is a MapStruct interface compiled at build time.
+
+```java
+@Mapper(componentModel = SPRING, injectionStrategy = CONSTRUCTOR)
+public interface DocumentMapper {
+    DocumentData map(Document source);  // direct field-by-field
+
+    @Mapping(source = "source.type",     target = "contentType")
+    @Mapping(source = "source.name",     target = "displayName")
+    @Mapping(source = "source.fileName", target = "fileName")
+    @Mapping(source = "source.size",     target = "size")
+    @Mapping(ignore = true,              target = "format")
+    @Mapping(source = "stream",          target = "stream")
+    DocumentContent map(Document source, InputStream stream);
+}
+```
+
+Note that `format` is **ignored** in the `Document → DocumentContent` mapping; it is populated later by `ImageReadPlatformServiceImpl` via `FilenameUtils.getExtension`.
+
+---
+
+## Business Events
+
+| Event Class | Type String | Trigger |
+|---|---|---|
+| `DocumentCreatedBusinessEvent` | `"DocumentCreatedBusinessEvent"` | End of `DocumentWritePlatformServiceImpl.createDocument()`, after DB save |
+| `DocumentDeletedBusinessEvent` | `"DocumentDeletedBusinessEvent"` | End of `DocumentWritePlatformServiceImpl.deleteDocument()`, after DB delete |
+
+Both extend `DocumentBusinessEvent` which extends `AbstractBusinessEvent<DocumentData>`. `getCategory()` returns `"Document"`. `getAggregateRootId()` returns `get().getId()` (the `Document` PK). There is no `DocumentUpdatedBusinessEvent` — the `updateDocument` method has a TODO noting this omission.
+
+---
+
+## `FileUploadValidator`
+
+`org.apache.fineract.infrastructure.documentmanagement.api.FileUploadValidator`
+
+Validates four preconditions for multipart uploads using `DataValidatorBuilder`:
+
+1. `Content-Length` header is not blank and is greater than 0.
+2. `InputStream` (the `file` part body) is not null.
+3. `FormDataContentDisposition` (the file part headers) is not null.
+4. `FormDataBodyPart` (the file part metadata) is not null.
+
+Throws `PlatformApiDataValidationException` (via `throwValidationErrors()`) on any failure. Called from both `DocumentApiResource.createDocument()` and `ImagesApiResource.createImage()`.
+
+---
+
+## Exceptions
+
+Package: `org.apache.fineract.infrastructure.documentmanagement.exception`
+
+| Class | Supertype | Error code | When thrown |
+|---|---|---|---|
+| `DocumentNotFoundException` | `AbstractPlatformResourceNotFoundException` | `error.msg.document.id.invalid` | Document row not found by ID, or not found for the given `entityType`/`entityId` combination |
+| `DocumentInvalidRequestException` | `AbstractPlatformDomainRuleException` | `error.msg.document.request.invalid` | Generic domain-rule violation in image write operations; wraps the underlying exception |
+
+`DocumentNotFoundException` has two constructors:
+- `DocumentNotFoundException(Long id)` — for global ID lookup
+- `DocumentNotFoundException(String entityType, Long entityId, Long id)` — for scoped lookup with entity context
+
+---
+
+## Document Upload Flow
+
+```mermaid
+sequenceDiagram
+    participant Client as HTTP Client
+    participant API as DocumentApiResource
+    participant FUV as FileUploadValidator
+    participant CDM as ContentDetectorManager
+    participant CD as CommandDispatcher
+    participant DCH as DocumentCreateCommandHandler
+    participant SVC as DocumentWritePlatformServiceImpl
+    participant CSS as ContentStoreService
+    participant Repo as DocumentRepository
+    participant Bus as BusinessEventNotifierService
+
+    Client->>API: POST /v1/{entityType}/{entityId}/documents (multipart)
+    API->>FUV: validate(fileSize, is, fileDetails, filePart)
+    FUV-->>API: ok (or throws PlatformApiDataValidationException)
+    API->>CDM: detect(ContentDetectorContext{fileName}) if no media type
+    CDM-->>API: ContentDetectorContext{mimeType}
+    API->>API: build DocumentCreateCommand{DocumentCreateRequest}
+    API->>CD: dispatcher.dispatch(command)
+    CD->>DCH: handle(command)
+    DCH->>SVC: createDocument(request)
+    SVC->>SVC: compute path = "documents/{entityType}/{entityId}/{fileName}"
+    SVC->>CSS: upload(path, stream, mimeType)
+    CSS->>CSS: preUploadContentPolicy.check() [traversal + whitelist]
+    CSS->>CSS: write bytes to filesystem / S3
+    CSS->>CSS: postUploadContentPolicy.check() [MIME verification]
+    CSS-->>SVC: storedPath
+    SVC->>Repo: save(Document{...storedPath})
+    Repo-->>SVC: Document{id=...}
+    SVC->>Bus: notifyPostBusinessEvent(DocumentCreatedBusinessEvent)
+    SVC-->>DCH: DocumentCreateResponse{resourceId, resourceIdentifier}
+    DCH-->>CD: response
+    CD-->>API: Supplier<DocumentCreateResponse>
+    API-->>Client: 200 OK {resourceId, resourceIdentifier}
+```
+
+---
+
+## Connections and Dependencies
+
+- **`ContentStoreService`** — injected into both `DocumentWritePlatformServiceImpl` and `DocumentReadPlatformServiceImpl`. Determines `storageType` (`getType().getValue()`) recorded in `m_document.storage_type_enum`.
+- **`CommandDispatcher`** (from `fineract-command`) — routes `DocumentCreateCommand`, `DocumentUpdateCommand`, `DocumentDeleteCommand`, `ImageCreateCommand`, `ImageDeleteCommand` to their handlers.
+- **`EntityImageIdAdapter`** (SPI) — injected as `List<EntityImageIdAdapter>` in `ImageWritePlatformServiceImpl` and `ImageReadPlatformServiceImpl`. Implementations live outside `fineract-document` (in `fineract-provider`) and bridge `m_image` to the owning entity (e.g. client's `image_id` FK).
+- **`BusinessEventNotifierService`** — receives `DocumentCreatedBusinessEvent` and `DocumentDeletedBusinessEvent` for downstream consumers (hooks, external event buses).
+- **`ContentDetectorManager`** (→ `TikaContentDetector`) — used in `DocumentApiResource.createDocument()` as a fallback MIME detector if the multipart body part declares no media type.
+
+---
+
+## Gotchas and Invariants
+
+- `m_image` has no `parent_entity_type` or `parent_entity_id` columns; the entity ↔ image relationship is fully owned by the concrete `EntityImageIdAdapter` implementation outside this module.
+- `DocumentWritePlatformServiceImpl.updateDocument()` does **not** fire a business event (noted as a TODO in the source).
+- The storage path on update: if the new `fileName` differs from the existing `doc.getLocation()` (case-insensitive `Strings.CI.equals`), the old file is deleted and re-uploaded under the new path. If `fileName` is null but `stream` is non-null, bytes are re-uploaded to the existing `location`.
+- `ImageWritePlatformServiceImpl.createImage()` normalises `entityType`: only `"staff"` and `"clients"` are accepted; everything else is passed through unchanged. The storage path segment always uses `"clients"` for client images (`DEFAULT_ENTITY_TYPE`).
+- `ImagesApiResource` is `@Deprecated` and wires directly to `ContentProcessor` beans (resize, encode/decode). Do not extend the images API; route new functionality through `DocumentApiResource` instead.
+- `FileUploadValidator` enforces `Content-Length > 0`, not a file-size maximum. Maximum size enforcement is done inside the `SizeContentProcessor` pipeline in the content store layer.
+- `DocumentRepository` extends `ListCrudRepository` and `QueryByExampleExecutor` — it does **not** extend `JpaRepository`. Queries use Spring Data JDBC, not JPA.

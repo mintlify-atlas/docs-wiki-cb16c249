@@ -1,0 +1,314 @@
+---
+title: "Fineract Batch API: Strategies, Transactions, and Dependencies"
+sidebarTitle: "Batch API"
+description: "Deep dive into BatchApiResource, BatchRequest/BatchResponse fields, all 70+ CommandStrategy classes, ResolutionHelper dependency chaining, and transaction modes."
+---
+
+The Fineract Batch API allows multiple logical HTTP operations to be submitted in a single HTTP round-trip. It maps each item in a JSON array to an internal `CommandStrategy`, executes them in dependency order, and returns a consolidated response array. The entry point is `BatchApiResource` (`fineract-core/src/main/java/org/apache/fineract/batch/api/BatchApiResource.java`) at `POST /api/v1/batches`. The orchestration layer is `BatchApiServiceImpl` (`fineract-core/src/main/java/org/apache/fineract/batch/service/BatchApiServiceImpl.java`), and per-request routing is handled by `CommandStrategyProvider` (`fineract-core/src/main/java/org/apache/fineract/batch/command/CommandStrategyProvider.java`).
+
+---
+
+## `BatchApiResource` Endpoint
+
+```java
+@Path("/v1/batches")
+@Component
+@Tag(name = "Batch API", description = "...")
+public class BatchApiResource {
+
+    @POST
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    public List<BatchResponse> handleBatchRequests(
+        @DefaultValue("false") @QueryParam("enclosingTransaction") boolean enclosingTransaction,
+        List<BatchRequest> requestList,
+        @Context UriInfo uriInfo)
+```
+
+**Key behaviors:**
+- `context.authenticatedUser()` is called first to enforce authentication
+- The `enclosingTransaction` query parameter controls whether all batch items run in one shared transaction
+- When the instance type check fails (e.g. running in READ-ONLY mode), `InvalidInstanceTypeMethodException` is thrown
+- Delegates to `service.handleBatchRequestsWithEnclosingTransaction()` or `service.handleBatchRequestsWithoutEnclosingTransaction()` based on the flag
+
+---
+
+## `BatchRequest` and `BatchResponse`
+
+### `BatchRequest`
+`fineract-core/src/main/java/org/apache/fineract/batch/domain/BatchRequest.java`
+
+```java
+@Data @NoArgsConstructor @Accessors(chain = true)
+public class BatchRequest {
+    private Long requestId;       // Unique ID within this batch; used for dependency references
+    private String relativeUrl;   // e.g. "v1/clients" or "v1/loans/$.clientId"
+    private String method;        // "GET", "POST", "PUT", "DELETE"
+    private Set<Header> headers;  // Optional; includes Idempotency-Key for per-item idempotency
+    private Long reference;       // requestId of parent this item depends on (null = root)
+    private String body;          // JSON string body for POST/PUT; may contain "$.fieldName" references
+}
+```
+
+`Header` class is in `fineract-core/src/main/java/org/apache/fineract/batch/domain/Header.java` — it is a simple `name`/`value` pair.
+
+### `BatchResponse`
+`fineract-core/src/main/java/org/apache/fineract/batch/domain/BatchResponse.java`
+
+```java
+@Data @NoArgsConstructor @Accessors(chain = true)
+public class BatchResponse {
+    private Long requestId;      // Mirrors the requestId from BatchRequest
+    private Integer statusCode;  // HTTP status (200, 400, 404, etc.)
+    private Set<Header> headers; // Response headers from the inner operation
+    private String body;         // Serialized JSON response body (string-encoded)
+}
+```
+
+---
+
+## `CommandStrategy` Interface
+
+`fineract-core/src/main/java/org/apache/fineract/batch/command/CommandStrategy.java`
+
+```java
+public interface CommandStrategy {
+    BatchResponse execute(BatchRequest batchRequest, UriInfo uriInfo);
+}
+```
+
+Each strategy receives a fully resolved `BatchRequest` (with dependency placeholders already substituted) and produces a `BatchResponse`. Strategies internally call the same resource methods that direct HTTP requests use — e.g. `LoansApiResource`, `ClientsApiResource` — injecting the `UriInfo` from the outer batch context.
+
+---
+
+## `CommandStrategyProvider` — Strategy Registry
+
+`fineract-core/src/main/java/org/apache/fineract/batch/command/CommandStrategyProvider.java`
+
+`CommandStrategyProvider` maintains a static `ConcurrentHashMap<CommandContext, String>` (Spring bean names) populated at construction in the `init()` method. Lookup occurs via `getCommandStrategy(CommandContext)`, which first tries exact match then iterates with `CommandContext.matcher()` regex matching.
+
+URL patterns use these regex constants:
+- `NUMBER_REGEX` = `\d+`
+- `UUID_PARAM_REGEX` = `[\w\d-]+`
+- `OPTIONAL_QUERY_PARAM_REGEX` = `(\?([\\w-]+=[^&]+)(?:&[\\w-]+=[^&]+)*)?`
+- `MANDATORY_QUERY_PARAM_REGEX` = `(\?([\\w-]+=[^&]+)(?:&[\\w-]+=[^&]+)*)`
+- `OPTIONAL_COMMAND_PARAM_REGEX` = `(\?command=[\w\-]+)?`
+- `MANDATORY_COMMAND_PARAM_REGEX` = `\?command=[\w\-]+`
+- `ALPHANUMBERIC_WITH_UNDERSCORE_REGEX` = `[a-zA-Z0-9_]*`
+
+`UnknownCommandStrategy` (`fineract-core/src/main/java/org/apache/fineract/batch/command/internal/UnknownCommandStrategy.java`) is returned when no match is found — it returns an error response.
+
+---
+
+## Exhaustive Command Strategy Table
+
+All strategy files are in `fineract-provider/src/main/java/org/apache/fineract/batch/command/internal/` unless otherwise noted.
+
+| Bean Name | Class File | Relative URL Pattern | HTTP Method | Operation |
+|---|---|---|---|---|
+| `createClientCommandStrategy` | `CreateClientCommandStrategy.java` | `v1/clients` | POST | Create client |
+| `updateClientCommandStrategy` | `UpdateClientCommandStrategy.java` | `v1/clients/{id}` | PUT | Update client |
+| `activateClientCommandStrategy` | `ActivateClientCommandStrategy.java` | `v1/clients/{id}?command=activate` | POST | Activate client |
+| `applyLoanCommandStrategy` | `ApplyLoanCommandStrategy.java` | `v1/loans` | POST | Submit loan application |
+| `applyWorkingCapitalLoanCommandStrategy` | `ApplyWorkingCapitalLoanCommandStrategy.java` | `v1/working-capital-loans` | POST | Submit working capital loan application |
+| `getLoanByIdCommandStrategy` | `GetLoanByIdCommandStrategy.java` | `v1/loans/{id}` | GET | Retrieve loan by numeric ID |
+| `getLoanByExternalIdCommandStrategy` | `GetLoanByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}` | GET | Retrieve loan by external UUID |
+| `modifyLoanApplicationCommandStrategy` | `ModifyLoanApplicationCommandStrategy.java` | `v1/loans/{id}` | PUT | Modify loan application |
+| `modifyLoanApplicationByExternalIdCommandStrategy` | `ModifyLoanApplicationByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}` | PUT | Modify by external ID |
+| `modifyWorkingCapitalLoanApplicationCommandStrategy` | `ModifyWorkingCapitalLoanApplicationCommandStrategy.java` | `v1/working-capital-loans/{id}` | PUT | Modify working capital loan |
+| `modifyWorkingCapitalLoanApplicationByExternalIdCommandStrategy` | `ModifyWorkingCapitalLoanApplicationByExternalIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}` | PUT | Modify working capital by external ID |
+| `deleteWorkingCapitalLoanApplicationCommandStrategy` | `DeleteWorkingCapitalLoanApplicationCommandStrategy.java` | `v1/working-capital-loans/{id}` | DELETE | Delete working capital loan application |
+| `deleteWorkingCapitalLoanApplicationByExternalIdCommandStrategy` | `DeleteWorkingCapitalLoanApplicationByExternalIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}` | DELETE | Delete by external ID |
+| `approveLoanCommandStrategy` | `ApproveLoanCommandStrategy.java` | `v1/loans/{id}?command=approve` | POST | Approve loan |
+| `disburseLoanCommandStrategy` | `DisburseLoanCommandStrategy.java` | `v1/loans/{id}?command=disburse` | POST | Disburse loan |
+| `disburseToSavingsCommandStrategy` | `DisburseToSavingsCommandStrategy.java` | `v1/loans/{id}?command=disburseToSavings` | POST | Disburse to savings account |
+| `loanStateTransistionsByExternalIdCommandStrategy` | `LoanStateTransistionsByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}?command=...` | POST | Any state transition by external ID |
+| `stateTransitionWorkingCapitalLoanCommandStrategy` | `StateTransitionWorkingCapitalLoanCommandStrategy.java` | `v1/working-capital-loans/{id}?command=...` | POST | State transition for working capital loan |
+| `stateTransitionWorkingCapitalLoanByExternalIdCommandStrategy` | `StateTransitionWorkingCapitalLoanByExternalIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}?command=...` | POST | State transition by external ID |
+| `createTransactionLoanCommandStrategy` | `CreateTransactionLoanCommandStrategy.java` | `v1/loans/{id}/transactions?command=...` | POST | Create loan transaction (repayment, etc.) |
+| `createTransactionByLoanExternalIdCommandStrategy` | `CreateTransactionByLoanExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/transactions?command=...` | POST | Create transaction by external loan ID |
+| `createWorkingCapitalTransactionLoanCommandStrategy` | `CreateWorkingCapitalTransactionLoanCommandStrategy.java` | `v1/working-capital-loans/{id}/transactions?command=...` | POST | Working capital loan transaction |
+| `createWorkingCapitalTransactionByLoanExternalIdCommandStrategy` | `CreateWorkingCapitalTransactionByLoanExternalIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}/transactions?command=...` | POST | Working capital transaction by external ID |
+| `adjustLoanTransactionCommandStrategy` | `AdjustLoanTransactionCommandStrategy.java` | `v1/loans/{id}/transactions/{transactionId}` | POST | Adjust/reverse loan transaction |
+| `adjustLoanTransactionByExternalIdCommandStrategy` | `AdjustLoanTransactionByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/transactions/external-id/{txId}` | POST | Adjust transaction by external IDs |
+| `getLoanTransactionByIdCommandStrategy` | `GetLoanTransactionByIdCommandStrategy.java` | `v1/loans/{id}/transactions/{transactionId}` | GET | Get loan transaction by ID |
+| `getLoanTransactionByExternalIdCommandStrategy` | `GetLoanTransactionByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/transactions/external-id/{txId}` | GET | Get transaction by external IDs |
+| `getWorkingCapitalLoanByIdCommandStrategy` | `GetWorkingCapitalLoanByIdCommandStrategy.java` | `v1/working-capital-loans/{id}` | GET | Get working capital loan by ID |
+| `getWorkingCapitalLoanByExternalIdCommandStrategy` | `GetWorkingCapitalLoanByExternalIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}` | GET | Get working capital loan by external ID |
+| `getWorkingCapitalLoanTransactionByIdCommandStrategy` | `GetWorkingCapitalLoanTransactionByIdCommandStrategy.java` | `v1/working-capital-loans/{id}/transactions/{txId}` | GET | Get working capital transaction by ID |
+| `getWorkingCapitalLoanTransactionByExternalIdCommandStrategy` | `GetWorkingCapitalLoanTransactionByExternalIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}/transactions/external-id/{txId}` | GET | Get working capital transaction by external IDs |
+| `getWorkingCapitalLoanTransactionByExternalLoanIdAndTransactionIdCommandStrategy` | `GetWorkingCapitalLoanTransactionByExternalLoanIdAndTransactionIdCommandStrategy.java` | `v1/working-capital-loans/external-id/{externalId}/transactions/{txId}` | GET | Get WC transaction by external loan ID + numeric tx ID |
+| `getWorkingCapitalLoanTransactionByLoanIdAndExternalTransactionIdCommandStrategy` | `GetWorkingCapitalLoanTransactionByLoanIdAndExternalTransactionIdCommandStrategy.java` | `v1/working-capital-loans/{id}/transactions/external-id/{txExternalId}` | GET | Get WC transaction by loan ID + external tx ID |
+| `createChargeCommandStrategy` | `CreateChargeCommandStrategy.java` | `v1/loans/{id}/charges` | POST | Add charge to loan |
+| `createChargeByLoanExternalIdCommandStrategy` | `CreateChargeByLoanExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/charges` | POST | Add charge by external loan ID |
+| `adjustChargeCommandStrategy` | `AdjustChargeCommandStrategy.java` | `v1/loans/{id}/charges/{chargeId}?command=...` | POST | Waive/pay charge by numeric IDs |
+| `adjustChargeByChargeExternalIdCommandStrategy` | `AdjustChargeByChargeExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/charges/external-id/{chargeExternalId}?command=...` | POST | Adjust charge by external IDs |
+| `collectChargesCommandStrategy` | `CollectChargesCommandStrategy.java` | `v1/loans/{id}/charges` | GET | List charges on a loan |
+| `collectChargesByLoanExternalIdCommandStrategy` | `CollectChargesByLoanExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/charges` | GET | List charges by external loan ID |
+| `getChargeByIdCommandStrategy` | `GetChargeByIdCommandStrategy.java` | `v1/loans/{id}/charges/{chargeId}` | GET | Get single charge by numeric ID |
+| `getChargeByChargeExternalIdCommandStrategy` | `GetChargeByChargeExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/charges/external-id/{chargeExternalId}` | GET | Get charge by external IDs |
+| `applySavingsCommandStrategy` | `ApplySavingsCommandStrategy.java` | `v1/savingsaccounts` | POST | Open savings account |
+| `getSavingsAccountByIdCommandStrategy` | `GetSavingsAccountByIdCommandStrategy.java` | `v1/savingsaccounts/{id}` | GET | Get savings account |
+| `savingsAccountTransactionCommandStrategy` | `SavingsAccountTransactionCommandStrategy.java` | `v1/savingsaccounts/{id}/transactions` | POST | Create savings transaction |
+| `savingsAccountAdjustTransactionCommandStrategy` | `SavingsAccountAdjustTransactionCommandStrategy.java` | `v1/savingsaccounts/{id}/transactions/{transactionId}` | POST | Reverse savings transaction |
+| `createSavingsAccountChargeCommandStrategy` | `CreateSavingsAccountChargeCommandStrategy.java` | `v1/savingsaccounts/{id}/charges` | POST | Add charge to savings account |
+| `paySavingsAccountChargeCommandStrategy` | `PaySavingsAccountChargeCommandStrategy.java` | `v1/savingsaccounts/{id}/charges/{chargeId}?command=...` | POST | Pay savings charge |
+| `createLoanRescheduleRequestCommandStrategy` | `CreateLoanRescheduleRequestCommandStrategy.java` | `v1/rescheduleloans` | POST | Create reschedule request |
+| `approveLoanRescheduleCommandStrategy` | `ApproveLoanRescheduleCommandStrategy.java` | `v1/rescheduleloans/{id}?command=approve` | POST | Approve reschedule |
+| `rejectLoanRescheduleCommandStrategy` | `RejectLoanRescheduleCommandStrategy.java` | `v1/rescheduleloans/{id}?command=reject` | POST | Reject reschedule |
+| `createDatatableEntryCommandStrategy` | `CreateDatatableEntryCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}` | POST | Create datatable row |
+| `updateDatatableEntryOneToOneCommandStrategy` | `UpdateDatatableEntryOneToOneCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}` | PUT | Update one-to-one datatable row |
+| `updateDatatableEntryOneToManyCommandStrategy` | `UpdateDatatableEntryOneToManyCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}/{datatableId}` | PUT | Update one-to-many datatable row |
+| `deleteDatatableEntryOneToOneCommandStrategy` | `DeleteDatatableEntryOneToOneCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}` | DELETE | Delete one-to-one datatable row |
+| `deleteDatatableEntryOneToManyCommandStrategy` | `DeleteDatatableEntryOneToManyCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}/{datatableId}` | DELETE | Delete one-to-many datatable row |
+| `getDatatableEntryByAppTableIdCommandStrategy` | `GetDatatableEntryByAppTableIdCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}` | GET | Read datatable by app table ID |
+| `getDatatableEntryByAppTableIdAndDataTableIdCommandStrategy` | `GetDatatableEntryByAppTableIdAndDataTableIdCommandStrategy.java` | `v1/datatables/{tableName}/{appTableId}/{datatableId}` | GET | Read specific datatable row |
+| `getDatatableEntryByQueryCommandStrategy` | `GetDatatableEntryByQueryCommandStrategy.java` | `v1/datatables/{tableName}/query?...` | GET | Query datatable with parameters |
+| `createAccountTransferCommandStrategy` | `CreateAccountTransferCommandStrategy.java` | `v1/accounttransfers` | POST | Create account transfer |
+| `getLoanInterestPausesByLoanIdCommandStrategy` | `GetLoanInterestPausesByLoanIdCommandStrategy.java` | `v1/loans/{id}/interest-pauses` | GET | List interest pauses by loan ID |
+| `getLoanInterestPausesByExternalIdCommandStrategy` | `GetLoanInterestPausesByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/interest-pauses` | GET | List interest pauses by external ID |
+| `createLoanInterestPauseByLoanIdCommandStrategy` | `CreateLoanInterestPauseByLoanIdCommandStrategy.java` | `v1/loans/{id}/interest-pauses` | POST | Create interest pause by loan ID |
+| `createLoanInterestPauseByExternalIdCommandStrategy` | `CreateLoanInterestPauseByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/interest-pauses` | POST | Create interest pause by external ID |
+| `updateLoanInterestPauseByLoanIdCommandStrategy` | `UpdateLoanInterestPauseByLoanIdCommandStrategy.java` | `v1/loans/{id}/interest-pauses/{pauseId}` | PUT | Update interest pause by loan ID |
+| `updateLoanInterestPauseByExternalIdCommandStrategy` | `UpdateLoanInterestPauseByExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/interest-pauses/{pauseId}` | PUT | Update interest pause by external ID |
+| `getReagePreviewByLoanIdCommandStrategy` | `GetReagePreviewByLoanIdCommandStrategy.java` | `v1/loans/{id}/transactions/reage-preview` | GET | Re-age preview by loan ID |
+| `getReagePreviewByLoanExternalIdCommandStrategy` | `GetReagePreviewByLoanExternalIdCommandStrategy.java` | `v1/loans/external-id/{externalId}/transactions/reage-preview` | GET | Re-age preview by external ID |
+
+---
+
+## `BatchApiService` Orchestration
+
+`fineract-core/src/main/java/org/apache/fineract/batch/service/BatchApiServiceImpl.java`
+
+`BatchApiServiceImpl` implements `BatchApiService` and is injected into `BatchApiResource`. Its execution flow:
+
+```
+handleBatchRequests(requestList, uriInfo, enclosingTransaction)
+  └── enclosingTransaction=true:  callInTransaction(identity, () -> handleRequestNodes(...))
+  └── enclosingTransaction=false: handleRequestNodes(requestList, uriInfo)
+
+handleRequestNodes(requestList, uriInfo)
+  └── resolutionHelper.buildNodesTree(requestList)  // builds dependency tree
+  └── for each rootNode: callRequestRecursive(node, responseList, uriInfo)
+
+callRequestRecursive(request, requestNode, responseList, uriInfo)
+  └── executeRequest(request, uriInfo) → BatchResponse
+  └── if response.statusCode == 200:
+        for each childNode:
+          resolveRequest(childRequest, parentResponse)  // substitute $.references
+          callRequestRecursive(childNode, responseList, uriInfo)
+  └── else: parentRequestFailedRecursive(...)  // mark children with 409
+
+executeRequest(request, uriInfo)
+  └── strategyProvider.getCommandStrategy(CommandContext.resource(url).method(method).build())
+  └── runPreprocessors(request)  // List<BatchRequestPreprocessor> pipeline
+  └── BatchCallHandler(batchFilters, commandStrategy::execute).serviceCall(request, uriInfo)
+```
+
+The `BatchCallHandler` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/BatchCallHandler.java`) iterates through `List<BatchFilter>` before calling the strategy. The registered `BatchFilter` implementations include `IdempotencyStoreBatchFilter` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/IdempotencyStoreBatchFilter.java`).
+
+---
+
+## `ResolutionHelper` — Dependency Resolution
+
+`fineract-core/src/main/java/org/apache/fineract/batch/service/ResolutionHelper.java`
+
+### Building the Dependency Tree
+
+`buildNodesTree(List<BatchRequest>)` constructs a tree of `BatchRequestNode` objects. A `BatchRequest` with `reference == null` becomes a root node. A request with `reference = 1` is added as a child of the node whose `requestId == 1`. Throws `BatchReferenceInvalidException` if a `reference` cannot be resolved.
+
+### Resolving Dependent Values
+
+`resolveRequest(BatchRequest request, BatchResponse parentResponse)` uses [Jayway JsonPath](https://github.com/json-path/JsonPath) to substitute `$.field` placeholders:
+
+- **In `body`**: Each JSON key/value pair is inspected. String values matching `$.fieldName` are replaced with `responseCtx.read(paramVal)` where `responseCtx = JsonPath.parse(parentResponse.getBody())`.
+- **In `relativeUrl`**: Path segments containing `$.` are substituted, e.g. `v1/loans/$.loanId/charges` → `v1/loans/42/charges`.
+- **Date arrays**: `$[ARRAYDATE]` is a special token resolved to a formatted date from a JSON array `[year, month, day]`.
+
+Example batch showing dependency chain:
+```json
+[
+  {"requestId": 1, "method": "POST", "relativeUrl": "v1/clients", "body": "{\"firstname\": \"John\", ...}"},
+  {"requestId": 2, "reference": 1, "method": "POST", "relativeUrl": "v1/loans",
+   "body": "{\"clientId\": \"$.clientId\", \"productId\": 1, ...}"},
+  {"requestId": 3, "reference": 2, "method": "POST",
+   "relativeUrl": "v1/loans/$.loanId?command=approve",
+   "body": "{\"approvedOnDate\": \"01 March 2025\"}"}
+]
+```
+
+Request 2 has `reference: 1` — its `$.clientId` body placeholder is filled from request 1's response. Request 3 has `reference: 2` — its `$.loanId` URL placeholder is filled from request 2's response. This is a nested dependency: `1 ← 2 ← 3`.
+
+---
+
+## Transaction Modes
+
+### `enclosingTransaction=false` (Default)
+
+Each **root** node and its full dependency subtree runs in its own transaction inside `callRequestRecursive`. The `SynchronousCommandProcessingService` uses `saveInitialNewTransaction()` (`REQUIRES_NEW, REPEATABLE_READ`), creating an independent transaction per command. If request 2 fails, request 3 (its child) is not executed, but requests from an independent root node are not affected.
+
+`BatchRequestContextHolder.setIsEnclosingTransaction(false)` is set throughout.
+
+### `enclosingTransaction=true`
+
+`callInTransaction()` wraps the entire `handleRequestNodes()` in a single `TransactionTemplate` with isolation level `ISOLATION_REPEATABLE_READ`. The transaction object is stored in `BatchRequestContextHolder.setEnclosingTransaction(status)`.
+
+Within this mode, `SynchronousCommandProcessingService` detects `BatchRequestContextHolder.isEnclosingTransaction()` and uses `saveInitialSameTransaction()` (`REQUIRED`) instead of `saveInitialNewTransaction()` (`REQUIRES_NEW`) — all command source rows share the same transaction.
+
+An `EntityManager.flush()` is called before each request to ensure prior writes are visible within the transaction.
+
+**Retry behavior**: `BatchApiServiceImpl.callInTransaction()` wraps with `retryConfigurationAssembler.getRetryConfigurationForBatchApiWithEnclosingTransaction()` (Resilience4j `Retry`) to handle transient concurrency failures (e.g. `ConcurrencyFailureException`).
+
+---
+
+## Error Handling
+
+### Per-Item Failure in Non-Enclosing Mode
+
+When a parent request fails (non-200 status code), `parentRequestFailedRecursive()` marks all child requests with:
+- `statusCode`: same as parent's error code
+- `body`: `"Parent request with id {parentId} was erroneous!"`
+
+Independent root nodes are unaffected.
+
+### Transaction Rollback in Enclosing Mode
+
+When any item fails in enclosing transaction mode:
+- `buildOrThrowErrorResponse()` calls `BatchRequestContextHolder.getTransaction().ifPresent(ts -> ts.setRollbackOnly())`
+- A `BatchExecutionException` is thrown, caught in `callInTransaction()`
+- `buildErrorResponses()` returns a single consolidated error response with HTTP 400 and a body containing `"Transaction is being rolled back. First erroneous request: \n{errorResponse}"`
+
+### `ErrorInfo` — Error Serialization
+
+`fineract-core/src/main/java/org/apache/fineract/batch/exception/ErrorInfo.java` wraps `statusCode`, `message`, and `headers` for uniform error formatting. `ErrorHandler.handle()` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exception/ErrorHandler.java`) maps exception types to HTTP status codes and `ErrorInfo` instances.
+
+---
+
+## Batch Filter Chain
+
+Filters implementing `BatchFilter` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/BatchFilter.java`) intercept each batch item before the `CommandStrategy.execute()` call:
+
+```java
+public interface BatchFilter {
+    BatchResponse doFilter(BatchRequest batchRequest, UriInfo uriInfo, BatchFilterChain chain);
+}
+```
+
+`BatchCallHandler` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/BatchCallHandler.java`) iterates the filter list, then invokes the strategy as the terminal handler.
+
+`IdempotencyStoreBatchFilter` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/IdempotencyStoreBatchFilter.java`) is a `@Component` implementing `BatchFilter`:
+- Extracts the idempotency key from `BatchRequest.headers` matching `fineractProperties.getIdempotencyKeyHeaderName()` (default `Idempotency-Key`)
+- Sets it in `FineractRequestContextHolder` under `IDEMPOTENCY_KEY_ATTRIBUTE`
+- After the chain executes, reads `commandId` from the context and calls `helper.storeCommandResult()` if the idempotency key should be persisted
+
+## `BatchRequestPreprocessor`
+
+The `BatchRequestPreprocessor` interface (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/BatchRequestPreprocessor.java`) allows pre-processing of each `BatchRequest` before strategy selection:
+
+```java
+public interface BatchRequestPreprocessor {
+    Either<RuntimeException, BatchRequest> preprocess(BatchRequest batchRequest);
+}
+```
+
+Returns `Either.right(modifiedRequest)` on success or `Either.left(exception)` on failure. The `runPreprocessors()` pipeline in `BatchApiServiceImpl` chains all registered preprocessors and short-circuits on the first failure.

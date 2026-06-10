@@ -1,0 +1,400 @@
+---
+title: "Loan Delinquency Classification and Management"
+sidebarTitle: "Delinquency"
+description: "Deep dive into Apache Fineract's delinquency subsystem: ranges, buckets, COB tagging, pause/resume actions, interest pauses, rescheduling, and guarantor linkage."
+---
+
+The delinquency subsystem in Apache Fineract classifies overdue loans into configurable severity tiers, tags individual loan installments, drives automated Close-of-Business (COB) processing, and exposes a rich REST surface for managing pause periods, rescheduling, and guarantors. All domain types live in `fineract-loan` under the package root `org.apache.fineract.portfolio.delinquency` with the `fineract-core` module hosting the shared `DelinquencyRange` and `DelinquencyBucket` JPA entities.
+
+---
+
+## File Inventory
+
+| File | Location |
+|------|----------|
+| `DelinquencyRange.java` | `fineract-core/…/delinquency/domain/` |
+| `DelinquencyBucket.java` | `fineract-core/…/delinquency/domain/` |
+| `DelinquencyBucketMappings.java` | `fineract-loan/…/delinquency/domain/` |
+| `DelinquencyAction.java` | `fineract-loan/…/delinquency/domain/` |
+| `LoanDelinquencyAction.java` | `fineract-loan/…/delinquency/domain/` |
+| `LoanDelinquencyTagHistory.java` | `fineract-loan/…/delinquency/domain/` |
+| `LoanInstallmentDelinquencyTag.java` | `fineract-loan/…/delinquency/domain/` |
+| `DelinquencyApiResource.java` | `fineract-loan/…/delinquency/api/` |
+| `DelinquencyWritePlatformService.java` | `fineract-loan/…/delinquency/service/` |
+| `DelinquencyWritePlatformServiceImpl.java` | `fineract-loan/…/delinquency/service/` |
+| `DelinquencyReadPlatformService.java` | `fineract-loan/…/delinquency/service/` |
+| `DelinquencyReadPlatformServiceImpl.java` | `fineract-loan/…/delinquency/service/` |
+| `LoanDelinquencyDomainService.java` | `fineract-loan/…/delinquency/service/` |
+| `LoanDelinquencyDomainServiceImpl.java` | `fineract-loan/…/delinquency/service/` |
+| `PossibleNextRepaymentCalculationService.java` | `fineract-loan/…/delinquency/service/` |
+| `PossibleNextRepaymentCalculationServiceDiscovery.java` | `fineract-loan/…/delinquency/service/` |
+| `DelinquencyEffectivePauseHelper.java` | `fineract-loan/…/delinquency/helper/` |
+| `DelinquencyEffectivePauseHelperImpl.java` | `fineract-loan/…/delinquency/helper/` |
+| `InstallmentDelinquencyAggregator.java` | `fineract-loan/…/delinquency/helper/` |
+| `SetLoanDelinquencyTagsBusinessStep.java` | `fineract-provider/…/cob/loan/` |
+| `LoanInterestPauseApiResource.java` | `fineract-loan/…/interestpauses/api/` |
+| `InterestPauseWritePlatformService.java` | `fineract-loan/…/interestpauses/service/` |
+| `InterestPauseReadPlatformService.java` | `fineract-loan/…/interestpauses/service/` |
+| `RescheduleLoansApiResource.java` | `fineract-loan/…/rescheduleloan/api/` |
+| `LoanRescheduleRequest.java` | `fineract-loan/…/rescheduleloan/domain/` |
+| `GuarantorsApiResource.java` | `fineract-provider/…/guarantor/api/` |
+| `Guarantor.java` | `fineract-provider/…/guarantor/domain/` |
+
+---
+
+## Core Entities
+
+### `DelinquencyRange` (`m_delinquency_range`)
+
+Defined in `fineract-core/src/main/java/org/apache/fineract/portfolio/delinquency/domain/DelinquencyRange.java`. A range represents a classification band (e.g. "1–30 DPD").
+
+| Column | Java field | Nullable | Notes |
+|--------|-----------|----------|-------|
+| `id` | inherited | N | PK |
+| `classification` | `classification` | N | Unique display name, e.g. `"DELINQUENT_1_30"` |
+| `min_age_days` | `minimumAgeDays` | N | Inclusive lower bound in days past due |
+| `max_age_days` | `maximumAgeDays` | Y | `null` means "open-ended" (highest bucket) |
+| `version` | `version` | N | Optimistic lock |
+
+Factory method: `DelinquencyRange.instance(classification, minimumAge, maximumAge)`.
+
+### `DelinquencyBucket` (`m_delinquency_bucket`)
+
+Defined in `fineract-core/src/main/java/org/apache/fineract/portfolio/delinquency/domain/DelinquencyBucket.java`. A bucket groups an ordered set of ranges into a named policy.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `name` | `name` | Unique |
+| `bucket_type` | `bucketType` (`DelinquencyBucketType` enum) | Serialised as STRING |
+| via join table | `ranges` (`List<DelinquencyRange>`) | Lazy `@ManyToMany` through `m_delinquency_bucket_mappings` |
+
+### `DelinquencyBucketMappings` (`m_delinquency_bucket_mappings`)
+
+Defined in `fineract-loan/…/delinquency/domain/DelinquencyBucketMappings.java`. Join entity that enforces the unique constraint `uq_delinquency_bucket_mapping` on `(delinquencyBucket, delinquencyRange)`.
+
+---
+
+## `DelinquencyAction` Enum
+
+Defined in `fineract-loan/src/main/java/org/apache/fineract/portfolio/delinquency/domain/DelinquencyAction.java`.
+
+| Value | Meaning |
+|-------|---------|
+| `PAUSE` | Suspend delinquency classification for a date range |
+| `RESUME` | Explicitly end a pause before its scheduled end date |
+| `RESCHEDULE` | Delinquency state modified by a loan rescheduling event |
+
+---
+
+## `LoanDelinquencyAction` Entity (`m_loan_delinquency_action`)
+
+Defined in `fineract-loan/…/delinquency/domain/LoanDelinquencyAction.java`. Persists a concrete action record for a specific loan.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `loan_id` | `loan` (FK → Loan) | Not null |
+| `action` | `action` (`DelinquencyAction`) | Stored as STRING |
+| `start_date` | `startDate` | Inclusive start |
+| `end_date` | `endDate` | Nullable; null means single-day |
+
+---
+
+## `LoanDelinquencyTagHistory` Entity (`m_loan_delinquency_tag_history`)
+
+Defined in `fineract-loan/…/delinquency/domain/LoanDelinquencyTagHistory.java`. An immutable audit trail of which range a loan was in and when.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `delinquency_range_id` | `delinquencyRange` | FK |
+| `loan_id` | `loan` | FK |
+| `addedon_date` | `addedOnDate` | Date tag was applied |
+| `liftedon_date` | `liftedOnDate` | Nullable; date tag was removed |
+| `version` | `version` | Optimistic lock |
+
+---
+
+## `LoanInstallmentDelinquencyTag` Entity (`m_loan_installment_delinquency_tag`)
+
+Defined in `fineract-loan/…/delinquency/domain/LoanInstallmentDelinquencyTag.java`. Tracks delinquency at the installment level, providing per-installment overdue amounts.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `delinquency_range_id` | `delinquencyRange` | FK |
+| `loan_id` | `loan` | FK |
+| `installment_id` | `installment` | FK → `LoanRepaymentScheduleInstallment` |
+| `addedon_date` | `addedOnDate` | |
+| `liftedon_date` | `liftedOnDate` | Nullable |
+| `first_overdue_date` | `firstOverdueDate` | Earliest date the installment was overdue |
+| `outstanding_amount` | `outstandingAmount` | Precision 19, Scale 6 |
+| `version` | `version` | |
+
+---
+
+## Service Layer
+
+### `LoanDelinquencyDomainService`
+
+Interface in `fineract-loan/…/delinquency/service/LoanDelinquencyDomainService.java`. The pure-domain heart of delinquency computation; does not directly touch the database.
+
+```java
+CollectionData getOverdueCollectionData(Loan loan, List<LoanDelinquencyActionData> effectiveDelinquencyList);
+LoanDelinquencyData getLoanDelinquencyData(Loan loan, List<LoanDelinquencyActionData> effectiveDelinquencyList);
+```
+
+- `getOverdueCollectionData` calculates `pastDueDays`, `delinquencyRange`, charge-back adjustments and returns a `CollectionData` snapshot used by both the COB step and the read API.
+- `getLoanDelinquencyData` aggregates loan-level and installment-level delinquency data into `LoanDelinquencyData`.
+
+Implementation: `LoanDelinquencyDomainServiceImpl.java`.
+
+### `DelinquencyWritePlatformService`
+
+Interface in `fineract-loan/…/delinquency/service/DelinquencyWritePlatformService.java`.
+
+| Method | Description |
+|--------|-------------|
+| `createDelinquencyRange(JsonCommand)` | Creates a new `DelinquencyRange` |
+| `updateDelinquencyRange(Long, JsonCommand)` | Updates classification/days |
+| `deleteDelinquencyRange(Long, JsonCommand)` | Deletes range if not in use |
+| `createDelinquencyBucket(JsonCommand)` | Creates `DelinquencyBucket` with range associations |
+| `updateDelinquencyBucket(Long, JsonCommand)` | Replaces range associations |
+| `deleteDelinquencyBucket(Long, JsonCommand)` | Deletes bucket |
+| `applyDelinquencyTagToLoan(Long, JsonCommand)` | Manually applies a tag to a loan |
+| `removeDelinquencyTagToLoan(Loan)` | Lifts the active tag on a loan |
+| `cleanLoanDelinquencyTags(Loan)` | Removes all tag history for a loan |
+| `calculateDelinquencyData(…)` | Computes `LoanScheduleDelinquencyData` for COB batch |
+| `applyDelinquencyTagToLoan(LoanScheduleDelinquencyData, List)` | Bulk-apply version called by COB |
+| `createDelinquencyAction(Long, JsonCommand)` | Persists a `LoanDelinquencyAction` (PAUSE/RESUME) |
+
+Implementation: `DelinquencyWritePlatformServiceImpl.java`. Helper logic extracted into `DelinquencyWritePlatformServiceHelper.java`.
+
+### `DelinquencyReadPlatformService`
+
+Interface in `fineract-loan/…/delinquency/service/DelinquencyReadPlatformService.java`.
+
+| Method | Returns |
+|--------|---------|
+| `retrieveAllDelinquencyRanges()` | `List<DelinquencyRangeData>` |
+| `retrieveDelinquencyRange(Long)` | `DelinquencyRangeData` |
+| `retrieveAllDelinquencyBuckets()` | `List<DelinquencyBucketData>` |
+| `retrieveDelinquencyBucket(Long)` | `DelinquencyBucketData` |
+| `retrieveCurrentDelinquencyTag(Long loanId)` | `DelinquencyRangeData` (current active tag) |
+| `retrieveDelinquencyRangeHistory(Long loanId)` | `Collection<LoanDelinquencyTagHistoryData>` |
+| `calculateLoanCollectionData(Long loanId)` | `CollectionData` |
+| `calculateAvailableDisbursementAmountWithOverApplied(Loan)` | `BigDecimal` |
+| `retrieveLoanInstallmentsCurrentDelinquencyTag(Long loanId)` | `Collection<LoanInstallmentDelinquencyTagData>` |
+| `retrieveLoanDelinquencyActions(Long loanId)` | `List<LoanDelinquencyAction>` |
+
+### `PossibleNextRepaymentCalculationService`
+
+Interface in `fineract-loan/…/delinquency/service/PossibleNextRepaymentCalculationService.java`. Strategy interface for calculating how much a borrower needs to pay to stay current.
+
+```java
+boolean canAccept(Loan loan);
+BigDecimal possibleNextRepaymentAmount(Loan loan, LocalDate nextPaymentDueDate);
+```
+
+`PossibleNextRepaymentCalculationServiceDiscovery` auto-selects the correct implementation. The progressive-loan implementation lives in `fineract-progressive-loan/…/delinquency/service/ProgressivePossibleNextRepaymentCalculationServiceImpl.java`. The base abstract class `AbstractPossibleNextRepaymentCalculationService` provides shared logic.
+
+---
+
+## REST API — `DelinquencyApiResource`
+
+Class in `fineract-loan/…/delinquency/api/DelinquencyApiResource.java`. Base path: `/v1/delinquency`. Permission resource: `DELINQUENCY_BUCKET`.
+
+### Range Endpoints
+
+| Method | Path | Permission | Description |
+|--------|------|------------|-------------|
+| GET | `/v1/delinquency/ranges` | READ | List all ranges |
+| GET | `/v1/delinquency/ranges/{delinquencyRangeId}` | READ | Get one range |
+| POST | `/v1/delinquency/ranges` | CREATE | Create range |
+| PUT | `/v1/delinquency/ranges/{delinquencyRangeId}` | UPDATE | Update range |
+| DELETE | `/v1/delinquency/ranges/{delinquencyRangeId}` | DELETE | Delete range |
+
+### Bucket Endpoints
+
+| Method | Path | Permission | Description |
+|--------|------|------------|-------------|
+| GET | `/v1/delinquency/buckets/template` | READ | Template with all range options |
+| GET | `/v1/delinquency/buckets` | READ | List all buckets |
+| GET | `/v1/delinquency/buckets/{delinquencyBucketId}` | READ | Get one bucket |
+| POST | `/v1/delinquency/buckets` | CREATE | Create bucket |
+| PUT | `/v1/delinquency/buckets/{delinquencyBucketId}` | UPDATE | Update bucket |
+| DELETE | `/v1/delinquency/buckets/{delinquencyBucketId}` | DELETE | Delete bucket |
+
+The template endpoint calls `handleTemplate()` which loads all ranges plus enum option lists for `DelinquencyBucketType`, `DelinquencyFrequencyType`, and `DelinquencyMinimumPaymentType`, returned as a `DelinquencyBucketTemplateResponse`.
+
+---
+
+## COB Integration — `SetLoanDelinquencyTagsBusinessStep`
+
+Class in `fineract-provider/src/main/java/org/apache/fineract/cob/loan/SetLoanDelinquencyTagsBusinessStep.java`. Registered COB step with enum name `LOAN_DELINQUENCY_CLASSIFICATION` and human-readable name `"Loan Delinquency Classification"`.
+
+**Execution flow:**
+1. Loads all `LoanDelinquencyAction` records via `DelinquencyReadPlatformService.retrieveLoanDelinquencyActions(loanId)`.
+2. Resolves the effective pause/resume list via `DelinquencyEffectivePauseHelper.calculateEffectiveDelinquencyList(savedDelinquencyList)`.
+3. Temporarily switches `ActionContext` from `COB` to `DEFAULT` so that the business date used for comparison is "today" rather than the COB date.
+4. If not on pause (`isDelinquencyOnPause` returns false), calls `LoanAccountDomainService.setLoanDelinquencyTag(loan, DateUtils.getBusinessLocalDate(), effectiveDelinquencyList)`.
+5. On pause boundary transitions (pause starting or ending), fires `LoanDelinquencyRangeChangeBusinessEvent` via `BusinessEventNotifierService`.
+
+**Pause boundary detection:**
+
+```java
+private boolean isDelinquencyOnPause(Loan loan, List<LoanDelinquencyActionData> effectiveDelinquencyList) {
+    LocalDate businessDate = DateUtils.getBusinessLocalDate();
+    boolean isPaused = isPausedOnDate(businessDate, effectiveDelinquencyList);
+    boolean wasPausedOneDayBefore = isPausedOnDate(businessDate.minusDays(1), effectiveDelinquencyList);
+    if ((isPaused && !wasPausedOneDayBefore) || (!isPaused && wasPausedOneDayBefore)) {
+        businessEventNotifierService.notifyPostBusinessEvent(new LoanDelinquencyRangeChangeBusinessEvent(loan));
+    }
+    return isPaused;
+}
+```
+
+---
+
+## Interest Pauses — `LoanInterestPauseApiResource`
+
+Class in `fineract-loan/src/main/java/org/apache/fineract/portfolio/interestpauses/api/LoanInterestPauseApiResource.java`. Base path: `/v1/loans`. An **interest pause** is a date-range term variation that suppresses interest accrual. Stored as a `LoanTermVariations` record.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/{loanId}/interest-pauses` | Create pause by loan ID |
+| POST | `/external-id/{loanExternalId}/interest-pauses` | Create pause by external ID |
+| GET | `/{loanId}/interest-pauses` | List all pauses by loan ID |
+| GET | `/external-id/{loanExternalId}/interest-pauses` | List all pauses by external ID |
+| DELETE | `/{loanId}/interest-pauses/{variationId}` | Delete pause |
+| DELETE | `/external-id/{loanExternalId}/interest-pauses/{variationId}` | Delete pause by external ID |
+| PUT | `/{loanId}/interest-pauses/{variationId}` | Update pause dates |
+| PUT | `/external-id/{loanExternalId}/interest-pauses/{variationId}` | Update pause by external ID |
+
+### `InterestPauseWritePlatformService`
+
+Interface in `fineract-loan/…/interestpauses/service/InterestPauseWritePlatformService.java`.
+
+| Method | Description |
+|--------|-------------|
+| `createInterestPause(ExternalId, startDate, endDate, dateFormat, locale)` | By external ID |
+| `createInterestPause(Long, startDate, endDate, dateFormat, locale)` | By loan ID |
+| `deleteInterestPause(Long loanId, Long variationId)` | Delete by loan ID |
+| `deleteInterestPause(ExternalId, Long variationId)` | Delete by external ID |
+| `updateInterestPause(Long, Long, startDateString, endDateString, dateFormat, locale)` | Update by loan ID |
+| `updateInterestPause(ExternalId, Long, startDateString, endDateString, dateFormat, locale)` | Update by external ID |
+
+### `InterestPauseReadPlatformService`
+
+Interface in `fineract-loan/…/interestpauses/service/InterestPauseReadPlatformService.java`.
+
+| Method | Returns |
+|--------|---------|
+| `retrieveInterestPauses(Long loanId)` | `List<InterestPauseResponseDto>` |
+| `retrieveInterestPauses(String loanExternalId)` | `List<InterestPauseResponseDto>` |
+
+---
+
+## Rescheduling — `RescheduleLoansApiResource`
+
+Class in `fineract-loan/…/rescheduleloan/api/RescheduleLoansApiResource.java`. Base path: `/v1/rescheduleloans`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/v1/rescheduleloans/template` | List all reschedule reasons (code values) |
+| GET | `/v1/rescheduleloans/{scheduleId}` | Retrieve reschedule request, or preview with `?command=previewLoanReschedule` |
+| POST | `/v1/rescheduleloans` | Submit new reschedule request |
+| POST | `/v1/rescheduleloans/{scheduleId}?command=approve` | Approve request |
+| POST | `/v1/rescheduleloans/{scheduleId}?command=reject` | Reject request |
+
+### `LoanRescheduleRequest` Entity (`m_loan_reschedule_request`)
+
+Defined in `fineract-loan/…/rescheduleloan/domain/LoanRescheduleRequest.java`.
+
+| Column | Java field | Notes |
+|--------|-----------|-------|
+| `loan_id` | `loan` | FK |
+| `status_enum` | `statusEnum` | Int-encoded status |
+| `reschedule_from_installment` | `rescheduleFromInstallment` | Installment number |
+| `reschedule_from_date` | `rescheduleFromDate` | |
+| `recalculate_interest` | `recalculateInterest` | Boolean |
+| `reschedule_reason_cv_id` | `rescheduleReasonCodeValue` | FK → CodeValue |
+| `reschedule_reason_comment` | `rescheduleReasonComment` | Free-text |
+| `submitted_on_date` | `submittedOnDate` | |
+| `submitted_by_user_id` | `submittedByUser` | FK → AppUser |
+| `approved_on_date` | `approvedOnDate` | |
+| `approved_by_user_id` | `approvedByUser` | |
+| `rejected_on_date` | `rejectedOnDate` | |
+| `rejected_by_user_id` | `rejectedByUser` | |
+
+Rescheduling stores adjustment details in `LoanRescheduleRequestToTermVariationMapping` linking to `LoanTermVariations`. The progressive loan reschedule validator is `ProgressiveLoanRescheduleRequestDataValidator` in `fineract-progressive-loan`.
+
+---
+
+## Guarantor Sub-module
+
+### `GuarantorsApiResource`
+
+Class in `fineract-provider/…/guarantor/api/GuarantorsApiResource.java`. Base path: `/v1/loans/{loanId}/guarantors`. Permission resource: `GUARANTOR`.
+
+Endpoints: GET template, GET list, GET single, POST create, PUT update, DELETE, plus bulk-import via multipart POST.
+
+### `Guarantor` Entity (`m_guarantor`)
+
+Defined in `fineract-provider/…/guarantor/domain/Guarantor.java`. Links a guarantor (individual or organisation) to a `Loan` with a `clientRelationshipType` code value and `gurantorType` integer discriminator. Extends `AbstractPersistableCustom<Long>`.
+
+---
+
+## Control & Data Flow
+
+```mermaid
+flowchart TD
+    COB[COB Scheduler] -->|executes| STEP[SetLoanDelinquencyTagsBusinessStep]
+    STEP -->|reads| ACTIONS[LoanDelinquencyAction records]
+    STEP -->|computes| HELPER[DelinquencyEffectivePauseHelper]
+    HELPER -->|effective list| STEP
+    STEP -->|if not paused| DOMAIN[LoanAccountDomainService.setLoanDelinquencyTag]
+    DOMAIN -->|calls| WRITE[DelinquencyWritePlatformService.applyDelinquencyTagToLoan]
+    WRITE -->|persists| HISTORY[m_loan_delinquency_tag_history]
+    WRITE -->|persists| INSTALLMENT_TAG[m_loan_installment_delinquency_tag]
+    STEP -->|boundary event| EVENT[LoanDelinquencyRangeChangeBusinessEvent]
+    API[DelinquencyApiResource] -->|CRUD| WRITE
+    API -->|reads| READ[DelinquencyReadPlatformService]
+    READ -->|queries| DB[(Database)]
+```
+
+---
+
+## Mapper & Validator Classes
+
+| Class | File | Purpose |
+|-------|------|---------|
+| `DelinquencyBucketMapper` | `mapper/` | MapStruct; entity → `DelinquencyBucketData` |
+| `DelinquencyRangeMapper` | `mapper/` | MapStruct; entity → `DelinquencyRangeData` |
+| `DelinquencyResponseMapper` | `mapper/` | Wraps bucket/range mappers for API layer |
+| `LoanDelinquencyTagMapper` | `mapper/` | Maps `LoanDelinquencyTagHistory` |
+| `DelinquencyRangeParseAndValidator` | `validator/` | Parses JSON, validates age range non-overlap |
+| `DelinquencyBucketParseAndValidator` | `validator/` | Validates bucket request JSON |
+| `DelinquencyActionParseAndValidator` | `validator/` | Validates PAUSE/RESUME action dates |
+| `DelinquencyActionParameters` | `validator/` | Constants for action JSON keys |
+| `LoanDelinquencyActionData` | `validator/` | DTO for effective pause windows |
+
+---
+
+## Exception Hierarchy
+
+| Exception | Condition |
+|-----------|-----------|
+| `DelinquencyBucketNotFoundException` | Bucket ID not found |
+| `DelinquencyRangeNotFoundException` | Range ID not found |
+| `DelinquencyRangeInvalidAgesException` | `minAgeDays >= maxAgeDays` or overlap |
+| `DelinquencyBucketAgesOverlapedException` | Ranges within a bucket have overlapping age windows |
+
+---
+
+## Gotchas & Invariants
+
+- `maximumAgeDays` **may be null** only on the highest-severity range in a bucket; the COB step treats null as ∞.
+- The COB step switches `ActionContext` to `DEFAULT` mid-execution to compare against "today" rather than the COB business date. It restores `ActionContext.COB` in a `finally` block — **never remove that finally block**.
+- `DelinquencyEffectivePauseHelper.calculateEffectiveDelinquencyList` merges overlapping PAUSE/RESUME records into a non-overlapping list of effective pause windows. RESUME records truncate active pauses.
+- `DelinquencyBucketUsageChecker` (SPI in `spi/`) prevents deletion of buckets referenced by active loan products. Third-party modules implement this interface to extend the check.
+- `DelinquencyConfiguration` in `starter/` registers all beans conditionally — ensure `spring-boot-autoconfigure` is present when unit-testing service classes.
+- Interest pauses are stored as `LoanTermVariations` of type `INTEREST_PAUSE`, not as `LoanDelinquencyAction` records. They are read back by `InterestPauseReadPlatformService` filtering that variation type.
+- `LoanInstallmentDelinquencyTag` records one row **per installment per bucket** with an open `liftedOnDate` for the current period. Do not delete rows; set `liftedOnDate` to close them.

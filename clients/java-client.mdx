@@ -1,0 +1,488 @@
+---
+title: "fineract-client: OkHttp/Retrofit Java SDK Guide"
+sidebarTitle: Java Client
+description: "Deep reference for the fineract-client module: FineractClient facade, Builder API, authentication, SSL, Calls utility, hand-crafted services, and JSON serialization."
+---
+
+The `fineract-client` module is the primary Java SDK for the Apache Fineract REST API. It wraps an OpenAPI-generated layer of Retrofit2 service interfaces (backed by OkHttp3) behind a single facade class, `FineractClient`, and supplements the generated code with a small set of hand-crafted utilities and fixed service interfaces that address known code-generation bugs (FINERACT-1222, FINERACT-1227, FINERACT-1263).
+
+## Module Layout
+
+The hand-crafted source lives exclusively under:
+
+```
+fineract-client/src/main/java/org/apache/fineract/client/
+├── services/
+│   ├── DocumentsApiFixed.java      # multipart-fixed document API
+│   ├── ImagesApi.java              # hand-written images API
+│   └── RunReportsApi.java          # run-reports with dynamic params
+└── util/
+    ├── FineractClient.java         # entry-point facade
+    ├── Calls.java                  # call-execution helpers
+    ├── CallFailedRuntimeException.java
+    ├── Parts.java                  # multipart body factory
+    ├── JSON.java                   # Gson configuration
+    └── adapter/
+        └── ExternalIdAdapter.java  # ExternalId type adapter
+```
+
+Generated service interfaces (one per OpenAPI tag) live in `org.apache.fineract.client.services` and generated model classes live in `org.apache.fineract.client.models`. The build deletes the generated `JSON.java` and `ApiClient.java` and replaces them with the hand-crafted versions (see FINERACT-1231).
+
+---
+
+## `FineractClient` — the Entry-Point Facade
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/util/FineractClient.java`
+**Package:** `org.apache.fineract.client.util`
+
+`FineractClient` is a `final` class that holds one `public final` field per Retrofit service interface. It is the only class consumers need to import. The constructor is private; use `FineractClient.builder()` to obtain a `FineractClient.Builder`.
+
+### Public Fields (service handles)
+
+Every field is created by calling `retrofit.create(SomeApi.class)` in the private constructor. The complete set as of the current source:
+
+| Field name | Interface type | Domain |
+|---|---|---|
+| `glClosures` | `AccountingClosureApi` | GL closures |
+| `accountingRules` | `AccountingRulesApi` | Accounting rules |
+| `accountNumberFormats` | `AccountNumberFormatApi` | Account number formats |
+| `accountTransfers` | `AccountTransfersApi` | Transfers |
+| `adhocQuery` | `AdhocQueryApiApi` | Ad-hoc queries |
+| `audits` | `AuditsApi` | Audit trails |
+| `authentication` | `AuthenticationHttpBasicApi` | HTTP Basic auth endpoint |
+| `batches` | `BatchApiApi` | Batch requests |
+| `businessDateManagement` | `BusinessDateManagementApi` | Business date |
+| `businessStepConfiguration` | `BusinessStepConfigurationApi` | COB step config |
+| `caches` | `CacheApi` | Cache control |
+| `cashiersJournal` | `CashierJournalsApi` | Cashier journals |
+| `cashiers` | `CashiersApi` | Cashiers |
+| `centers` | `CentersApi` | Centers |
+| `charges` | `ChargesApi` | Charges |
+| `clients` | `ClientApi` | Clients |
+| `clientCharges` | `ClientChargesApi` | Client charges |
+| `clientIdentifiers` | `ClientIdentifierApi` | Client IDs |
+| `clientAddresses` | `ClientsAddressApi` | Client addresses |
+| `clientTransactions` | `ClientTransactionApi` | Client transactions |
+| `clientSearchV2` | `ClientSearchV2Api` | Client search v2 |
+| `codes` | `CodesApi` | Codes |
+| `codeValues` | `CodeValuesApi` | Code values |
+| `currencies` | `CurrencyApi` | Currencies |
+| `dataTables` | `DataTablesApi` | Data tables |
+| `legacy` | `DefaultApi` | Legacy endpoints (deprecated) |
+| `documents` | `DocumentsApiFixed` | Documents (hand-crafted) |
+| `delinquencyRangeAndBucketsManagement` | `DelinquencyRangeAndBucketsManagementApi` | Delinquency |
+| `entityDatatableChecks` | `EntityDataTableApi` | Entity datatable checks |
+| `entityFieldConfigurations` | `EntityFieldConfigurationApi` | Field config |
+| `externalEventConfigurationApi` | `ExternalEventConfigurationApi` | External events |
+| `externalServices` | `ExternalServicesApi` | External services |
+| `userDetails` | `FetchAuthenticatedUserDetailsApi` | Auth user details |
+| `fixedDepositAccounts` | `FixedDepositAccountApi` | Fixed deposits |
+| `fixedDepositProducts` | `FixedDepositProductApi` | Fixed deposit products |
+| `fixedDepositAccountTransactions` | `FixedDepositAccountTransactionsApi` | FD transactions |
+| `floatingRates` | `FloatingRatesApi` | Floating rates |
+| `glAccounts` | `GeneralLedgerAccountApi` | GL accounts |
+| `globalConfigurations` | `GlobalConfigurationApi` | Global config |
+| `groups` | `GroupsApi` | Groups |
+| `holidays` | `HolidaysApi` | Holidays |
+| `hooks` | `HooksApi` | Hooks |
+| `images` | `ImagesApi` | Images (hand-crafted) |
+| `internalCob` | `InternalCobApi` | Internal COB |
+| `interestRateCharts` | `InterestRateChartApi` | Interest rate charts |
+| `interestRateChartLabs` | `InterestRateSlabAKAInterestBandsApi` | Interest bands |
+| `journalEntries` | `JournalEntriesApi` | Journal entries |
+| `reportMailings` | `ListReportMailingJobHistoryApi` | Report mailing history |
+| `loanCharges` | `LoanChargesApi` | Loan charges |
+| `loanCobCatchUpApi` | `LoanCobCatchUpApi` | Loan COB catch-up |
+| `loanCollaterals` | `LoanCollateralApi` | Loan collateral |
+| `loanCapitalizedIncome` | `LoanCapitalizedIncomeApi` | Capitalized income |
+| `loanProducts` | `LoanProductsApi` | Loan products |
+| `loanProductsDetails` | `LoanProductsDetailsApi` | Loan product details |
+| `loanSchedules` | `LoanReschedulingApi` | Loan rescheduling |
+| `loansPointInTimeApi` | `LoansPointInTimeApi` | Point-in-time loans |
+| `loans` | `LoansApi` | Loans |
+| `loanDisbursementDetails` | `LoanDisbursementDetailsApi` | Disbursement details |
+| `loanTransactions` | `LoanTransactionsApi` | Loan transactions |
+| `makerCheckers` | `MakerCheckerOr4EyeFunctionalityApi` | Maker-checker |
+| `financialActivyAccountMappings` | `MappingFinancialActivitiesToAccountsApi` | FA account mappings |
+| `mixMappings` | `MixMappingApi` | MIX mappings |
+| `mixReports` | `MixReportApi` | MIX reports |
+| `mixTaxonomies` | `MixTaxonomyApi` | MIX taxonomy |
+| `notes` | `NotesApi` | Notes |
+| `notifications` | `NotificationApi` | Notifications |
+| `offices` | `OfficesApi` | Offices |
+| `passwordPreferences` | `PasswordPreferencesApi` | Password prefs |
+| `paymentTypes` | `PaymentTypeApi` | Payment types |
+| `periodicAccrualAccounting` | `PeriodicAccrualAccountingApi` | Periodic accrual |
+| `permissions` | `PermissionsApi` | Permissions |
+| `provisioningCategories` | `ProvisioningCategoryApi` | Provisioning categories |
+| `provisioningCriterias` | `ProvisioningCriteriaApi` | Provisioning criteria |
+| `provisioningEntries` | `ProvisioningEntriesApi` | Provisioning entries |
+| `recurringDepositAccounts` | `RecurringDepositAccountApi` | Recurring deposits |
+| `recurringDepositAccountTransactions` | `RecurringDepositAccountTransactionsApi` | RD transactions |
+| `recurringDepositProducts` | `RecurringDepositProductApi` | RD products |
+| `reportMailingJobs` | `ReportMailingJobsApi` | Report mailing jobs |
+| `reports` | `ReportsApi` | Reports |
+| `rescheduleLoans` | `RescheduleLoansApi` | Reschedule loans |
+| `roles` | `RolesApi` | Roles |
+| `reportsRun` | `RunReportsApi` | Run reports (hand-crafted) |
+| `savingsAccounts` | `SavingsAccountApi` | Savings accounts |
+| `savingsAccountCharges` | `SavingsChargesApi` | Savings charges |
+| `savingsProducts` | `SavingsProductApi` | Savings products |
+| `savingsTransactions` | `SavingsAccountTransactionsApi` | Savings transactions |
+| `jobsScheduler` | `SchedulerApi` | Scheduler |
+| `jobs` | `SchedulerJobApi` | Scheduler jobs |
+| `surveyScorecards` | `ScoreCardApi` | Score cards |
+| `search` | `SearchApiApi` | Search |
+| `shareProducts` | `ProductsApi` | Share products |
+| `shareAccounts` | `ShareAccountApi` | Share accounts |
+| `surveyLookupTables` | `SpmApiLookUpTableApi` | SPM lookup tables |
+| `surveys` | `SpmSurveysApi` | SPM surveys |
+| `staff` | `StaffApi` | Staff |
+| `standingInstructions` | `StandingInstructionsApi` | Standing instructions |
+| `standingInstructionsHistory` | `StandingInstructionsHistoryApi` | SI history |
+| `taxComponents` | `TaxComponentsApi` | Tax components |
+| `taxGroups` | `TaxGroupApi` | Tax groups |
+| `tellers` | `TellerCashManagementApi` | Tellers |
+| `templates` | `TemplatesApi` | Templates |
+| `users` | `UsersApi` | Users |
+| `workingDays` | `WorkingDaysApi` | Working days |
+| `loanInterestPauseApi` | `LoanInterestPauseApi` | Loan interest pause |
+| `progressiveLoanApi` | `ProgressiveLoanApi` | Progressive loans |
+| `externalAssetOwners` | `ExternalAssetOwnersApi` | External asset owners |
+| `externalAssetOwnerLoanProductAttributes` | `ExternalAssetOwnerLoanProductAttributesApi` | Asset owner attributes |
+| `loanAccountLockApi` | `LoanAccountLockApi` | Loan account lock |
+| `inlineJobApi` | `InlineJobApi` | Inline jobs |
+| `loanBuyDownFeesApi` | `LoanBuyDownFeesApi` | Buy-down fees |
+
+The `legacy` field (type `DefaultApi`) is annotated `@Deprecated` with a TODO referencing FINERACT-1222.
+
+### Accessing raw infrastructure
+
+Two accessor methods expose the underlying transport:
+
+```java
+public OkHttpClient okHttpClient()     // returns the configured OkHttpClient
+public HttpUrl baseURL()               // returns the Retrofit base URL as HttpUrl
+```
+
+A back-door method allows consumers to create Retrofit services not enumerated in the facade:
+
+```java
+public <S> S createService(Class<S> serviceClass)
+```
+
+---
+
+## `FineractClient.Builder` — Configuration API
+
+**Nested class:** `FineractClient.Builder` (inner `static final` class of `FineractClient`)
+
+The builder is obtained via `FineractClient.builder()`. It maintains three internal objects:
+
+- `JSON json` — a new `JSON` instance (configures Gson)
+- `OkHttpClient.Builder okBuilder` — the OkHttp builder
+- `Retrofit.Builder retrofitBuilder` — pre-seeded with `ScalarsConverterFactory` and `GsonCustomConverterFactory`
+
+### Builder methods
+
+| Method | Signature | Effect |
+|---|---|---|
+| `baseURL` | `Builder baseURL(String baseURL)` | Sets the Retrofit base URL (required) |
+| `tenant` | `Builder tenant(String tenant)` | Configures `ApiKeyAuth` for `fineract-platform-tenantid` header |
+| `basicAuth` | `Builder basicAuth(String username, String password)` | Configures `HttpBasicAuth` interceptor |
+| `logging` | `Builder logging(Level level)` | Adds `HttpLoggingInterceptor` with the given OkHttp `Level` |
+| `readTimeout` | `Builder readTimeout(Duration timeout)` | Delegates to `OkHttpClient.Builder.readTimeout(Duration)` |
+| `insecure` | `Builder insecure(boolean insecure)` | Installs trust-all SSL — **see security warning below** |
+| `getRetrofitBuilder` | `Retrofit.Builder getRetrofitBuilder()` | Escape hatch to the Retrofit builder |
+| `getOkBuilder` | `OkHttpClient.Builder getOkBuilder()` | Escape hatch to the OkHttp builder |
+| `build` | `FineractClient build()` | Validates required fields, wires interceptors, calls `retrofitBuilder.build()` |
+
+The `build()` method enforces that `baseURL` is non-null; if `tenant`, `username`, or `password` are null it logs a warning rather than throwing. If all three required fields are provided, it calls `has(propertyName, value)` which throws `IllegalStateException` for null values.
+
+---
+
+## Authentication
+
+### HTTP Basic Authentication — `HttpBasicAuth`
+
+**Package:** `org.apache.fineract.client.auth`
+
+`HttpBasicAuth` implements `okhttp3.Interceptor`. When `FineractClient.Builder.basicAuth(username, password)` is called, the builder instantiates `HttpBasicAuth`, calls `basicAuth.setCredentials(username, password)`, then adds it to `okBuilder` via `okBuilder.addInterceptor(basicAuth)`.
+
+### Tenant Identification — `ApiKeyAuth`
+
+**Package:** `org.apache.fineract.client.auth`
+
+`ApiKeyAuth` also implements `okhttp3.Interceptor`. In `build()`, the builder creates:
+
+```java
+ApiKeyAuth tenantAuth = new ApiKeyAuth("header", "fineract-platform-tenantid");
+tenantAuth.setApiKey(tenant);
+okBuilder.addInterceptor(tenantAuth);
+```
+
+The header name injected by this interceptor is `fineract-platform-tenantid` (all lowercase). This is added to every request automatically.
+
+---
+
+## SSL/TLS — `insecure(boolean)`
+
+The `Builder.insecure(true)` method installs a trust-all `X509TrustManager` whose `checkClientTrusted` and `checkServerTrusted` methods are empty no-ops, a `HostnameVerifier` that always returns `true`, and a new `SSLContext` initialized with `SSLContext.getInstance("SSL")` (NB: the comment notes a TODO to decide between `"SSL"` and `"TLS"` as used in `ProcessorHelper`).
+
+> **⚠️ Security warning:** The Javadoc on `insecure()` explicitly states: *"DO NOT USE THIS when invoking a production server's API! This is intended for https://localhost:8443/ testing of development servers with self-signed certificates, only."* The SonarQube suppression annotations (`// NOSONAR`) are present on both the hostname verifier and both trust-manager methods.
+
+---
+
+## `OkHttpClient.Builder` — Advanced Configuration
+
+The `getOkBuilder()` method on `FineractClient.Builder` returns the underlying `OkHttpClient.Builder` directly. Use it to configure:
+
+- Additional interceptors (e.g., custom headers, retry logic)
+- Connection pools (`okBuilder.connectionPool(new ConnectionPool(...))`)
+- Write timeouts (`okBuilder.writeTimeout(...)`)
+- Call timeouts (`okBuilder.callTimeout(...)`)
+- Certificate pinning (`okBuilder.certificatePinner(...)`)
+
+`HttpLoggingInterceptor` from the `okhttp3-logging-interceptor` artifact is used by `Builder.logging(Level level)`. Available levels: `NONE`, `BASIC`, `HEADERS`, `BODY` from `okhttp3.logging.HttpLoggingInterceptor.Level`.
+
+---
+
+## Hand-Crafted Service Interfaces
+
+The three interfaces below exist because the OpenAPI generator produces incorrect code for their respective endpoints.
+
+### `DocumentsApiFixed`
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/services/DocumentsApiFixed.java`
+**Package:** `org.apache.fineract.client.services`
+
+Exists to fix [FINERACT-1227](https://issues.apache.org/jira/browse/FINERACT-1227). The generated `DocumentsApi` does not correctly annotate binary file uploads as `@Multipart`. This hand-crafted replacement uses `@retrofit2.http.Multipart` and `@retrofit2.http.Part okhttp3.MultipartBody.Part file` to handle file uploads correctly.
+
+Methods:
+
+| Method | HTTP | Path | Returns |
+|---|---|---|---|
+| `createDocument(entityType, entityId, file, name, description)` | `@POST` | `v1/{entityType}/{entityId}/documents` | `Call<DocumentCreateResponse>` |
+| `deleteDocument(entityType, entityId, documentId)` | `@DELETE` | `v1/{entityType}/{entityId}/documents/{documentId}` | `Call<DocumentDeleteResponse>` |
+| `downloadFile(entityType, entityId, documentId)` | `@GET` | `v1/{entityType}/{entityId}/documents/{documentId}/attachment` | `Call<ResponseBody>` |
+| `getDocument(entityType, entityId, documentId)` | `@GET` | `v1/{entityType}/{entityId}/documents/{documentId}` | `Call<DocumentData>` |
+| `retrieveAllDocuments(entityType, entityId)` | `@GET` | `v1/{entityType}/{entityId}/documents` | `Call<List<DocumentData>>` |
+| `updateDocument(entityType, entityId, documentId, file, name, description)` | `@PUT` | `v1/{entityType}/{entityId}/documents/{documentId}` | `Call<DocumentUpdateResponse>` |
+
+The `file` parameter is `okhttp3.MultipartBody.Part` — build it with `Parts.fromFile(File)` or `Parts.fromBytes(String, byte[])`.
+
+Accessed via `FineractClient.documents`.
+
+### `ImagesApi`
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/services/ImagesApi.java`
+**Package:** `org.apache.fineract.client.services`
+
+Entirely hand-written. Fixes both FINERACT-1222 (images end up in `DefaultApi`) and FINERACT-1227 (multipart encoding). Uses `@retrofit2.http.Multipart` and `@retrofit2.http.Part okhttp3.MultipartBody.Part file`.
+
+Methods:
+
+| Method | HTTP | Path | Returns |
+|---|---|---|---|
+| `create(entityType, entityId, file)` | `@POST` | `v1/{entityType}/{entityId}/images` | `Call<Void>` |
+| `get(entityType, entityId, maxWidth, maxHeight, output)` | `@GET` | `v1/{entityType}/{entityId}/images` | `Call<ResponseBody>` |
+| `update(entityType, entityId, file)` | `@PUT` | `v1/{entityType}/{entityId}/images` | `Call<Void>` |
+| `delete(entityType, entityId)` | `@DELETE` | `v1/{entityType}/{entityId}/images` | `Call<Void>` |
+
+Accessed via `FineractClient.images`.
+
+### `RunReportsApi`
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/services/RunReportsApi.java`
+**Package:** `org.apache.fineract.client.services`
+
+Fixes [FINERACT-1263](https://issues.apache.org/jira/browse/FINERACT-1263). The generated reports API does not support dynamic query parameters. This hand-crafted interface uses `@QueryMap Map<String, String> parameters`.
+
+Methods:
+
+| Method | Returns |
+|---|---|
+| `runReportGetData(reportName, parameters)` | `Call<RunReportsResponse>` |
+| `runReportGetFile(reportName, parameters)` | `Call<ResponseBody>` |
+
+Accessed via `FineractClient.reportsRun`.
+
+---
+
+## `Calls` — Call Execution Utility
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/util/Calls.java`
+**Package:** `org.apache.fineract.client.util`
+
+A final utility class (private constructor, all methods static). Intended to be statically imported. Wraps Retrofit `Call<T>` execution, mapping `IOException` to `CallFailedRuntimeException`.
+
+### Methods
+
+```java
+// Most common: executes the call, asserts success, returns strongly-typed body
+public static <T> T ok(Call<T> call) throws CallFailedRuntimeException
+
+// Like ok() but returns the full Retrofit Response<T> (useful when you need response headers)
+public static <T> Response<T> okR(Call<T> call) throws CallFailedRuntimeException
+
+// Executes the call without asserting success; useful when testing non-200 results
+public static <T> Response<T> executeU(Call<T> call) throws CallFailedRuntimeException
+```
+
+`ok(call)` calls `okR(call).body()`. `okR(call)` calls `executeU(call)` then throws `CallFailedRuntimeException` if `!response.isSuccessful()`. `executeU(call)` calls `call.execute()` and wraps any `IOException` in a `CallFailedRuntimeException`.
+
+---
+
+## `CallFailedRuntimeException`
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/util/CallFailedRuntimeException.java`
+**Package:** `org.apache.fineract.client.util`
+
+Extends `RuntimeException`. Annotated `@Slf4j` (Lombok).
+
+### Constructors
+
+| Constructor | When used |
+|---|---|
+| `CallFailedRuntimeException(Call<T> call, Throwable t)` | Network-level failure (e.g., `IOException`) |
+| `CallFailedRuntimeException(Call<T> call, Response<T> response)` | Non-2xx HTTP response |
+
+### Fields and accessors
+
+- `private final Call<?> call` — the Retrofit call that failed; retrieved via `getCall()`
+- `private final Response<?> response` — the HTTP response, may be `null` on network errors; retrieved via `getResponse()`
+
+The `message(Call, Response)` helper builds the exception message from `call.request()`, `response.toString()`, `response.message()`, and `response.errorBody().string()`. The `getCall()` and `getResponse()` methods perform an unchecked cast to the caller's generic type.
+
+---
+
+## `Parts` — Multipart Body Factory
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/util/Parts.java`
+**Package:** `org.apache.fineract.client.util`
+
+Creates `okhttp3.MultipartBody.Part` instances for use with `DocumentsApiFixed` and `ImagesApi`.
+
+### Methods
+
+```java
+// Creates a Part from a File on disk. Field name is always "file".
+public static Part fromFile(File file)
+
+// Creates a Part from a byte[] with the given logical fileName. Field name is always "file".
+public static Part fromBytes(String fileName, byte[] bytes)
+
+// Extracts the filename from a Retrofit Response's Content-Disposition header.
+public static Optional<String> fileName(Response<?> response)
+```
+
+`fromFile` and `fromBytes` both call the package-local `mediaType(String fileName)` helper which maps file extensions to `MediaType` constants. Recognized extensions: `jpg`/`jpeg` → `image/jpeg`, `png`, `tif`/`tiff`, `gif`, `pdf`, `docx`, `doc`, `xlsx`, `xls`, `odt`, `ods`, `txt`. Unrecognized extensions return `null` `MediaType`.
+
+---
+
+## `ExternalIdAdapter` — Gson Type Adapter
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/util/adapter/ExternalIdAdapter.java`
+**Package:** `org.apache.fineract.client.util.adapter`
+
+Extends `TypeAdapter<ExternalId>` (Gson). Registered in `JSON`'s Gson builder for the `ExternalId` model class.
+
+**Serialization:** If `value != null && !value.getEmpty()`, writes `value.getValue()` as a JSON string; otherwise writes `null`.
+
+**Deserialization:** On `NULL` token returns `new ExternalId().empty(true)`; otherwise reads the string, returns `new ExternalId().empty(false).value(value)`.
+
+Note: The Feign module has a different `ExternalIdAdapter` at `org.apache.fineract.client.adapter.ExternalIdAdapter` that uses Jackson `JsonSerializer`/`JsonDeserializer` and a `SimpleModule`.
+
+---
+
+## `JSON` — Gson Configuration
+
+**File:** `fineract-client/src/main/java/org/apache/fineract/client/util/JSON.java`
+**Package:** `org.apache.fineract.client.util`
+
+Originally auto-generated, then hand-edited to fix [FINERACT-1220](https://issues.apache.org/jira/browse/FINERACT-1220) and [FINERACT-1231](https://issues.apache.org/jira/browse/FINERACT-1231).
+
+The `JSON` constructor builds a `Gson` instance via `GsonFireBuilder` registering:
+
+| Adapter class | Registered for |
+|---|---|
+| `DateTypeAdapter` (inner) | `java.util.Date` |
+| `SqlDateTypeAdapter` (inner) | `java.sql.Date` |
+| `OffsetDateTimeTypeAdapter` (inner) | `java.time.OffsetDateTime` |
+| `LocalDateTypeAdapter` (inner) | `java.time.LocalDate` |
+| `ExternalIdAdapter` | `org.apache.fineract.client.models.ExternalId` |
+
+`LocalDateTypeAdapter` uses `DateTimeFormatter` with pattern `"yyyy-MM-dd"`, which matches the constant `FineractClient.DATE_FORMAT = "yyyy-MM-dd"`.
+
+`OffsetDateTimeTypeAdapter` uses `DateTimeFormatter.ISO_OFFSET_DATE_TIME` and normalizes `+0000` suffix to `Z` during deserialization.
+
+`JSON` exposes `getGson()` (Lombok `@Getter`) and is used internally in `FineractClient.Builder` to seed the `Retrofit.Builder` with `GsonCustomConverterFactory.create(json.getGson())`.
+
+### `GsonCustomConverterFactory`
+
+A `Converter.Factory` that wraps `GsonConverterFactory`. For `String` return types it uses `GsonResponseBodyConverterToString`, which falls back to returning the raw response body string if Gson parsing fails. For all other types it delegates to `GsonConverterFactory`.
+
+---
+
+## Complete Usage Example
+
+```java
+import static org.apache.fineract.client.util.Calls.ok;
+import org.apache.fineract.client.util.FineractClient;
+import org.apache.fineract.client.util.Parts;
+import org.apache.fineract.client.models.PostClientsResponse;
+import org.apache.fineract.client.models.PostClientsRequest;
+import okhttp3.logging.HttpLoggingInterceptor.Level;
+import java.io.File;
+import java.time.Duration;
+
+// 1. Build the client
+FineractClient client = FineractClient.builder()
+    .baseURL("https://localhost:8443/fineract-provider/api/v1/")
+    .tenant("default")
+    .basicAuth("mifos", "password")
+    .logging(Level.BASIC)
+    .readTimeout(Duration.ofSeconds(60))
+    .insecure(true)       // only for localhost dev servers
+    .build();
+
+// 2. Call a generated API — Calls.ok() unwraps and throws on error
+PostClientsResponse response = ok(
+    client.clients.create(new PostClientsRequest()
+        .officeId(1L)
+        .firstname("John")
+        .lastname("Doe")
+        .active(true)
+        .dateFormat(FineractClient.DATE_FORMAT)
+    )
+);
+Long clientId = response.getClientId();
+
+// 3. Upload a document using the hand-crafted DocumentsApiFixed
+File contract = new File("/tmp/contract.pdf");
+ok(client.documents.createDocument(
+    "clients",
+    clientId,
+    Parts.fromFile(contract),
+    "Contract",
+    "Signed client contract"
+));
+
+// 4. Use RunReportsApi with dynamic parameters
+Map<String, String> params = Map.of("R_officeId", "1");
+RunReportsResponse report = ok(client.reportsRun.runReportGetData("Client Listing", params));
+```
+
+---
+
+## Generated API Structure
+
+Every generated service interface (e.g., `ClientApi`, `LoansApi`) follows the Retrofit convention:
+
+- Methods are annotated with `@GET`, `@POST`, `@PUT`, `@DELETE`, `@PATCH`
+- Path parameters use `@retrofit2.http.Path`
+- Query parameters use `@retrofit2.http.Query` or `@retrofit2.http.QueryMap`
+- Request bodies use `@retrofit2.http.Body`
+- All methods return `retrofit2.Call<T>` for synchronous or asynchronous execution
+
+Generated interfaces are in `org.apache.fineract.client.services`. Generated model POJOs are in `org.apache.fineract.client.models`. The build system deletes generated `JSON.java` and `ApiClient.java` and uses the hand-crafted versions from the `util` package instead.

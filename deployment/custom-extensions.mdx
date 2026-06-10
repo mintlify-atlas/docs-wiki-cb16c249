@@ -1,0 +1,606 @@
+---
+title: "Fineract Custom Extension System and Acme Reference"
+sidebarTitle: "Custom Extensions"
+description: "How to plug third-party code into Fineract without forking core: Spring AutoConfiguration, the custom/ directory layout, Acme reference modules, Liquibase hooks, and BDD tests."
+---
+
+Fineract provides a first-class extension mechanism under `custom/` that allows organisations to add business logic—new COB steps, batch jobs, repayment strategies, service overrides, external events, and Liquibase migrations—without modifying any Apache-maintained source file. Extensions are discovered automatically at build time (via `settings.gradle` traversal) and at runtime (via Spring Boot `AutoConfiguration.imports`). The `custom/acme/` subtree is the canonical reference implementation shipped with the codebase.
+
+---
+
+## How the Extension System Works
+
+### Build-Time Discovery
+
+`settings.gradle` scans three directory levels: `custom/<company>/<category>/<module>/`. Any directory matching this pattern (excluding `build` and `docker`) becomes a Gradle subproject with the path `:custom:<company>:<category>:<module>`.
+
+```groovy
+// settings.gradle
+file("${rootDir}/custom").eachDir { companyDir ->
+    if('build' != companyDir.name && 'docker' != companyDir.name) {
+        file("${rootDir}/custom/${companyDir.name}").eachDir { categoryDir ->
+            if('build' != categoryDir.name) {
+                file("${rootDir}/custom/${companyDir.name}/${categoryDir.name}").eachDir { moduleDir ->
+                    if('build' != moduleDir.name) {
+                        include ":custom:${companyDir.name}:${categoryDir.name}:${moduleDir.name}"
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+The same traversal runs in root `build.gradle` to populate both `fineractJavaProjects` and `fineractCustomProjects`:
+
+```groovy
+// build.gradle
+file("${rootDir}/custom").eachDir { companyDir ->
+    // ...
+    project.fineractJavaProjects.add(project(":custom:${companyDir.name}:..."))
+    project.fineractCustomProjects.add(project(":custom:${companyDir.name}:..."))
+}
+```
+
+`fineractCustomProjects` receives a lighter build config than core projects: Lombok, MapStruct, Spring Boot annotation processors, and a full Cucumber test dependency set, but no Checkstyle or SpotBugs enforcement.
+
+### Runtime Discovery
+
+Spring Boot's `AutoConfiguration.imports` mechanism (Spring Boot 3.x equivalent of `spring.factories`) registers each extension's auto-configuration class. Each `starter` module places its registration file at:
+
+```
+src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+```
+
+The file contains one fully-qualified class name per line. Spring Boot's `ImportCandidates` loader reads all such files on all JARs in the classpath and instantiates the listed `@AutoConfiguration` classes.
+
+### Custom Docker Image
+
+`custom/docker/build.gradle` defines a JIB-based Gradle task that assembles all discovered custom modules into a single Docker image:
+
+```groovy
+// custom/docker/build.gradle
+jib {
+    from { image = 'azul/zulu-openjdk-alpine:21' }
+    to   { image = 'fineract-custom'; tags = ["${project.version}", 'latest'] }
+    container {
+        mainClass = 'org.apache.fineract.ServerApplication'
+        ports = ['8080/tcp', '8443/tcp']
+        user = 'nobody:nogroup'
+    }
+    dependencies {
+        implementation project(':fineract-core')
+        implementation project(':fineract-provider')
+        // dynamically adds all :custom:<company>:<category>:<module> projects
+    }
+}
+```
+
+Build the custom image with:
+```bash
+./gradlew :custom:docker:jibDockerBuild
+```
+
+---
+
+## `custom/acme/` — Reference Implementation Structure
+
+The full file tree under `custom/acme/` covers five extension points:
+
+```
+custom/acme/
+├── event/
+│   ├── externalevent/          :custom:acme:event:externalevent
+│   │   ├── build.gradle
+│   │   ├── dependencies.gradle
+│   │   └── src/main/java/com/acme/fineract/event/externalevent/
+│   │       ├── AcmeLoanExternalEvent.java
+│   │       └── AcmeExternalEventSourceProviderConfig.java
+│   │   └── src/main/resources/db/custom-changelog/
+│   │       └── 0001_acme_external_event_configuration.xml
+│   └── starter/                :custom:acme:event:starter
+│       ├── build.gradle
+│       └── src/main/java/com/acme/fineract/event/starter/
+│           └── AcmeEventAutoConfiguration.java
+│       └── src/main/resources/META-INF/spring/
+│           └── org.springframework.boot.autoconfigure.AutoConfiguration.imports
+├── loan/
+│   ├── cob/                    :custom:acme:loan:cob
+│   │   └── src/main/java/com/acme/fineract/loan/cob/
+│   │       └── AcmeNoopBusinessStep.java
+│   │   └── src/main/resources/db/custom-changelog/
+│   │       └── 0001_acme_loan_cob.xml
+│   ├── job/                    :custom:acme:loan:job
+│   │   └── src/main/java/com/acme/fineract/loan/job/
+│   │       ├── AcmeJobName.java
+│   │       ├── AcmeJobNameConfig.java
+│   │       ├── AcmeNoopJobConfiguration.java
+│   │       └── AcmeNoopJobTasklet.java
+│   │   └── src/main/resources/db/custom-changelog/
+│   │       └── 0001_acme_loan_job.xml
+│   ├── processor/              :custom:acme:loan:processor
+│   │   └── src/main/java/com/acme/fineract/loan/processor/
+│   │       └── AcmeLoanRepaymentScheduleTransactionProcessor.java
+│   └── starter/                :custom:acme:loan:starter
+│       └── src/main/java/com/acme/fineract/loan/starter/
+│           └── AcmeLoanAutoConfiguration.java
+│       └── src/main/resources/META-INF/spring/
+│           └── org.springframework.boot.autoconfigure.AutoConfiguration.imports
+│       └── src/test/resources/features/
+│           └── cob.feature
+└── note/
+    ├── service/                :custom:acme:note:service
+    │   └── src/main/java/com/acme/fineract/portfolio/note/service/
+    │       ├── AcmeNoteReadPlatformService.java
+    │       └── AcmeNoteWritePlatformService.java
+    └── starter/                :custom:acme:note:starter
+        └── src/main/java/com/acme/fineract/portfolio/note/starter/
+            └── AcmeNoteAutoConfiguration.java
+        └── src/main/resources/META-INF/spring/
+            └── org.springframework.boot.autoconfigure.AutoConfiguration.imports
+        └── src/main/resources/db/custom-changelog/
+            └── 0001_acme_note_initial.xml
+```
+
+---
+
+## The Three Auto-Configuration Entry Points
+
+### `AcmeEventAutoConfiguration`
+
+File: `custom/acme/event/starter/src/main/java/com/acme/fineract/event/starter/AcmeEventAutoConfiguration.java`
+
+```java
+@AutoConfiguration
+@ComponentScan("com.acme.fineract.event.externalevent")
+public class AcmeEventAutoConfiguration {}
+```
+
+Registered in: `custom/acme/event/starter/src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`:
+```
+com.acme.fineract.event.starter.AcmeEventAutoConfiguration
+```
+
+No `@ConditionalOnProperty` — active unconditionally when the JAR is on the classpath. Enables component scan of `com.acme.fineract.event.externalevent`, picking up `AcmeLoanExternalEvent` and `AcmeExternalEventSourceProviderConfig`.
+
+---
+
+### `AcmeLoanAutoConfiguration`
+
+File: `custom/acme/loan/starter/src/main/java/com/acme/fineract/loan/starter/AcmeLoanAutoConfiguration.java`
+
+```java
+@AutoConfiguration
+@ComponentScan(basePackages = {
+    "com.acme.fineract.loan.cob",
+    "com.acme.fineract.loan.processor",
+    "com.acme.fineract.loan.job"
+})
+@ConditionalOnProperty("acme.loan.enabled")
+public class AcmeLoanAutoConfiguration {
+
+    @Bean
+    public LoanRepaymentScheduleTransactionProcessorFactory
+            loanRepaymentScheduleTransactionProcessorFactory(
+                AcmeLoanRepaymentScheduleTransactionProcessor defaultProcessor,
+                List<LoanRepaymentScheduleTransactionProcessor> processors) {
+        return new LoanRepaymentScheduleTransactionProcessorFactory(defaultProcessor, processors);
+    }
+}
+```
+
+Registered in: `custom/acme/loan/starter/src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`:
+```
+com.acme.fineract.loan.starter.AcmeLoanAutoConfiguration
+```
+
+**Activation**: requires `acme.loan.enabled=true` in `application.properties` or as an environment variable. The bean registers a custom `LoanRepaymentScheduleTransactionProcessorFactory` that replaces the core factory, routing all loan transactions through `AcmeLoanRepaymentScheduleTransactionProcessor`.
+
+---
+
+### `AcmeNoteAutoConfiguration`
+
+File: `custom/acme/note/starter/src/main/java/com/acme/fineract/portfolio/note/starter/AcmeNoteAutoConfiguration.java`
+
+```java
+@AutoConfiguration
+@ComponentScan("com.acme.fineract.portfolio.note")
+@ConditionalOnProperty("acme.note.enabled")
+public class AcmeNoteAutoConfiguration {}
+```
+
+Registered in: `custom/acme/note/starter/src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`:
+```
+com.acme.fineract.portfolio.note.starter.AcmeNoteAutoConfiguration
+```
+
+**Activation**: requires `acme.note.enabled=true`. Scans `com.acme.fineract.portfolio.note`, discovering `AcmeNoteReadPlatformService` and `AcmeNoteWritePlatformService` which are both `@ConditionalOnProperty("acme.note.enabled")` themselves — a double-guard pattern.
+
+---
+
+## Extension Point Details
+
+### `acme/event/externalevent/` — Custom External Event
+
+**`AcmeLoanExternalEvent`** (`com.acme.fineract.event.externalevent`)
+
+Extends `LoanBusinessEvent` (from `fineract-core`) to define a new business event type with string key `"AcmeLoanExternalEvent"`:
+
+```java
+public class AcmeLoanExternalEvent extends LoanBusinessEvent {
+    private static final String TYPE = "AcmeLoanExternalEvent";
+
+    public AcmeLoanExternalEvent(Loan value) { super(value); }
+
+    @Override
+    public String getType() { return TYPE; }
+}
+```
+
+**`AcmeExternalEventSourceProviderConfig`** (`com.acme.fineract.event.externalevent`)
+
+Registers a `SimpleExternalEventSourceProvider` bean pointing at package `com.acme.fineract.event.externalevent` so the framework's event validation layer recognises event classes from this package:
+
+```java
+@Configuration
+public class AcmeExternalEventSourceProviderConfig {
+    @Bean
+    public ExternalEventSourceProvider acmeEventSourceProvider() {
+        return new SimpleExternalEventSourceProvider(
+            List.of(new ExternalEventSourceData("com.acme.fineract.event.externalevent")));
+    }
+}
+```
+
+**Liquibase changeset** (`db/custom-changelog/0001_acme_external_event_configuration.xml`): Inserts the event type into `m_external_event_configuration` with `enabled=false`:
+```xml
+<insert tableName="m_external_event_configuration">
+    <column name="type" value="AcmeLoanExternalEvent"/>
+    <column name="enabled" valueBoolean="false"/>
+</insert>
+```
+
+---
+
+### `acme/loan/cob/` — Custom COB Business Step
+
+**`AcmeNoopBusinessStep`** (`com.acme.fineract.loan.cob`)
+
+Implements `LoanCOBBusinessStep` (from `fineract-cob`). The step is registered as a Spring `@Component` and its step name `"ACME_LOAN_NOOP"` is used as the key in the COB orchestration:
+
+```java
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class AcmeNoopBusinessStep implements LoanCOBBusinessStep, InitializingBean {
+
+    private static final String ENUM_STYLED_NAME = "ACME_LOAN_NOOP";
+    private static final String HUMAN_READABLE_NAME = "ACME Loan Noop";
+
+    private final LoanAccountDomainService loanAccountDomainService; // DI demonstration
+
+    @Override
+    public Loan execute(Loan input) { return input; } // no-op
+
+    @Override public String getEnumStyledName() { return ENUM_STYLED_NAME; }
+    @Override public String getHumanReadableName() { return HUMAN_READABLE_NAME; }
+}
+```
+
+`InitializingBean.afterPropertiesSet()` logs a warning on startup confirming DI succeeded.
+
+**Liquibase changeset** (`db/custom-changelog/0001_acme_loan_cob.xml`): Inserts the step into `m_batch_business_steps` at position 5 for the `LOAN_CLOSE_OF_BUSINESS` job:
+```xml
+<insert tableName="m_batch_business_steps">
+    <column name="job_name" value="LOAN_CLOSE_OF_BUSINESS"/>
+    <column name="step_name" value="ACME_LOAN_NOOP"/>
+    <column name="step_order" value="5"/>
+</insert>
+```
+
+---
+
+### `acme/loan/job/` — Custom Spring Batch Job
+
+Three classes collaborate to register a new schedulable job.
+
+**`AcmeJobName`** (`com.acme.fineract.loan.job`) — enum defining the job name:
+```java
+public enum AcmeJobName {
+    ACME_NOOP_JOB("Acme Noop Job");
+    // ...
+}
+```
+
+**`AcmeJobNameConfig`** (`com.acme.fineract.loan.job`) — registers the job in Fineract's job registry:
+```java
+@Configuration
+public class AcmeJobNameConfig {
+    @Bean
+    public JobNameProvider acmeJobNameProvider() {
+        return new SimpleJobNameProvider(
+            List.of(new JobNameData(
+                AcmeJobName.ACME_NOOP_JOB.name(),
+                AcmeJobName.ACME_NOOP_JOB.toString())));
+    }
+}
+```
+
+**`AcmeNoopJobConfiguration`** (`com.acme.fineract.loan.job`) — defines the Spring Batch `Job` and `Step` beans:
+```java
+@Configuration
+@RequiredArgsConstructor
+public class AcmeNoopJobConfiguration {
+
+    @Bean
+    protected Step acmeNoopJobStep() {
+        return new StepBuilder(AcmeJobName.ACME_NOOP_JOB.name(), jobRepository)
+            .tasklet(tasklet, transactionManager).build();
+    }
+
+    @Bean
+    public Job acmeNoopJob() {
+        return new JobBuilder(AcmeJobName.ACME_NOOP_JOB.name(), jobRepository)
+            .start(acmeNoopJobStep())
+            .incrementer(new RunIdIncrementer()).build();
+    }
+}
+```
+
+**`AcmeNoopJobTasklet`** (`com.acme.fineract.loan.job`) — the execution unit:
+```java
+@Slf4j
+@Component
+public class AcmeNoopJobTasklet implements Tasklet {
+    @Override
+    public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) {
+        log.info("Acme custom job execution");
+        return RepeatStatus.FINISHED;
+    }
+}
+```
+
+**Liquibase changeset** (`db/custom-changelog/0001_acme_loan_job.xml`): Inserts into the `job` table with cron `0 1 0 1/1 * ? *` (daily at 00:01), `is_active=false`, `short_name='ACM_NOOP'`.
+
+---
+
+### `acme/loan/processor/` — Custom Repayment Strategy
+
+**`AcmeLoanRepaymentScheduleTransactionProcessor`** (`com.acme.fineract.loan.processor`)
+
+Extends `FineractStyleLoanRepaymentScheduleTransactionProcessor` (from `fineract-loan`) to register a new repayment strategy code:
+
+```java
+@Component
+public class AcmeLoanRepaymentScheduleTransactionProcessor
+        extends FineractStyleLoanRepaymentScheduleTransactionProcessor {
+
+    public static final String STRATEGY_CODE = "acme-standard-strategy";
+    public static final String STRATEGY_NAME =
+        "ACME Corp.: standard loan transaction processing strategy";
+
+    public AcmeLoanRepaymentScheduleTransactionProcessor(
+            ExternalIdFactory externalIdFactory,
+            LoanChargeValidator loanChargeValidator,
+            LoanBalanceService loanBalanceService) {
+        super(externalIdFactory, loanChargeValidator, loanBalanceService);
+    }
+
+    @Override public String getCode() { return STRATEGY_CODE; }
+    @Override public String getName() { return STRATEGY_NAME; }
+}
+```
+
+`AcmeLoanAutoConfiguration` registers a `LoanRepaymentScheduleTransactionProcessorFactory` bean that uses this as the default processor, overriding the core default factory bean.
+
+---
+
+### `acme/note/service/` — Service Override Pattern
+
+Both `AcmeNoteReadPlatformService` and `AcmeNoteWritePlatformService` implement the core interfaces `NoteReadPlatformService` and `NoteWritePlatformService` (from `fineract-provider`) and carry `@ConditionalOnProperty("acme.note.enabled")`.
+
+Because Spring Boot respects `@AutoConfiguration` ordering and `@ConditionalOnProperty`, when `acme.note.enabled=true` these beans replace the core implementations. This is the canonical pattern for service overrides without modifying core code.
+
+```java
+@Slf4j
+@Service
+@ConditionalOnProperty("acme.note.enabled")
+public class AcmeNoteReadPlatformService implements NoteReadPlatformService, InitializingBean {
+
+    @Override
+    public NoteData retrieveNote(Long noteId, Long resourceId, Integer noteTypeId) {
+        return null; // override with real logic
+    }
+
+    @Override
+    public List<NoteData> retrieveNotesByResource(Long resourceId, Integer noteTypeId) {
+        return Collections.emptyList();
+    }
+}
+```
+
+**Liquibase changeset** (`db/custom-changelog/0001_acme_note_initial.xml`): Creates table `acme_note_dummy` as a placeholder schema migration demonstrating the custom changeset mechanism.
+
+---
+
+## Liquibase Integration
+
+Fineract's core Liquibase runner picks up XML changesets from all classpath resources matching `db/custom-changelog/*.xml`. Extension modules place their changesets under:
+
+```
+src/main/resources/db/custom-changelog/<sequence>_<description>.xml
+```
+
+| Module | Changeset File | What It Does |
+|---|---|---|
+| `acme:event:externalevent` | `0001_acme_external_event_configuration.xml` | Inserts `AcmeLoanExternalEvent` into `m_external_event_configuration` |
+| `acme:loan:cob` | `0001_acme_loan_cob.xml` | Inserts `ACME_LOAN_NOOP` step into `m_batch_business_steps` |
+| `acme:loan:job` | `0001_acme_loan_job.xml` | Inserts `Acme Noop Job` into `job` table (2 changeSets: insert + update `short_name`) |
+| `acme:note:starter` | `0001_acme_note_initial.xml` | Creates `acme_note_dummy` table |
+
+All changesets use Liquibase schema `dbchangelog-4.1.xsd` and `author="acme"`.
+
+---
+
+## Cucumber/BDD Test Integration
+
+The `fineractCustomProjects` configuration in `build.gradle` adds full Cucumber support to every custom module's test classpath:
+
+```groovy
+testImplementation(
+    'io.cucumber:cucumber-core',
+    'io.cucumber:cucumber-java:7.34.3',
+    'io.cucumber:cucumber-java8:7.34.3',
+    'io.cucumber:cucumber-junit-platform-engine:7.34.3',
+    'io.cucumber:cucumber-spring:7.34.3',
+)
+```
+
+Feature files live in `src/test/resources/features/`. The `cob.feature` in `acme:loan:starter` demonstrates testing Spring Boot auto-configuration wiring using `ApplicationContextRunner`:
+
+```gherkin
+# custom/acme/loan/starter/src/test/resources/features/cob.feature
+Feature: COB Feature
+
+  @modules
+  Scenario Outline: Verify that the dependency injection of steps into the step service works
+    Given An auto configuration <autoConfigurationClass> and a service configuration <configurationClass>
+    When The user retrieves the step service with step class <stepClass> and name <stepName>
+    Then The step service should have a result
+
+    Examples:
+      | autoConfigurationClass                          | configurationClass                                      | stepClass                                       | stepName       |
+      | com.acme.fineract.loan.starter.AcmeLoanAutoConfiguration | com.acme.fineract.loan.starter.TestDefaultConfiguration | com.acme.fineract.loan.cob.AcmeNoopBusinessStep | ACME_LOAN_NOOP |
+```
+
+The step definition class `AcmeBusinessStepDefinitions` uses `ApplicationContextRunner` to bootstrap only the auto-configuration under test (no full Spring context startup required).
+
+---
+
+## Adding a New Company Module
+
+<Steps>
+  <Step title="Create the directory structure">
+    Create `custom/<company>/<category>/<module>/` directories. Follow the `custom/acme/` pattern: a `starter` module holding the `@AutoConfiguration` class, and separate `*` modules for each concern (COB step, job, processor, service).
+
+    Minimum required files per module:
+    ```
+    custom/<company>/<category>/<module>/
+    ├── build.gradle          # description, group, archivesName, apply from: 'dependencies.gradle'
+    └── dependencies.gradle   # implementation(project(':fineract-core')), etc.
+    ```
+  </Step>
+
+  <Step title="Write the build.gradle">
+    ```groovy
+    description = 'MyCompany Fineract Loan COB'
+    group = 'com.mycompany.fineract'
+
+    base {
+        archivesName = 'mycompany-fineract-loan-cob'
+    }
+
+    apply from: 'dependencies.gradle'
+    ```
+
+    In `dependencies.gradle`, reference core Fineract modules by project path:
+    ```groovy
+    dependencies {
+        implementation(project(':fineract-core'))
+        implementation(project(':fineract-cob'))
+        implementation(project(':fineract-loan'))
+    }
+    ```
+  </Step>
+
+  <Step title="No changes to settings.gradle required">
+    `settings.gradle` and `build.gradle` discover new modules dynamically. As long as the directory pattern `custom/<company>/<category>/<module>/` is followed and `build.gradle` exists, the module is included automatically on the next Gradle sync.
+  </Step>
+
+  <Step title="Create the AutoConfiguration class">
+    In your `starter` module, create:
+
+    ```java
+    package com.mycompany.fineract.loan.starter;
+
+    @AutoConfiguration
+    @ComponentScan("com.mycompany.fineract.loan")
+    @ConditionalOnProperty("mycompany.loan.enabled")
+    public class MyCompanyLoanAutoConfiguration { }
+    ```
+
+    Create the registration file at:
+    ```
+    src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+    ```
+    containing:
+    ```
+    com.mycompany.fineract.loan.starter.MyCompanyLoanAutoConfiguration
+    ```
+  </Step>
+
+  <Step title="Implement the extension point">
+    For a COB step, implement `LoanCOBBusinessStep` and annotate with `@Component`. For a job, implement `Tasklet` and define a `Job` bean via `JobBuilder`. For a repayment strategy, extend `FineractStyleLoanRepaymentScheduleTransactionProcessor` or implement `LoanRepaymentScheduleTransactionProcessor`. For a service override, implement the target interface with `@ConditionalOnProperty`.
+  </Step>
+
+  <Step title="Add Liquibase changesets">
+    Place XML changesets in `src/main/resources/db/custom-changelog/`. Prefix filenames with a zero-padded sequence number. The core Liquibase runner scans all `db/custom-changelog/*.xml` files on the classpath.
+  </Step>
+
+  <Step title="Add BDD tests">
+    Create `src/test/resources/features/*.feature` and step definition classes in `src/test/java/`. Use `ApplicationContextRunner` to test auto-configuration wiring in isolation without starting a full Spring context.
+  </Step>
+
+  <Step title="Activate the extension at runtime">
+    Set the activation property in `application.properties` or as an environment variable:
+    ```
+    mycompany.loan.enabled=true
+    ```
+    Or in Docker:
+    ```
+    MYCOMPANY_LOAN_ENABLED=true
+    ```
+  </Step>
+</Steps>
+
+---
+
+## `fineractCustomProjects` Build Variable
+
+`fineractCustomProjects` is defined in `buildscript.ext` as an initially empty list:
+
+```groovy
+// build.gradle
+buildscript {
+    ext {
+        fineractCustomProjects = []
+    }
+}
+```
+
+It is populated dynamically and then used in `configure(project.fineractCustomProjects)` to apply the lighter custom-module configuration (annotation processors, Cucumber test deps, no Checkstyle/SpotBugs). Accessing it programmatically in build scripts:
+
+```groovy
+project.fineractCustomProjects  // List<Project> of all :custom:*:*:* subprojects
+```
+
+---
+
+## Complete Symbol Reference
+
+| Symbol | Package | Module | Type | Description |
+|---|---|---|---|---|
+| `AcmeEventAutoConfiguration` | `com.acme.fineract.event.starter` | `:custom:acme:event:starter` | `@AutoConfiguration` | Entry point for event extension (no condition) |
+| `AcmeLoanExternalEvent` | `com.acme.fineract.event.externalevent` | `:custom:acme:event:externalevent` | `LoanBusinessEvent` | Custom business event with type `"AcmeLoanExternalEvent"` |
+| `AcmeExternalEventSourceProviderConfig` | `com.acme.fineract.event.externalevent` | `:custom:acme:event:externalevent` | `@Configuration` | Registers `ExternalEventSourceProvider` for the `com.acme.fineract.event.externalevent` package |
+| `AcmeLoanAutoConfiguration` | `com.acme.fineract.loan.starter` | `:custom:acme:loan:starter` | `@AutoConfiguration` | Entry point for loan extension; requires `acme.loan.enabled=true` |
+| `AcmeNoopBusinessStep` | `com.acme.fineract.loan.cob` | `:custom:acme:loan:cob` | `LoanCOBBusinessStep` | COB step with enum-styled name `ACME_LOAN_NOOP` |
+| `AcmeJobName` | `com.acme.fineract.loan.job` | `:custom:acme:loan:job` | `enum` | Defines `ACME_NOOP_JOB("Acme Noop Job")` |
+| `AcmeJobNameConfig` | `com.acme.fineract.loan.job` | `:custom:acme:loan:job` | `@Configuration` | Registers `JobNameProvider` bean via `SimpleJobNameProvider` |
+| `AcmeNoopJobConfiguration` | `com.acme.fineract.loan.job` | `:custom:acme:loan:job` | `@Configuration` | Defines `acmeNoopJob` `Job` bean and `acmeNoopJobStep` `Step` bean |
+| `AcmeNoopJobTasklet` | `com.acme.fineract.loan.job` | `:custom:acme:loan:job` | `Tasklet` | No-op `Tasklet` implementation |
+| `AcmeLoanRepaymentScheduleTransactionProcessor` | `com.acme.fineract.loan.processor` | `:custom:acme:loan:processor` | `FineractStyleLoanRepaymentScheduleTransactionProcessor` | Strategy code `acme-standard-strategy` |
+| `AcmeNoteAutoConfiguration` | `com.acme.fineract.portfolio.note.starter` | `:custom:acme:note:starter` | `@AutoConfiguration` | Entry point for note service override; requires `acme.note.enabled=true` |
+| `AcmeNoteReadPlatformService` | `com.acme.fineract.portfolio.note.service` | `:custom:acme:note:service` | `NoteReadPlatformService` | Replaces core read service when `acme.note.enabled=true` |
+| `AcmeNoteWritePlatformService` | `com.acme.fineract.portfolio.note.service` | `:custom:acme:note:service` | `NoteWritePlatformService` | Replaces core write service when `acme.note.enabled=true` |
+| `AcmeBusinessStepDefinitions` | `com.acme.fineract.loan.starter` | `:custom:acme:loan:starter` (test) | Cucumber step defs | BDD steps for COB wiring tests using `ApplicationContextRunner` |

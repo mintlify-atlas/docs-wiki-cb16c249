@@ -1,72 +1,186 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mintlify Starter Kit",
+  "name": "Fineract",
+  "theme": "maple",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#c35696",
+    "light": "#1d5e8b",
+    "dark": "#faf6fa"
   },
-  "favicon": "/favicon.svg",
-  "navigation": {
-    "pages": [
-      {
-        "group": "Getting Started",
-        "pages": [
-          "index",
-          "quickstart"
-        ]
-      }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
+  "favicon": "https://media.brand.dev/cbc27f91-fd3b-452d-89c7-5e7ded5150f3.jpg",
   "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
     "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://app.mintlify.com"
+      "type": "github",
+      "href": "https://github.com/apache/fineract"
     }
-  },
-  "contextual": {
-    "options": [
-      "copy",
-      "view",
-      "chatgpt",
-      "claude",
-      "perplexity",
-      "mcp",
-      "cursor",
-      "vscode"
-    ]
   },
   "footer": {
     "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
+      "github": "https://github.com/apache/fineract"
     }
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Architecture",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "overview/introduction",
+              "overview/architecture",
+              "overview/module-map"
+            ]
+          },
+          {
+            "group": "Core Infrastructure",
+            "pages": [
+              "core/fineract-core",
+              "core/command-bus",
+              "core/event-system",
+              "core/multi-tenancy",
+              "core/database-routing"
+            ]
+          },
+          {
+            "group": "Security",
+            "pages": [
+              "security/authentication",
+              "security/authorization",
+              "security/two-factor",
+              "security/oauth2-oidc"
+            ]
+          },
+          {
+            "group": "REST API Layer",
+            "pages": [
+              "api/api-overview",
+              "api/request-lifecycle",
+              "api/batch-api",
+              "api/idempotency"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Domain Modules",
+        "groups": [
+          {
+            "group": "Loan Engine",
+            "pages": [
+              "loans/loan-domain",
+              "loans/loan-products",
+              "loans/loan-schedule",
+              "loans/progressive-loan",
+              "loans/transaction-processors",
+              "loans/delinquency",
+              "loans/loan-origination"
+            ]
+          },
+          {
+            "group": "Savings & Deposits",
+            "pages": [
+              "savings/savings-accounts",
+              "savings/deposit-products",
+              "savings/interest-rate-charts"
+            ]
+          },
+          {
+            "group": "Accounting",
+            "pages": [
+              "accounting/chart-of-accounts",
+              "accounting/journal-entries",
+              "accounting/accrual-accounting",
+              "accounting/provisioning"
+            ]
+          },
+          {
+            "group": "Supporting Domains",
+            "pages": [
+              "domains/charges-and-tax",
+              "domains/investor-transfers",
+              "domains/branch-teller",
+              "domains/working-capital-loan",
+              "domains/clients-and-groups",
+              "domains/reporting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Platform Services",
+        "groups": [
+          {
+            "group": "Close of Business (COB)",
+            "pages": [
+              "cob/cob-overview",
+              "cob/cob-pipeline",
+              "cob/cob-business-steps",
+              "cob/account-locking"
+            ]
+          },
+          {
+            "group": "Background Jobs",
+            "pages": [
+              "jobs/scheduler",
+              "jobs/partitioned-jobs",
+              "jobs/messaging-backends"
+            ]
+          },
+          {
+            "group": "External Events",
+            "pages": [
+              "events/external-events",
+              "events/avro-schemas",
+              "events/event-producers"
+            ]
+          },
+          {
+            "group": "Document & Content",
+            "pages": [
+              "documents/document-management",
+              "documents/content-store"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Operations",
+        "groups": [
+          {
+            "group": "Configuration",
+            "pages": [
+              "config/fineract-properties",
+              "config/spring-profiles",
+              "config/instance-modes"
+            ]
+          },
+          {
+            "group": "Database & Migrations",
+            "pages": [
+              "database/liquibase-migrations",
+              "database/multi-tenant-schema",
+              "database/supported-databases"
+            ]
+          },
+          {
+            "group": "Build & Deployment",
+            "pages": [
+              "deployment/build-system",
+              "deployment/docker-compose",
+              "deployment/kubernetes",
+              "deployment/custom-extensions"
+            ]
+          },
+          {
+            "group": "Client SDKs",
+            "pages": [
+              "clients/java-client",
+              "clients/feign-client"
+            ]
+          }
+        ]
+      }
+    ]
   }
 }

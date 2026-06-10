@@ -1,0 +1,340 @@
+---
+title: "Supported Databases: PostgreSQL, MySQL, and MariaDB"
+sidebarTitle: "Supported Databases"
+description: "DatabaseType enum, driver class names, RoutingDataSource dialect detection, SQL differences per DB, Docker env files, Liquibase compatibility, and test database rationale."
+---
+
+Apache Fineract supports three relational databases: **PostgreSQL**, **MySQL**, and **MariaDB**. The active database is determined at startup by inspecting the JDBC driver class name configured in `spring.datasource.hikari.driverClassName`. All three databases work with the same Liquibase changesets; database-specific SQL is handled through either Liquibase `dbms` attributes, Liquibase `context` expressions, or the `DatabaseSpecificSQLGenerator` component at runtime. The default driver in `application.properties` is `org.postgresql.Driver`.
+
+## `DatabaseType` Enum
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.DatabaseType`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DatabaseType.java`
+
+```java
+public enum DatabaseType {
+    MYSQL,      // covers MySQL and MariaDB
+    POSTGRESQL; // covers PostgreSQL only
+
+    public boolean isMySql()    { return this == MYSQL; }
+    public boolean isPostgres() { return this == POSTGRESQL; }
+}
+```
+
+Note that `DatabaseType` has only two values — `MYSQL` and `POSTGRESQL`. Both the MySQL and MariaDB drivers map to `DatabaseType.MYSQL`. There is no separate `MARIADB` enum value; MariaDB is treated as MySQL at the SQL generation layer.
+
+## `DatabaseTypeResolver`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.DatabaseTypeResolver`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DatabaseTypeResolver.java`
+
+`DatabaseTypeResolver` is a Spring `@Component` that implements `InitializingBean`. It reads the driver class name from the `HikariConfig` bean and maps it to a `DatabaseType` at application startup via a static `Map`:
+
+| Driver class name | Maps to `DatabaseType` |
+|---|---|
+| `org.mariadb.jdbc.Driver` | `MYSQL` |
+| `com.mysql.jdbc.Driver` | `MYSQL` |
+| `com.mysql.cj.jdbc.Driver` | `MYSQL` |
+| `org.postgresql.Driver` | `POSTGRESQL` |
+
+If the driver class name is not in this map, `determineDatabaseType()` throws `IllegalArgumentException("The driver's class is not supported " + driverClassName)`. The resolved type is stored in a static `AtomicReference<DatabaseType> currentDatabaseType` for thread-safe access throughout the application lifecycle.
+
+Public methods:
+- `databaseType()` — returns the current `DatabaseType`.
+- `isPostgreSQL()` — returns `true` if PostgreSQL.
+- `isMySQL()` — returns `true` if MySQL or MariaDB.
+
+## HikariCP Driver Class Names
+
+The driver class name flows from the env var `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` into `spring.datasource.hikari.driverClassName`. The `HikariCpConfig` bean (`org.apache.fineract.infrastructure.core.config.HikariCpConfig`) binds all `spring.datasource.hikari.*` properties into a `HikariDataSource` bean named `hikariTenantDataSource`.
+
+| Database | Driver class (`FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME`) | JDBC URL prefix | Default port |
+|---|---|---|---|
+| PostgreSQL | `org.postgresql.Driver` | `jdbc:postgresql` | `5432` |
+| MySQL | `com.mysql.cj.jdbc.Driver` | `jdbc:mysql` | `3306` |
+| MariaDB | `org.mariadb.jdbc.Driver` | `jdbc:mariadb` | `3306` |
+
+The JDBC URL format is `{prefix}://{host}:{port}/{database}[?{parameters}]`, assembled by `FineractPlatformTenantConnection.toJdbcUrl(protocol, host, port, db, parameters)` and `resolveProtocol(driverClassName)`.
+
+## Docker Environment Files
+
+Three environment files in `config/docker/env/` configure the full database stack for Docker Compose deployments:
+
+### `config/docker/env/fineract-postgresql.env`
+
+```ini
+FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.postgresql.Driver
+FINERACT_HIKARI_JDBC_URL=jdbc:postgresql://db:5432/fineract_tenants
+FINERACT_HIKARI_USERNAME=postgres
+FINERACT_HIKARI_PASSWORD=skdcnwauicn2ucnaecasdsajdnizucawencascdca
+FINERACT_DEFAULT_TENANTDB_PORT=5432
+FINERACT_DEFAULT_TENANTDB_UID=postgres
+```
+
+### `config/docker/env/fineract-mysql.env`
+
+```ini
+FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=com.mysql.cj.jdbc.Driver
+FINERACT_HIKARI_JDBC_URL=jdbc:mysql://db:3306/fineract_tenants
+FINERACT_DEFAULT_TENANTDB_PORT=3306
+FINERACT_DEFAULT_TENANTDB_UID=root
+```
+
+### `config/docker/env/fineract-mariadb.env`
+
+```ini
+FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.mariadb.jdbc.Driver
+FINERACT_HIKARI_JDBC_URL=jdbc:mariadb://db:3306/fineract_tenants
+FINERACT_DEFAULT_TENANTDB_PORT=3306
+FINERACT_DEFAULT_TENANTDB_UID=root
+```
+
+The `FINERACT_DEFAULT_TENANTDB_*` variables seed the default tenant connection row in the `tenant_server_connections` table via the Liquibase changeset `tenant-store/parts/0002_initial_data.xml`.
+
+## Test Database: MariaDB
+
+The integration test configuration `fineract-provider/src/test/resources/application-test.properties` uses MariaDB:
+
+```properties
+spring.datasource.hikari.driverClassName=org.mariadb.jdbc.Driver
+spring.datasource.hikari.jdbcUrl=jdbc:mariadb://localhost:3306/fineract_tenants
+spring.datasource.hikari.username=root
+spring.datasource.hikari.password=mysql
+spring.data.jdbc.dialect=maria
+fineract.tenant.port=3306
+fineract.tenant.password=mysql
+```
+
+MariaDB was chosen for integration tests because it closely matches the MySQL protocol while being fully open-source and available under the Apache Software License 2.0 in Docker test environments. MariaDB maps to `DatabaseType.MYSQL` in `DatabaseTypeResolver`, meaning the same SQL code paths execute as for MySQL.
+
+## `RoutingDataSource` and Dialect Detection
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.RoutingDataSource`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/RoutingDataSource.java`
+
+`RoutingDataSource` is the Spring `@Primary` `DataSource` bean. It does not itself perform dialect detection — that happens in `DatabaseTypeResolver` at startup. However, `DatabaseSpecificSQLGenerator` holds a reference to `RoutingDataSource` (injected via `private final RoutingDataSource dataSource`) to create PostgreSQL array parameters when building `IN` clauses:
+
+```java
+// PostgreSQL: one array bind parameter
+yield new Object[] { DataSourceUtils.getConnection(dataSource).createArrayOf("bigint", ids.toArray(new Long[0])) };
+// MySQL/MariaDB: individual bind parameters
+yield ids.toArray();
+```
+
+## `DatabaseSpecificSQLGenerator`
+
+**Class:** `org.apache.fineract.infrastructure.core.service.database.DatabaseSpecificSQLGenerator`
+**Source:** `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/DatabaseSpecificSQLGenerator.java`
+
+This is the central abstraction for all database-dialect-specific SQL fragment generation. It is a Spring `@Component` that delegates to `DatabaseTypeResolver.isMySQL()` / `isPostgreSQL()`.
+
+### SQL Differences by Method
+
+#### Pagination / `LIMIT`
+
+```java
+// MySQL/MariaDB:  LIMIT {offset},{count}
+"LIMIT 0,20"
+// PostgreSQL:     LIMIT {count} OFFSET {offset}
+"LIMIT 20 OFFSET 0"
+```
+
+Method: `limit(int count, int offset)`
+
+MySQL uses `SQL_CALC_FOUND_ROWS` + `FOUND_ROWS()` for total count; PostgreSQL wraps the original query in `SELECT COUNT(*) FROM (...) AS temp`.
+
+#### Group Concatenation
+
+```java
+// MySQL/MariaDB:  GROUP_CONCAT(col)
+// PostgreSQL:     STRING_AGG(col::varchar, ',')
+```
+
+Method: `groupConcat(String arg)`
+
+#### Identifier Escaping
+
+```java
+// MySQL/MariaDB:  `column_name`
+// PostgreSQL:     "column_name"
+```
+
+Method: `escape(String arg)`
+
+#### Date Arithmetic
+
+```java
+// MySQL/MariaDB:  DATE_SUB(date, INTERVAL n UNIT)
+// PostgreSQL:     (date::TIMESTAMP - n * INTERVAL '1 UNIT')
+```
+
+Method: `subDate(String date, String multiplier, String unit)`
+
+#### Date Difference
+
+```java
+// MySQL/MariaDB:  DATEDIFF(date1, date2)
+// PostgreSQL:     EXTRACT(DAY FROM (date1::TIMESTAMP - date2::TIMESTAMP))
+```
+
+Method: `dateDiff(String date1, String date2)`
+
+#### Type Casting
+
+```java
+// MySQL/MariaDB:  CAST(x AS CHAR) COLLATE utf8mb4_unicode_ci
+// PostgreSQL:     x::CHAR
+```
+
+Method: `castChar(String sql)`
+
+```java
+// MySQL/MariaDB:  CAST(x AS SIGNED INTEGER)
+// PostgreSQL:     x::INTEGER
+```
+
+Method: `castInteger(String sql)`
+
+#### Current Schema
+
+```java
+// MySQL/MariaDB:  SCHEMA()
+// PostgreSQL:     CURRENT_SCHEMA()
+```
+
+Method: `currentSchema()`
+
+#### Auto-Increment Primary Key Retrieval
+
+```java
+// PostgreSQL:     keyHolder.getKeys().get("id")  → Long
+// MariaDB:        keyHolder.getKeys().get("insert_id")  → BigInteger
+// MySQL:          keyHolder.getKeys().get("GENERATED_KEY")  → BigInteger
+```
+
+Method: `fetchPK(GeneratedKeyHolder keyHolder)` — switches on `DatabaseType.POSTGRESQL` vs `DatabaseType.MYSQL` with internal sub-check for MariaDB vs MySQL key names.
+
+#### `IN` Clause
+
+```java
+// PostgreSQL:     column = ANY (?)   — one array parameter
+// MySQL/MariaDB:  column IN (?,?,?)  — N individual parameters
+```
+
+Methods: `in(String column, List<Long> ids)` + `inParametersFor(List<Long> ids)`
+
+The PostgreSQL array approach avoids the 65,535 bind-parameter limit. For PostgreSQL, `inParametersFor` calls `connection.createArrayOf("bigint", ids.toArray(new Long[0]))` using the `RoutingDataSource`.
+
+## UUID Generation
+
+`db.changelog-master.xml` declares a Liquibase property for UUID generation that switches per context:
+
+```xml
+<property name="uuid" value="uuid()"              context="mysql"/>
+<property name="uuid" value="uuid_generate_v4()"  context="postgresql"/>
+```
+
+PostgreSQL requires the `uuid-ossp` extension. Changeset `tenant/parts/0061_add_idempotency_key_to_command_source.xml` includes:
+
+```xml
+<changeSet author="fineract" id="1" context="postgresql">
+    <sql>CREATE EXTENSION IF NOT EXISTS "uuid-ossp";</sql>
+</changeSet>
+```
+
+MySQL and MariaDB have the built-in `uuid()` function and need no extension.
+
+## Boolean Types
+
+`JdbcJavaType` (in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/JdbcJavaType.java`) maps database boolean columns differently:
+
+| `JdbcJavaType` | MySQL/MariaDB JDBC type | PostgreSQL JDBC type |
+|---|---|---|
+| `BIT` | `JDBCType.BIT` | `JDBCType.BIT` (native) |
+| `BOOLEAN` | `JDBCType.BIT` (`BOOL`/`BOOLEAN`) | `JDBCType.BOOLEAN` (`BOOL`) |
+| `TINYINT` | `JDBCType.TINYINT` | `JDBCType.SMALLINT` |
+
+For MySQL/MariaDB, `BOOLEAN` values are converted to `0`/`1` integers in `toJdbcValueImpl()`. For PostgreSQL, native boolean semantics apply.
+
+## Liquibase Compatibility Across Databases
+
+Most Liquibase changesets in `fineract-provider/src/main/resources/db/changelog/` use database-agnostic Liquibase DDL elements (`<createTable>`, `<addColumn>`, `<createIndex>`) which Liquibase translates to the correct SQL for each database.
+
+### `dbms` Attribute Usage
+
+Only five locations in the entire changelog use explicit `dbms` filtering:
+
+| File | `dbms` value | Why |
+|---|---|---|
+| `tenant-store/parts/0005_jdbc_connection_string.xml` | `postgresql` and `mysql,mariadb` | Different string concatenation syntax for updating `schema_connection_parameters` |
+| `tenant-store/parts/0011_standardize_character_set_and_collation.xml` | `mysql,mariadb` | `ALTER DATABASE ... CHARACTER SET utf8mb4` is MySQL/MariaDB-only |
+| `tenant/parts/0218_standardize_character_set_and_collation.xml` | `mysql,mariadb` | Same as above for the per-tenant application database |
+| `tenant/parts/0233_backfill_repayment_start_date_type_on_loan.xml` | `mysql,mariadb` | Uses a MySQL `PROCEDURE` for batched backfill update (PostgreSQL version uses plain SQL) |
+
+### `context` Attribute Usage
+
+PostgreSQL-specific changesets use the Liquibase `context="postgresql"` expression on the `<changeSet>` element rather than the `dbms` attribute. This is the pattern used when an entire changeset is PostgreSQL-only:
+
+- `tenant-store/parts/0003_reset_postgresql_sequences.xml` — changeset id `1-postgresql`, resets auto-increment sequences after initial data insert.
+- `tenant/parts/0003_postgresql_specific_initial_data.xml` — changesets `1-postgresql`, `2-postgresql`, `3-postgresql`, `883-postgresql`, `884-postgresql` — inserts seed data using PostgreSQL-compatible syntax and registers PostgreSQL-specific stretchy report SQL.
+- `tenant/parts/0061_add_idempotency_key_to_command_source.xml` — changeset id `1` — creates `uuid-ossp` extension.
+
+### PostgreSQL Sequences: `0003_reset_postgresql_sequences.xml`
+
+**File:** `fineract-provider/src/main/resources/db/changelog/tenant-store/parts/0003_reset_postgresql_sequences.xml`
+
+PostgreSQL sequences are not automatically synchronized after bulk inserts that specify explicit `id` values (as in `0002_initial_data.xml`). Without a sequence reset, the next `INSERT` without an explicit `id` would fail with a unique constraint violation because the sequence still starts at `1` while rows with `id=1` already exist.
+
+The changeset executes:
+
+```sql
+SELECT SETVAL('tenant_server_connections_id_seq', COALESCE(MAX(id), 0)+1, false) FROM tenant_server_connections;
+SELECT SETVAL('tenants_id_seq',                   COALESCE(MAX(id), 0)+1, false) FROM tenants;
+SELECT SETVAL('timezones_id_seq',                  COALESCE(MAX(id), 0)+1, false) FROM timezones;
+```
+
+MySQL/MariaDB AUTO_INCREMENT columns track their own high-water mark automatically, so no equivalent changeset is needed for those databases.
+
+### Character Set and Collation: `0011` and `0218`
+
+Two changesets standardize MySQL/MariaDB databases to `utf8mb4` with `utf8mb4_unicode_ci` collation:
+
+- **`tenant-store/parts/0011_standardize_character_set_and_collation.xml`** — applies to the `fineract_tenants` database.
+- **`tenant/parts/0218_standardize_character_set_and_collation.xml`** — applies to the tenant application database (e.g. `fineract_default`).
+
+Both changesets are no-ops on PostgreSQL because PostgreSQL encoding is set at database creation time (`UTF8` by default) and there is no `CHARACTER SET`/`COLLATE` syntax. PostgreSQL uses collations per column or index, not per database, and the default collation handles Unicode correctly.
+
+## `JdbcJavaType` Type Mappings Summary
+
+The enum `JdbcJavaType` in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/database/JdbcJavaType.java` maps abstract column types to JDBC type codes per dialect. Key cross-database differences:
+
+| `JdbcJavaType` | MySQL/MariaDB SQL type | PostgreSQL SQL type |
+|---|---|---|
+| `SERIAL` | `INT AUTO_INCREMENT` | `SERIAL` / `SERIAL4` |
+| `BIGSERIAL` | `BIGINT AUTO_INCREMENT` | `BIGSERIAL` / `SERIAL8` |
+| `TINYINT` | `TINYINT` | `SMALLINT` |
+| `MEDIUMINT` | `MEDIUMINT` | `INTEGER` |
+| `LONGTEXT` | `LONGTEXT` | `TEXT` |
+| `MEDIUMTEXT` | `MEDIUMTEXT` | `TEXT` |
+| `TINYTEXT` | `TINYTEXT` | `TEXT` |
+| `MONEY` | `DECIMAL(19,2)` | `MONEY` |
+| `JSON` | `JSON` | `JSON` (with `::json` cast in dynamic SQL) |
+| `DOUBLE` | `DOUBLE PRECISION` | `DOUBLE PRECISION` / `FLOAT8` |
+| `FLOAT` | `FLOAT` | `REAL` / `FLOAT4` |
+
+The `castJson` method in `DatabaseSpecificSQLGenerator` appends `::json` for PostgreSQL parameter binding when the column type is `JSON`.
+
+## Summary: Choosing a Database
+
+| Criterion | PostgreSQL | MySQL | MariaDB |
+|---|---|---|---|
+| `FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME` | `org.postgresql.Driver` | `com.mysql.cj.jdbc.Driver` | `org.mariadb.jdbc.Driver` |
+| `DatabaseType` value | `POSTGRESQL` | `MYSQL` | `MYSQL` |
+| Default in `application.properties` | ✅ Yes | No | No |
+| Used in integration tests (`application-test.properties`) | No | No | ✅ Yes |
+| Requires `uuid-ossp` extension | ✅ Yes (auto-created in changeset `0061`) | No | No |
+| Requires sequence reset after seeding | ✅ Yes (changeset `0003`) | No | No |
+| `utf8mb4` charset changeset (`0011`, `0218`) | Skipped (`dbms` filter) | ✅ Runs | ✅ Runs |
+| Pagination style | `LIMIT n OFFSET m` | `LIMIT m,n` | `LIMIT m,n` |
+| Group concat | `STRING_AGG` | `GROUP_CONCAT` | `GROUP_CONCAT` |
+| `IN` clause binding | `= ANY (?)` array | `IN (?,?,...)` expanded | `IN (?,?,...)` expanded |

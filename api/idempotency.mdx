@@ -1,0 +1,342 @@
+---
+title: "Fineract Idempotency: Key Handling and Duplicate Detection"
+sidebarTitle: "Idempotency"
+description: "How Fineract's idempotency system works: IdempotencyStoreFilter, key header configuration, CommandSource storage, duplicate detection states, and all related exception types."
+---
+
+Apache Fineract implements idempotency for all write (command-bus) operations. When a client sends the same `Idempotency-Key` header on a repeated request, the server detects the duplicate and returns the stored response from the original execution without re-running the domain logic. This prevents double-disbursements, duplicate charges, and other side-effect duplication caused by network retries. The system operates across two layers: an HTTP servlet filter (`IdempotencyStoreFilter`) and the core command processing service (`SynchronousCommandProcessingService`), with persistence in the `m_portfolio_command_source` database table.
+
+---
+
+## Configuration
+
+The idempotency key header name is configured via `FineractProperties` in `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java`:
+
+```java
+private String idempotencyKeyHeaderName;
+```
+
+Bound from `fineract-provider/src/main/resources/application.properties`:
+
+```properties
+fineract.idempotency-key-header-name=${FINERACT_IDEMPOTENCY_KEY_HEADER_NAME:Idempotency-Key}
+fineract.command.idempotency-key-header-name=${FINERACT_IDEMPOTENCY_KEY_HEADER_NAME:Idempotency-Key}
+```
+
+To override: set environment variable `FINERACT_IDEMPOTENCY_KEY_HEADER_NAME`. The default header name is `Idempotency-Key`. Clients set it on write requests:
+
+```http
+POST /fineract-provider/api/v1/loans HTTP/1.1
+Content-Type: application/json
+Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
+```
+
+---
+
+## `IdempotencyStoreFilter`
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/IdempotencyStoreFilter.java`
+
+`IdempotencyStoreFilter` extends `org.springframework.web.filter.OncePerRequestFilter`. It is registered in the Spring Security filter chain by `SecurityConfig` (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`) after either `LoanCOBApiFilter` (when COB filter is enabled) or `FineractInstanceModeApiFilter` (when COB is not enabled):
+
+```java
+// In SecurityConfig.filterChain():
+http.addFilterAfter(loanCOBApiFilter(), FineractInstanceModeApiFilter.class)
+    .addFilterAfter(idempotencyStoreFilter(), LoanCOBApiFilter.class);
+// or:
+http.addFilterAfter(idempotencyStoreFilter(), FineractInstanceModeApiFilter.class);
+```
+
+### Filter Execution Flow
+
+```java
+protected void doFilterInternal(HttpServletRequest request,
+                                HttpServletResponse response,
+                                FilterChain filterChain) {
+    // 1. Wrap response in ContentCachingResponseWrapper if request content type is application/json
+    Mutable<ContentCachingResponseWrapper> wrapper = new MutableObject<>();
+    if (helper.isAllowedContentTypeRequest(request)) {
+        wrapper.setValue(new ContentCachingResponseWrapper(response));
+    }
+
+    // 2. Extract idempotency key from request header
+    extractIdempotentKeyFromHttpServletRequest(request)
+        .ifPresent(key -> fineractRequestContextHolder.setAttribute(
+            SynchronousCommandProcessingService.IDEMPOTENCY_KEY_ATTRIBUTE, key, request));
+
+    // 3. Proceed through remaining filter chain (JAX-RS, command bus, DB write)
+    filterChain.doFilter(request, wrapper.get() != null ? wrapper.get() : response);
+
+    // 4. After response: check if command was processed and key should be stored
+    Optional<Long> commandId = helper.getCommandId(request);
+    boolean isSuccessWithoutStored = commandId.isPresent()
+        && wrapper.get() != null
+        && helper.isStoreIdempotencyKey(request)
+        && helper.isAllowedContentTypeResponse(response);
+
+    if (isSuccessWithoutStored) {
+        // 5. Store response body + status code against commandId
+        helper.storeCommandResult(response.getStatus(),
+            Optional.ofNullable(wrapper.get())
+                .map(ContentCachingResponseWrapper::getContentAsByteArray)
+                .map(s -> new String(s, StandardCharsets.UTF_8)).orElse(null),
+            commandId.get());
+    }
+
+    // 6. Copy buffered response body back to original response
+    if (wrapper.get() != null) {
+        wrapper.get().copyBodyToResponse();
+    }
+}
+```
+
+Key attributes involved (all constants on `SynchronousCommandProcessingService`):
+- `IDEMPOTENCY_KEY_ATTRIBUTE` = `"IdempotencyKeyAttribute"` — carries the key through the request context
+- `IDEMPOTENCY_KEY_STORE_FLAG` = `"idempotencyKeyStoreFlag"` — set to `true` after the command is persisted to signal the filter to store the response
+- `COMMAND_SOURCE_ID` = `"commandSourceId"` — set after initial `CommandSource` row creation, read by the filter to know which row to update
+
+### `IdempotencyStoreHelper`
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/IdempotencyStoreHelper.java`
+
+Helper `@Component` shared between `IdempotencyStoreFilter` (HTTP) and `IdempotencyStoreBatchFilter` (batch). Key methods:
+
+| Method | Behavior |
+|---|---|
+| `storeCommandResult(Integer response, String body, Long commandId)` | Calls `commandSourceService.saveResultInTransaction(commandId, response, body)` to update `m_portfolio_command_source.result` and `result_status_code` |
+| `isAllowedContentTypeRequest(request)` | Returns `true` if `Content-Type` contains `application/json` |
+| `isAllowedContentTypeResponse(response)` | Returns `true` if `Content-Type` contains `application/json` OR status is in 2xx range |
+| `isStoreIdempotencyKey(request)` | Reads `IDEMPOTENCY_KEY_STORE_FLAG` from `FineractRequestContextHolder`; returns `true` when set by `SynchronousCommandProcessingService` |
+| `getCommandId(request)` | Reads `COMMAND_SOURCE_ID` from `FineractRequestContextHolder`; returns `Optional<Long>` |
+
+---
+
+## `IdempotencyStoreBatchFilter`
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/filters/IdempotencyStoreBatchFilter.java`
+
+For batch requests, `IdempotencyStoreBatchFilter` implements `BatchFilter` and is invoked by `BatchCallHandler` before each `CommandStrategy.execute()` call. It performs the same function as `IdempotencyStoreFilter` but for the batch context:
+- Extracts the key from `BatchRequest.headers` whose `name` equals `fineractProperties.getIdempotencyKeyHeaderName()`
+- Stores it in `FineractRequestContextHolder` under `IDEMPOTENCY_KEY_ATTRIBUTE`
+- After the batch item executes, checks if `commandId` is present and calls `helper.storeCommandResult(result.getStatusCode(), result.getBody(), commandId.get())`
+
+---
+
+## `IdempotencyKeyResolver` — Key Resolution Logic
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/IdempotencyKeyResolver.java`
+
+Called inside `SynchronousCommandProcessingService.executeCommand()` to determine the idempotency key for a command when no existing `CommandSource` is being re-used:
+
+```java
+public String resolve(CommandWrapper wrapper) {
+    return Optional.ofNullable(wrapper.getIdempotencyKey())
+        .orElseGet(() -> getAttribute().orElseGet(idempotencyKeyGenerator::create));
+}
+
+private Optional<String> getAttribute() {
+    return Optional.ofNullable(
+        fineractRequestContextHolder.getAttribute(
+            SynchronousCommandProcessingService.IDEMPOTENCY_KEY_ATTRIBUTE))
+        .map(String::valueOf);
+}
+```
+
+Resolution priority:
+1. `wrapper.getIdempotencyKey()` — explicitly set on the `CommandWrapper` by `CommandWrapperBuilder` (rare; used in maker-checker re-execution)
+2. `FineractRequestContextHolder` attribute `IDEMPOTENCY_KEY_ATTRIBUTE` — populated by `IdempotencyStoreFilter` from the HTTP header
+3. `IdempotencyKeyGenerator.create()` — UUID fallback for requests without an idempotency key
+
+---
+
+## `IdempotencyKeyGenerator`
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/IdempotencyKeyGenerator.java`
+
+```java
+@Component
+public class IdempotencyKeyGenerator {
+    public String create() {
+        return UUID.randomUUID().toString();
+    }
+}
+```
+
+Generates a random UUID string. This fallback ensures that every command always has a unique idempotency key, even for clients that don't send the `Idempotency-Key` header. The generated UUID is stored in `m_portfolio_command_source.idempotency_key` (column length: 50 chars).
+
+---
+
+## `CommandSource` — Persistence Layer
+
+`fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandSource.java`
+
+JPA entity mapped to `m_portfolio_command_source`:
+
+| Column | Java Field | Purpose |
+|---|---|---|
+| `idempotency_key` | `idempotencyKey` | The resolved idempotency key; max length 50; used as duplicate detection key |
+| `action_name` | `actionName` | e.g. `"CREATE"`, `"APPROVE"` |
+| `entity_name` | `entityName` | e.g. `"LOAN"`, `"CLIENT"` |
+| `status` | `status` | Integer: 0=INITIAL, 1=AWAITING_APPROVAL, 2=PROCESSED, 3=REJECTED, 4=ERROR, 5=UNDER_PROCESSING |
+| `result` | `result` | Serialized JSON response body stored after successful execution |
+| `result_status_code` | `resultStatusCode` | HTTP status code stored alongside result (e.g. 200) |
+| `command_as_json` | `commandAsJson` | Original request JSON; may be sanitized if `sanitizeJsonKeys` is set |
+| `maker_id` | `maker` | FK to `m_appuser` — who submitted the request |
+| `made_on_date_utc` | `madeOnDate` | `OffsetDateTime` of command submission |
+
+The `(action_name, entity_name, idempotency_key)` combination has a UNIQUE constraint (`UNIQUE_PORTFOLIO_COMMAND_SOURCE`) that is used to detect concurrent duplicate submissions.
+
+`CommandSourceRepository` (`fineract-core/src/main/java/org/apache/fineract/commands/domain/CommandSourceRepository.java`) extends `JpaRepository<CommandSource, Long>` and provides lookup by idempotency key.
+
+---
+
+## Duplicate Request Detection in `SynchronousCommandProcessingService`
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/SynchronousCommandProcessingService.java`
+
+The `exceptionWhenTheRequestAlreadyProcessed()` private method is called early in `executeCommand()` before any DB write:
+
+```java
+private void exceptionWhenTheRequestAlreadyProcessed(CommandWrapper wrapper, String idempotencyKey, boolean retry) {
+    CommandSource command = commandSourceService.findCommandSource(wrapper, idempotencyKey);
+    if (command == null) {
+        return;  // first time seeing this key → proceed normally
+    }
+    CommandProcessingResultType status = CommandProcessingResultType.fromInt(command.getStatus());
+    switch (status) {
+        case UNDER_PROCESSING -> {
+            Class<?> lastException = retryConfigurationAssembler.getLastException();
+            if (lastException == null
+                    || IdempotentCommandProcessUnderProcessingException.class.isAssignableFrom(lastException)) {
+                throw new IdempotentCommandProcessUnderProcessingException(wrapper, idempotencyKey);
+            }
+            // else: retry is happening, continue
+        }
+        case PROCESSED -> throw new IdempotentCommandProcessSucceedException(wrapper, idempotencyKey, command);
+        case ERROR -> {
+            if (!retry) {
+                throw new IdempotentCommandProcessFailedException(wrapper, idempotencyKey, command);
+            }
+            // retry=true: allow re-execution
+        }
+        default -> { /* INITIAL, AWAITING_APPROVAL: continue */ }
+    }
+}
+```
+
+`commandSourceService.findCommandSource(wrapper, idempotencyKey)` queries `m_portfolio_command_source` by `(actionName, entityName, idempotencyKey)`.
+
+### Detection State Machine
+
+| `CommandSource.status` | Behavior on duplicate request |
+|---|---|
+| `null` / row not found | First submission — proceed normally |
+| `UNDER_PROCESSING (5)` | Another thread is processing the same key right now → throw `IdempotentCommandProcessUnderProcessingException` (unless Resilience4j retry is in progress) |
+| `PROCESSED (2)` | Already succeeded → throw `IdempotentCommandProcessSucceedException`; caller replays stored response |
+| `ERROR (4)` | Previously failed → throw `IdempotentCommandProcessFailedException` (unless `retry=true`); caller replays stored error response |
+| `INITIAL (0)` | In-flight but not yet under processing → continue |
+| `AWAITING_APPROVAL (1)` | In maker-checker queue → continue |
+
+### Concurrent Submission Guard
+
+When two threads submit the same key simultaneously, the unique constraint on `m_portfolio_command_source` causes the second `saveInitialNewTransaction()` call to throw a `JpaSystemException` with root cause containing `"UNIQUE_PORTFOLIO_COMMAND_SOURCE"`. `CommandSourceService.saveInitial()` catches this and converts it to `IdempotentCommandProcessUnderProcessingException`:
+
+```java
+// In CommandSourceService.saveInitial()
+} catch (JpaSystemException jse) {
+    String message = (jse.getRootCause() != null) ? jse.getRootCause().getMessage() : null;
+    if (message != null && message.toUpperCase().contains("UNIQUE_PORTFOLIO_COMMAND_SOURCE")) {
+        throw new IdempotentCommandProcessUnderProcessingException(wrapper, idempotencyKey, jse);
+    }
+    throw jse;
+}
+```
+
+---
+
+## Exception Hierarchy and HTTP Mapping
+
+All idempotency exceptions extend `AbstractIdempotentCommandException` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exception/AbstractIdempotentCommandException.java`):
+
+```java
+public abstract class AbstractIdempotentCommandException extends AbstractPlatformException {
+    public static final String IDEMPOTENT_CACHE_HEADER = "x-served-from-cache";
+    private final String action;
+    private final String entity;
+    private final String idempotencyKey;
+    private final String response;  // stored response body to replay
+}
+```
+
+### Exception Classes
+
+| Class | File | Thrown When | HTTP Status |
+|---|---|---|---|
+| `IdempotentCommandProcessSucceedException` | `fineract-core/.../exception/IdempotentCommandProcessSucceedException.java` | Duplicate of a successfully processed command | Same status as original (from `command.getResultStatusCode()`) |
+| `IdempotentCommandProcessFailedException` | `fineract-core/.../exception/IdempotentCommandProcessFailedException.java` | Duplicate of a previously failed command | Same status as original (or 500 if null) |
+| `IdempotentCommandProcessUnderProcessingException` | `fineract-core/.../exception/IdempotentCommandProcessUnderProcessingException.java` | Duplicate while still in-flight (UNDER_PROCESSING) | 409 Conflict |
+
+### Exception Mapper
+
+`IdempotentCommandExceptionMapper` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/exceptionmapper/IdempotentCommandExceptionMapper.java`) is a JAX-RS `ExceptionMapper` that:
+- For `IdempotentCommandProcessSucceedException`: returns the stored response body with the original status code, plus the response header `x-served-from-cache: true`
+- For `IdempotentCommandProcessFailedException`: returns the stored error response body with the original error status code, plus `x-served-from-cache: true`
+- For `IdempotentCommandProcessUnderProcessingException`: returns HTTP 409 Conflict
+
+The `x-served-from-cache: true` header (`IDEMPOTENT_CACHE_HEADER` constant on `AbstractIdempotentCommandException`) signals to clients that this response was replayed from the cache.
+
+---
+
+## Scope: Which Operations Support Idempotency
+
+Idempotency applies **only to write operations** routed through the command bus (`PortfolioCommandSourceWritePlatformService.logCommandSource()`). This covers:
+- All `@POST` create operations (create client, submit loan, etc.)
+- All `@POST` state transitions (approve loan, disburse, repay, etc.)
+- All `@PUT` update operations
+- All `@DELETE` operations
+- Batch API items routed through any `CommandStrategy` that internally calls a write resource method
+
+Idempotency does **not** apply to:
+- `@GET` read endpoints — these never touch the command bus
+- `GET /v1/runreports/{reportName}` — pure read
+- Template retrieval endpoints
+
+---
+
+## `CommandSourceService.processCommand()` — Two-Phase Transaction
+
+`fineract-core/src/main/java/org/apache/fineract/commands/service/CommandSourceService.java`
+
+The two-phase commit design ensures idempotency correctness:
+
+**Phase 1** (`saveInitialNewTransaction`): Uses `@Transactional(propagation = REQUIRES_NEW, isolation = REPEATABLE_READ)`. Creates the `CommandSource` row with `status = UNDER_PROCESSING`. The `REQUIRES_NEW` means this commits immediately, making the key visible to concurrent requests before the domain logic runs.
+
+**Phase 2** (`saveResultInTransaction` or `saveResultNewTransaction`): After domain handler returns successfully, updates the same row with:
+- `status = PROCESSED`
+- `result` = serialized `CommandProcessingResult` JSON
+- `resultStatusCode = 200`
+
+If domain logic throws, `saveResultNewTransaction()` uses `REQUIRES_NEW` to commit the error result in a new transaction (the main transaction is already marked rollback-only):
+- `status = ERROR`
+- `result` = serialized error body
+- `resultStatusCode` = HTTP status from exception
+
+The separation ensures the error state is persisted even though the main transaction rolled back, enabling error replay on the next duplicate request.
+
+---
+
+## `FineractRequestContextHolder` — Per-Request Storage
+
+`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/domain/FineractRequestContextHolder.java`
+
+Stores request-scoped attributes. Two backends:
+- When running in an HTTP request context: uses `HttpServletRequest.setAttribute()`/`getAttribute()`
+- When running outside HTTP context (e.g. batch jobs): falls back to a `ThreadLocal` map
+
+Key attributes for idempotency:
+
+| Attribute Key | Constant | Type | Purpose |
+|---|---|---|---|
+| `"IdempotencyKeyAttribute"` | `IDEMPOTENCY_KEY_ATTRIBUTE` | `String` | The resolved idempotency key, set by `IdempotencyStoreFilter` |
+| `"idempotencyKeyStoreFlag"` | `IDEMPOTENCY_KEY_STORE_FLAG` | `Boolean` | Set to `true` by `SynchronousCommandProcessingService` after initial save |
+| `"commandSourceId"` | `COMMAND_SOURCE_ID` | `Long` | ID of the `m_portfolio_command_source` row, set after `saveInitialNewTransaction()` |

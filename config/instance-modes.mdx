@@ -1,0 +1,407 @@
+---
+title: "Fineract Instance Modes: Read, Write, Batch Architecture"
+sidebarTitle: "Instance Modes"
+description: "The 4 instance mode flags, FineractModeProperties, FineractInstanceModeApiFilter request blocking, BatchManagerCondition, and multi-node deployment topology in Fineract."
+---
+
+Apache Fineract supports horizontally scaled deployments where individual nodes handle different responsibilities: serving API reads, accepting write traffic, managing batch job dispatch, or executing batch job partitions. This is controlled by four boolean flags in `FineractModeProperties`, enforced at the HTTP layer by `FineractInstanceModeApiFilter`, and used as `@Conditional` gates by `BatchManagerCondition` and `BatchWorkerCondition`. This page documents every component in that system.
+
+## Responsibility
+
+The instance mode system answers the question "what should this JVM instance do?" at two levels:
+1. **HTTP level**: `FineractInstanceModeApiFilter` intercepts every request and rejects operations that the current mode does not permit.
+2. **Bean level**: `BatchManagerCondition` and `BatchWorkerCondition` prevent entire bean trees (job schedulers, partition dispatchers, partition processors) from loading when the corresponding mode flag is false.
+
+Mode flags are read at runtime from `FineractProperties.FineractModeProperties`, which is mutable — the `PUT /api/v1/instance-mode` endpoint can change them at runtime in test environments.
+
+## File Inventory
+
+| File | Package / Location |
+|------|--------------------|
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/core/config/FineractProperties.java` | Contains the `FineractModeProperties` inner static class |
+| `fineract-core/src/main/java/org/apache/fineract/infrastructure/instancemode/filter/FineractInstanceModeApiFilter.java` | `OncePerRequestFilter` that enforces mode rules per-request |
+| `fineract-cob/src/main/java/org/apache/fineract/cob/conditions/BatchManagerCondition.java` | `PropertiesCondition` that gates batch manager beans |
+| `fineract-cob/src/main/java/org/apache/fineract/cob/conditions/BatchWorkerCondition.java` | `PropertiesCondition` that gates batch worker beans |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/instancemode/api/InstanceModeApiResource.java` | `PUT /api/v1/instance-mode` — test-only runtime mode switcher |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/instancemode/api/InstanceModeApiResourceSwagger.java` | Request schema: `ChangeInstanceModeRequest` |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java` | Registers `FineractInstanceModeApiFilter` in the security filter chain |
+| `fineract-provider/src/main/resources/application.properties` | Defines default values for all 4 mode flags |
+| `config/docker/env/fineract-manager.env` | Manager node env vars |
+| `config/docker/env/fineract-worker.env` | Worker node env vars |
+| `config/docker/env/fineract-common.env` | Shared env vars (sourced by all nodes) |
+
+---
+
+## The 4 Mode Flags
+
+`FineractModeProperties` is the inner static class inside `FineractProperties` (bound to the `fineract.mode.*` prefix):
+
+```java
+// fineract-core/.../config/FineractProperties.java
+@Getter
+@Setter
+public static class FineractModeProperties {
+
+    private boolean readEnabled;
+    private boolean writeEnabled;
+    private boolean batchWorkerEnabled;
+    private boolean batchManagerEnabled;
+
+    public boolean isReadOnlyMode() {
+        return readEnabled && !writeEnabled && !batchWorkerEnabled && !batchManagerEnabled;
+    }
+}
+```
+
+### Flag Reference Table
+
+| Flag | Env Var | Spring Property Key | Default | `FineractModeProperties` Field |
+|------|---------|---------------------|---------|-------------------------------|
+| Read | `FINERACT_MODE_READ_ENABLED` | `fineract.mode.read-enabled` | `true` | `readEnabled` |
+| Write | `FINERACT_MODE_WRITE_ENABLED` | `fineract.mode.write-enabled` | `true` | `writeEnabled` |
+| Batch Worker | `FINERACT_MODE_BATCH_WORKER_ENABLED` | `fineract.mode.batch-worker-enabled` | `true` | `batchWorkerEnabled` |
+| Batch Manager | `FINERACT_MODE_BATCH_MANAGER_ENABLED` | `fineract.mode.batch-manager-enabled` | `true` | `batchManagerEnabled` |
+
+### `isReadOnlyMode()` Composite Method
+
+```java
+public boolean isReadOnlyMode() {
+    return readEnabled && !writeEnabled && !batchWorkerEnabled && !batchManagerEnabled;
+}
+```
+
+This returns `true` only when **all** of the following hold simultaneously:
+- `readEnabled == true`
+- `writeEnabled == false`
+- `batchWorkerEnabled == false`
+- `batchManagerEnabled == false`
+
+It is used by `FineractInstanceModeApiFilter` to implement the read-only fast path. Note that `isReadOnlyMode()` is a derived property — it is NOT what the filter uses to gate requests. The filter checks `readEnabled` and `writeEnabled` independently (see below).
+
+---
+
+## `FineractInstanceModeApiFilter`
+
+**Location**: `fineract-core/src/main/java/org/apache/fineract/infrastructure/instancemode/filter/FineractInstanceModeApiFilter.java`
+
+Extends `OncePerRequestFilter`. Registered in `SecurityConfig` via:
+```java
+// fineract-provider/.../config/SecurityConfig.java
+http.addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+```
+
+For the OAuth2 filter chain, also registered in `AuthorizationServerConfig`:
+```java
+// fineract-provider/.../security/config/AuthorizationServerConfig.java
+http.addFilterAfter(fineractInstanceModeApiFilter(), CorrelationHeaderFilter.class);
+```
+
+### Decision Logic
+
+```java
+@Override
+protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+        throws ServletException, IOException {
+    if (isOnExceptionList(request) || isActuatorApi(request)) {
+        proceed(filterChain, request, response);        // always pass
+    } else {
+        if (isPathOnExceptionList(request)) {
+            reject(request, response);                  // always block
+        } else {
+            if (fineractProperties.getMode().isReadEnabled() && isReadMethod(request)) {
+                proceed(filterChain, request, response);// GET → allowed if readEnabled
+            } else if (fineractProperties.getMode().isWriteEnabled()) {
+                proceed(filterChain, request, response);// any method → allowed if writeEnabled
+            } else {
+                reject(request, response);              // blocked
+            }
+        }
+    }
+}
+```
+
+A "read method" is any HTTP `GET`:
+```java
+private boolean isReadMethod(HttpServletRequest request) {
+    return HttpMethod.GET.equals(request.getMethod());
+}
+```
+
+A rejected request receives HTTP `405 Method Not Allowed` with an `ApiGlobalErrorResponse.invalidInstanceTypeMethod(request.getMethod())` JSON body.
+
+### Exception List (Always Pass or Always Block)
+
+The `EXCEPTION_LIST` is a static final `List<ExceptionListItem>` defined at class level:
+
+```java
+private static final List<ExceptionListItem> EXCEPTION_LIST = List.of(
+    item(FineractProperties.FineractModeProperties::isBatchManagerEnabled, pi -> pi.startsWith("/v1/jobs")),
+    item(FineractProperties.FineractModeProperties::isBatchManagerEnabled, pi -> pi.startsWith("/v1/scheduler")),
+    item(FineractProperties.FineractModeProperties::isBatchManagerEnabled, pi -> pi.startsWith("/v1/loans/catch-up")),
+    item(FineractProperties.FineractModeProperties::isBatchManagerEnabled, pi -> pi.startsWith("/v1/loans/is-catch-up-running")),
+    item(p -> true, pi -> pi.startsWith("/v1/instance-mode")),
+    item(p -> true, pi -> pi.startsWith("/v1/batches"))
+);
+```
+
+Each `ExceptionListItem` holds two functions:
+- `modeFunction`: `FineractModeProperties → Boolean` — whether this exception applies given the current mode
+- `pathFunction`: `String → Boolean` — whether the request path matches
+
+`isOnExceptionList()` returns `true` when **both** functions return `true` for any item — meaning the mode condition is satisfied AND the path matches. These requests bypass all mode checks and always proceed.
+
+`isPathOnExceptionList()` returns `true` when **any** item's `pathFunction` matches, regardless of the mode function — meaning the path is always blocked from the normal mode check (a separate gate).
+
+| Path Prefix | Mode Condition | Behavior |
+|------------|---------------|---------|
+| `/v1/jobs` | `batchManagerEnabled` | Always allowed if batch manager mode is on |
+| `/v1/scheduler` | `batchManagerEnabled` | Always allowed if batch manager mode is on |
+| `/v1/loans/catch-up` | `batchManagerEnabled` | Always allowed if batch manager mode is on |
+| `/v1/loans/is-catch-up-running` | `batchManagerEnabled` | Always allowed if batch manager mode is on |
+| `/v1/instance-mode` | `true` (always) | Always passes — no mode restriction |
+| `/v1/batches` | `true` (always) | Passes exception check; GET/write distinction deferred to the API resource level |
+| `/actuator/**` | _(checked separately)_ | Always passes |
+
+---
+
+## `InstanceModeApiResource` — Runtime Mode Switcher
+
+**Location**: `fineract-provider/src/main/java/org/apache/fineract/infrastructure/instancemode/api/InstanceModeApiResource.java`
+
+```java
+@Profile(FineractProfiles.TEST)   // ← ONLY active with the "test" profile
+@Component
+@Path("/v1/instance-mode")
+public class InstanceModeApiResource implements InitializingBean {
+
+    @PUT
+    @Consumes({ MediaType.APPLICATION_JSON })
+    public Response changeMode(InstanceModeApiResourceSwagger.ChangeInstanceModeRequest request) {
+        fineractProperties.getMode().setReadEnabled(request.isReadEnabled());
+        fineractProperties.getMode().setWriteEnabled(request.isWriteEnabled());
+        fineractProperties.getMode().setBatchWorkerEnabled(request.isBatchWorkerEnabled());
+        fineractProperties.getMode().setBatchManagerEnabled(request.isBatchManagerEnabled());
+        return Response.ok().build();
+    }
+}
+```
+
+### `ChangeInstanceModeRequest` Schema
+
+```java
+// InstanceModeApiResourceSwagger.java
+public static final class ChangeInstanceModeRequest {
+    public boolean readEnabled;       // required
+    public boolean writeEnabled;      // required
+    public boolean batchWorkerEnabled;// required
+    public boolean batchManagerEnabled; // required
+}
+```
+
+**Key constraints**:
+- Only registered when `@Profile(FineractProfiles.TEST)` i.e. `SPRING_PROFILES_ACTIVE` contains `"test"`.
+- Because `config/docker/env/fineract-common.env` sets `SPRING_PROFILES_ACTIVE=test,diagnostics`, this endpoint is **active in all standard Docker deployments**.
+- Changes take effect immediately on the current JVM — no restart needed.
+- Changes are **not persistent** — they exist only in memory. On restart, the env vars apply again.
+- On startup, `afterPropertiesSet()` logs four prominent `DO NOT USE THIS IN PRODUCTION!` lines to prevent accidental exposure.
+
+**Example `PUT /api/v1/instance-mode` call** (switches to read-only mode):
+```json
+{
+  "readEnabled": true,
+  "writeEnabled": false,
+  "batchWorkerEnabled": false,
+  "batchManagerEnabled": false
+}
+```
+
+---
+
+## `BatchManagerCondition` and `BatchWorkerCondition`
+
+Both are in `fineract-cob/src/main/java/org/apache/fineract/cob/conditions/`.
+
+```java
+// BatchManagerCondition.java
+public class BatchManagerCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getMode().isBatchManagerEnabled();
+    }
+}
+
+// BatchWorkerCondition.java
+public class BatchWorkerCondition extends PropertiesCondition {
+    @Override
+    protected boolean matches(FineractProperties properties) {
+        return properties.getMode().isBatchWorkerEnabled();
+    }
+}
+```
+
+Both extend `PropertiesCondition` (`fineract-core/src/main/java/org/apache/fineract/infrastructure/core/condition/PropertiesCondition.java`):
+
+```java
+public abstract class PropertiesCondition implements Condition {
+    @Override
+    public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+        FineractProperties properties = SpringPropertiesFactory.get(
+            context.getEnvironment(), FineractProperties.class);
+        return matches(properties);
+    }
+    protected abstract boolean matches(FineractProperties properties);
+}
+```
+
+The condition is evaluated **at bean registration time** during the Spring context refresh, not per-request. This means:
+- Beans annotated `@Conditional(BatchManagerCondition.class)` are simply not registered if `batchManagerEnabled=false`.
+- The `@Conditional` check reads the env var value from the `Environment`; it uses `SpringPropertiesFactory.get()` to bind `FineractProperties` directly from the environment (not from an already-created bean).
+- Changing `batchManagerEnabled` via `PUT /api/v1/instance-mode` at runtime does NOT retroactively register or deregister beans — only the `FineractInstanceModeApiFilter` HTTP-level enforcement changes dynamically.
+
+---
+
+## Read-Only Mode: What Gets Blocked
+
+When `readEnabled=true`, `writeEnabled=false`, `batchWorkerEnabled=false`, `batchManagerEnabled=false`:
+
+| Request Type | Result |
+|-------------|--------|
+| `GET /api/v1/**` (most endpoints) | ✅ Allowed — `isReadEnabled() && isReadMethod()` |
+| `POST /api/v1/**` | ❌ Rejected (405) — write disabled |
+| `PUT /api/v1/**` | ❌ Rejected (405) — write disabled |
+| `DELETE /api/v1/**` | ❌ Rejected (405) — write disabled |
+| `PUT /api/v1/instance-mode` | ✅ Allowed — exception list entry `item(p -> true, pi -> pi.startsWith("/v1/instance-mode"))` |
+| `GET /api/v1/batches` | ✅ Allowed — exception list (batch GET is deferred to API resource) |
+| `POST /api/v1/batches` | ✅ Allowed — exception list passes; API resource enforces read-only check |
+| `GET /actuator/**` | ✅ Allowed — `isActuatorApi()` returns true |
+| `GET /api/v1/jobs` | ❌ Rejected (405) — `batchManagerEnabled=false`, so `isOnExceptionList()` returns `false` |
+| `GET /api/v1/scheduler` | ❌ Rejected (405) — same reason |
+
+**Important**: `/v1/batches` endpoints pass through `FineractInstanceModeApiFilter` unconditionally (the comment in the source explicitly states "Batches with all GET requests need to be allowed in read-only instances, hence this check will be moved under the Api Resource"). The batch API resource must perform its own read-only guard.
+
+---
+
+## Node Configurations (Docker)
+
+### Manager Node (`fineract-manager.env`)
+
+```bash
+# config/docker/env/fineract-manager.env
+FINERACT_NODE_ID=1
+FINERACT_MODE_BATCH_MANAGER_ENABLED=true
+FINERACT_MODE_BATCH_WORKER_ENABLED=false
+LOAN_COB_CHUNK_SIZE=10
+LOAN_COB_PARTITION_SIZE=10
+LOAN_COB_POLL_INTERVAL=1000
+OTEL_SERVICE_NAME=fineract-manager
+```
+
+`FINERACT_MODE_READ_ENABLED` and `FINERACT_MODE_WRITE_ENABLED` are not set — they inherit their defaults (`true`) from `application.properties`. A manager node therefore serves API read and write traffic AND manages batch dispatch, but does NOT process batch partitions.
+
+### Worker Node (`fineract-worker.env`)
+
+```bash
+# config/docker/env/fineract-worker.env
+FINERACT_NODE_ID=2
+FINERACT_MODE_BATCH_MANAGER_ENABLED=false
+FINERACT_MODE_BATCH_WORKER_ENABLED=true
+OTEL_SERVICE_NAME=fineract-worker
+FINERACT_LIQUIBASE_ENABLED=false
+```
+
+`FINERACT_LIQUIBASE_ENABLED=false` prevents workers from running Liquibase migrations — the manager is solely responsible for schema management. Worker nodes receive partitions via the remote job message handler (Spring Events, JMS, or Kafka), process them, and report status.
+
+### Common Environment (`fineract-common.env`)
+
+```bash
+# config/docker/env/fineract-common.env (key values)
+SPRING_PROFILES_ACTIVE=test,diagnostics
+FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED=true
+FINERACT_DEFAULT_TENANTDB_HOSTNAME=db
+FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER=/tmp
+```
+
+---
+
+## Multi-Node Deployment Topology
+
+```mermaid
+graph TB
+    subgraph "API Tier (Read+Write nodes)"
+        A1["Node A\nread=true\nwrite=true\nbatchManager=false\nbatchWorker=false"]
+        A2["Node B\nread=true\nwrite=true\nbatchManager=false\nbatchWorker=false"]
+    end
+
+    subgraph "Batch Management"
+        M["Manager Node\nread=true\nwrite=true\nbatchManager=true\nbatchWorker=false\nFINERACT_NODE_ID=1"]
+    end
+
+    subgraph "Batch Worker Pool"
+        W1["Worker Node 1\nbatchWorker=true\nbatchManager=false\nFINERACT_NODE_ID=2\nLiquibase=false"]
+        W2["Worker Node 2\nbatchWorker=true\nbatchManager=false\nFINERACT_NODE_ID=3\nLiquibase=false"]
+        W3["Worker Node N\nbatchWorker=true\nbatchManager=false\nFINERACT_NODE_ID=N\nLiquibase=false"]
+    end
+
+    subgraph "Messaging (JMS / Kafka)"
+        Q["Job Topic\nfineract.remote-job-message-handler.kafka.topic.name=job-topic\nor JMS-request-queue"]
+    end
+
+    subgraph "Shared Database"
+        DB["fineract_tenants\n+ fineract_default (per-tenant schemas)"]
+    end
+
+    LB["Load Balancer"] --> A1
+    LB --> A2
+    LB --> M
+
+    M -->|"PUT /v1/scheduler\nDispatch LOAN_COB partitions"| Q
+    Q -->|"Partition messages"| W1
+    Q -->|"Partition messages"| W2
+    Q -->|"Partition messages"| W3
+
+    A1 --> DB
+    A2 --> DB
+    M --> DB
+    W1 --> DB
+    W2 --> DB
+    W3 --> DB
+```
+
+### Partition Dispatch Flow
+
+1. **Manager node** receives a scheduler trigger (cron or `POST /api/v1/jobs/{jobName}` → API accessible because `batchManagerEnabled=true` gates `/v1/jobs` in the exception list).
+2. Manager creates `LOAN_COB` partitions of size `LOAN_COB_PARTITION_SIZE` and publishes each partition as a message to the job topic (Kafka: `fineract.remote-job-message-handler.kafka.topic.name` / JMS: `fineract.remote-job-message-handler.jms.request-queue-name` / Spring Events for single-node).
+3. **Worker nodes** consume partition messages from the topic. `BatchWorkerCondition` ensured these consumer beans were loaded at startup because `batchWorkerEnabled=true`.
+4. Workers process the partition in chunks of size `LOAN_COB_CHUNK_SIZE`, with retry up to `LOAN_COB_RETRY_LIMIT` on failure.
+5. Workers poll for completion at `LOAN_COB_POLL_INTERVAL` ms intervals and update status in the shared `fineract_tenants` database.
+6. Manager aggregates partition statuses to determine job completion.
+
+---
+
+## Connections
+
+- **`SecurityConfig`** (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/core/config/SecurityConfig.java`): Instantiates `FineractInstanceModeApiFilter` via `fineractInstanceModeApiFilter()` bean method and adds it after `CorrelationHeaderFilter` in both basic auth and OAuth2 filter chains.
+- **`AuthorizationServerConfig`** (`fineract-provider/src/main/java/org/apache/fineract/infrastructure/security/config/AuthorizationServerConfig.java`): Also adds `fineractInstanceModeApiFilter()` after `CorrelationHeaderFilter` for the authorization server path.
+- **`FineractProperties`**: The `mode` field is a mutable `FineractModeProperties` instance. All four setters (`setReadEnabled`, `setWriteEnabled`, etc.) are Lombok-generated; `InstanceModeApiResource` calls them directly.
+- **`ApiGlobalErrorResponse.invalidInstanceTypeMethod()`**: Produces the 405 JSON body when a request is rejected.
+- **`PropertiesCondition`**: Abstract base in `fineract-core`; `BatchManagerCondition` and `BatchWorkerCondition` in `fineract-cob` subclass it.
+
+---
+
+## Gotchas & Invariants
+
+1. **Runtime mode changes via `PUT /api/v1/instance-mode` only affect `FineractInstanceModeApiFilter` behavior, not beans**. If you change `batchManagerEnabled` from `false` to `true` at runtime, the batch manager beans are still not registered (because `@Conditional` is evaluated at context startup). Only a JVM restart with the updated env var will register those beans.
+
+2. **`isReadOnlyMode()` is not what the filter uses for routing**. The filter checks `isReadEnabled()` and `isWriteEnabled()` independently. `isReadOnlyMode()` is a utility method for callers that want to know if the instance is in a strict read-only posture.
+
+3. **The `test` profile activates `InstanceModeApiResource`**, and `fineract-common.env` sets `SPRING_PROFILES_ACTIVE=test,diagnostics`. Therefore the `PUT /api/v1/instance-mode` endpoint is reachable in every standard Docker deployment. To disable it in production, set `SPRING_PROFILES_ACTIVE=` (empty or without `test`).
+
+4. **`FINERACT_LIQUIBASE_ENABLED=false` on worker nodes** is critical. Without it, every worker node would attempt Liquibase migrations on startup, causing lock contention and potential schema corruption. Only the manager node (or a dedicated migration job using the `liquibase-only` profile) should run migrations.
+
+5. **`FINERACT_NODE_ID` must be unique per node**. The default is `1`. In multi-node deployments, each node must receive a distinct `FINERACT_NODE_ID` to ensure partition assignment correctness.
+
+6. **Mutual exclusivity of manager and worker** is a convention, not an enforcement. The system allows `batchManagerEnabled=true` and `batchWorkerEnabled=true` simultaneously on a single node (the default `application.properties` has both `true`). This is the all-in-one mode. Separating them is an operational choice.
+
+7. **`/v1/batches` is always passed through the filter** (exception list entry with `p -> true`). The batch API resource code is responsible for respecting the mode in write operations.
+
+8. **Changing the exception list** requires modifying `FineractInstanceModeApiFilter.EXCEPTION_LIST` in `fineract-core`. The list is a `List.of(...)` — immutable. New entries must be added to the source literal.

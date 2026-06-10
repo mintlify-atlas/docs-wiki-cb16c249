@@ -1,0 +1,478 @@
+---
+title: "Apache Fineract Two-Factor Authentication (2FA) System"
+sidebarTitle: "Two-Factor Auth"
+description: "Internals of Fineract's 2FA: TwoFactorAuthenticationFilter, OTP generation, TFAccessToken lifecycle, DB tables, API endpoints, and configuration keys."
+---
+
+Apache Fineract supports an optional second authentication factor, layered on top of HTTP Basic Auth (or JWT). When enabled, every request to the protected API surface must include a short-lived 2FA access token in the `Fineract-Platform-TFA-Token` header. OTP delivery (email or SMS) is configurable at runtime through the `twofactor_configuration` table without redeployment. The feature is activated exclusively by the `fineract.security.2fa.enabled` property and has no effect when disabled.
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-security/.../filter/TwoFactorAuthenticationFilter.java` | Servlet filter that enforces `TWOFACTOR_AUTHENTICATED` authority on every request |
+| `fineract-security/.../service/TwoFactorService.java` | Interface: OTP creation, access-token generation and invalidation |
+| `fineract-security/.../domain/TFAccessToken.java` | JPA entity for 2FA access tokens (`twofactor_access_token` table) |
+| `fineract-security/.../domain/TFAccessTokenRepository.java` | Spring Data JPA repository for `TFAccessToken` |
+| `fineract-security/.../domain/TwoFactorConfiguration.java` | JPA entity for named config entries (`twofactor_configuration` table) |
+| `fineract-security/.../domain/TwoFactorConfigurationRepository.java` | Spring Data JPA repository for `TwoFactorConfiguration` |
+| `fineract-security/.../domain/OTPRequestRepository.java` | Spring Data repository for in-flight OTP request state |
+| `fineract-security/.../data/OTPRequest.java` | Transient data class: OTP token + metadata |
+| `fineract-security/.../data/OTPMetadata.java` | Transient data class: request time, TTL, delivery method |
+| `fineract-security/.../data/OTPDeliveryMethod.java` | DTO: named delivery channel (email or sms) |
+| `fineract-security/.../data/AccessTokenData.java` | Serialisable DTO for returning a `TFAccessToken` over the API |
+| `fineract-security/.../service/RandomOTPGenerator.java` | Generates a fixed-length alphanumeric OTP using `SecureRandom` |
+| `fineract-security/.../service/UUIDAccessTokenGenerationService.java` | Generates UUID-based 32-char access tokens (no dashes) |
+| `fineract-security/.../service/AccessTokenGenerationService.java` | Interface for `UUIDAccessTokenGenerationService` |
+| `fineract-security/.../service/TwoFactorConfigurationService.java` | Interface for reading and updating 2FA runtime configuration |
+| `fineract-security/.../api/TwoFactorApiResource.java` | JAX-RS resource at `/api/v1/twofactor` — request OTP, validate OTP, invalidate token |
+| `fineract-security/.../api/TwoFactorConfigurationApiResource.java` | JAX-RS resource at `/api/v1/twofactor/configure` — read and update 2FA config |
+| `fineract-security/.../command/InvalidateTFAccessTokenCommandHandler.java` | Command handler: `TWOFACTOR_ACCESSTOKEN / INVALIDATE` |
+| `fineract-security/.../command/UpdateTwoFactorConfigCommandHandler.java` | Command handler: `TWOFACTOR_CONFIGURATION / UPDATE` |
+| `fineract-security/.../constants/TwoFactorConstants.java` | String constants: `BYPASS_TWOFACTOR`, delivery method names, resource name |
+| `fineract-security/.../constants/TwoFactorConfigurationConstants.java` | All config key names, parameter sets (STRING, BOOLEAN, NUMBER) |
+| `fineract-security/.../data/TwoFactorConfigurationValidator.java` | JSON request validator for config update |
+| `fineract-security/.../exception/AccessTokenInvalidIException.java` | Thrown on invalid or expired access token |
+| `fineract-security/.../exception/OTPTokenInvalidException.java` | Thrown on invalid OTP during token-creation step |
+| `fineract-security/.../exception/OTPDeliveryMethodInvalidException.java` | Thrown when requested delivery method is unavailable |
+| `fineract-provider/.../config/SecurityConfig.java` | Registers `TwoFactorAuthenticationFilter` conditionally |
+
+---
+
+## Feature Flag
+
+The entire 2FA subsystem is gated by:
+
+```properties
+# fineract-provider/src/main/resources/application.properties
+fineract.security.2fa.enabled=${FINERACT_SECURITY_2FA_ENABLED:false}
+```
+
+In `SecurityConfig`:
+```java
+if (fineractProperties.getSecurity().getTwoFactor().isEnabled()) {
+    authorizationManagers.add(hasAuthority("TWOFACTOR_AUTHENTICATED"));
+}
+// …
+if (fineractProperties.getSecurity().getTwoFactor().isEnabled()) {
+    http.addFilterAfter(twoFactorAuthenticationFilter(), CorrelationHeaderFilter.class);
+}
+```
+
+When `false`:
+- `TwoFactorAuthenticationFilter` is not added to the filter chain.
+- `TwoFactorApiResource` and `TwoFactorConfigurationApiResource` beans are not created (both carry `@ConditionalOnProperty("fineract.security.2fa.enabled")`).
+- `InvalidateTFAccessTokenCommandHandler` and `UpdateTwoFactorConfigCommandHandler` are not created.
+- The `TWOFACTOR_AUTHENTICATED` authority requirement is absent from `allOfRequestManagers`.
+
+---
+
+## TwoFactorAuthenticationFilter
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/filter/TwoFactorAuthenticationFilter.java`
+
+**Extends:** `GenericFilterBean` (not `OncePerRequestFilter` — runs on every dispatch)
+
+**Constructor:** `TwoFactorAuthenticationFilter(TwoFactorService twoFactorService)` — instantiated in `SecurityConfig.twoFactorAuthenticationFilter()`.
+
+### doFilter Logic
+
+```java
+// Pseudocode of the filter's main decision tree
+if (authentication is null OR not authenticated OR principal is not AppUser) {
+    chain.doFilter(); return;  // not our concern
+}
+
+AppUser user = (AppUser) authentication.getPrincipal();
+
+if (user.hasSpecificPermissionTo("BYPASS_TWOFACTOR")) {
+    // Add TWOFACTOR_AUTHENTICATED and continue
+} else {
+    String token = request.getHeader("Fineract-Platform-TFA-Token");
+    if (token != null) {
+        TFAccessToken accessToken = twoFactorService.fetchAccessTokenForUser(user, token);
+        if (accessToken == null || !accessToken.isValid()) {
+            response.sendError(401, "Invalid two-factor access token provided");
+            return;
+        }
+        // Add TWOFACTOR_AUTHENTICATED and continue
+    } else {
+        chain.doFilter(); return;  // no token provided — pass through without 2FA authority
+    }
+}
+```
+
+When `TWOFACTOR_AUTHENTICATED` is granted, the filter rebuilds the `Authentication` object with the augmented authority list. The rebuild method handles two authentication types:
+- `UsernamePasswordAuthenticationToken` → creates new token with same principal/credentials
+- `FineractJwtAuthenticationToken` → creates new `FineractJwtAuthenticationToken` with same JWT and principal
+
+Any other type throws `ServletException("Unknown authentication type: …")`.
+
+### Bootstrap Endpoints
+
+The two 2FA management endpoints use `fullyAuthenticated()` (not the 2FA authority) in `SecurityConfig`:
+```java
+.requestMatchers(API_MATCHER.matcher(HttpMethod.POST, "/api/*/twofactor/validate")).fullyAuthenticated()
+.requestMatchers(API_MATCHER.matcher("/api/*/twofactor")).fullyAuthenticated()
+```
+This creates the bootstrap path: a user authenticates with Basic Auth → receives HTTP 200 with `isTwoFactorAuthenticationRequired: true` → calls `GET /api/v1/twofactor` to get delivery methods → calls `POST /api/v1/twofactor` to receive an OTP → calls `POST /api/v1/twofactor/validate?token=…` to exchange OTP for an access token → uses that token in `Fineract-Platform-TFA-Token` on all subsequent calls.
+
+---
+
+## TwoFactorService Interface
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/TwoFactorService.java`
+
+```java
+public interface TwoFactorService {
+    List<OTPDeliveryMethod> getDeliveryMethodsForUser(AppUser user);
+    OTPRequest createNewOTPToken(AppUser user, String deliveryMethodName, boolean extendedAccessToken);
+    TFAccessToken createAccessTokenFromOTP(AppUser user, String otpToken);
+    void validateTwoFactorAccessToken(AppUser user, String token);
+    TFAccessToken fetchAccessTokenForUser(AppUser user, String token);
+    TFAccessToken invalidateAccessToken(AppUser user, JsonCommand command);
+}
+```
+
+| Method | Behaviour |
+|---|---|
+| `getDeliveryMethodsForUser(user)` | Returns available delivery channels (email/SMS) based on user profile and config; checks that user has email address / phone for each method |
+| `createNewOTPToken(user, deliveryMethodName, extendedAccessToken)` | Generates OTP via `RandomOTPGenerator`, creates `OTPRequest`, stores it (in-memory or DB via `OTPRequestRepository`), dispatches the OTP via the chosen delivery method; `extendedAccessToken` flag determines which TTL value is used when the OTP is later exchanged |
+| `createAccessTokenFromOTP(user, otpToken)` | Validates the submitted OTP against the stored `OTPRequest`; on success creates a `TFAccessToken` via `UUIDAccessTokenGenerationService`, persists it, and returns it |
+| `validateTwoFactorAccessToken(user, token)` | Calls `fetchAccessTokenForUser` and throws `AccessTokenInvalidIException` if the result is null or `!isValid()` |
+| `fetchAccessTokenForUser(user, token)` | Looks up `TFAccessToken` by `(token, user)` via `TFAccessTokenRepository`; returns `null` if not found |
+| `invalidateAccessToken(user, command)` | Sets `enabled = false` on the token; called by `InvalidateTFAccessTokenCommandHandler` |
+
+---
+
+## TFAccessToken Entity
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/domain/TFAccessToken.java`
+
+**Table:** `twofactor_access_token`
+
+**Unique constraint:** `(token, appuser_id)`
+
+```java
+@Entity
+@Table(name = "twofactor_access_token",
+    uniqueConstraints = { @UniqueConstraint(columnNames = {"token","appuser_id"}) })
+public class TFAccessToken extends AbstractPersistableCustom<Long> {
+    @Column(name = "token", nullable = false, length = 32)
+    private String token;         // UUID without dashes (32 hex chars)
+
+    @ManyToOne
+    @JoinColumn(name = "appuser_id", nullable = false)
+    private AppUser user;
+
+    @Column(name = "valid_from", nullable = false)
+    private LocalDateTime validFrom;
+
+    @Column(name = "valid_to", nullable = false)
+    private LocalDateTime validTo;
+
+    @Column(name = "enabled", nullable = false)
+    private boolean enabled;
+}
+```
+
+### Factory and Validity
+
+```java
+public static TFAccessToken create(String token, AppUser user, int tokenLiveTimeInSec) {
+    LocalDateTime validFrom = DateUtils.getLocalDateTimeOfTenant();
+    LocalDateTime validTo = validFrom.plusSeconds(tokenLiveTimeInSec);
+    return new TFAccessToken()
+        .setToken(token).setUser(user)
+        .setValidFrom(validFrom).setValidTo(validTo).setEnabled(true);
+}
+
+public boolean isValid() {
+    return this.enabled
+        && !DateUtils.isAfterTenantDateTime(getValidFrom())   // valid_from <= now
+        && DateUtils.isAfterTenantDateTime(getValidTo());      // valid_to > now
+}
+```
+
+TTL is determined by `TwoFactorConfigurationService.getAccessTokenLiveTime()` (regular) or `getAccessTokenExtendedLiveTime()` (when `extendedAccessToken=true` was passed to `createNewOTPToken`). Both values come from the `twofactor_configuration` table.
+
+### AccessTokenData DTO
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/AccessTokenData.java`
+
+Produced by `TFAccessToken.toTokenData()`:
+```java
+public AccessTokenData toTokenData() {
+    return new AccessTokenData()
+        .setToken(this.token)
+        .setValidFrom(getValidFrom().atZone(DateUtils.getDateTimeZoneOfTenant()))
+        .setValidTo(getValidTo().atZone(DateUtils.getDateTimeZoneOfTenant()));
+}
+```
+
+---
+
+## OTPRequest and OTPMetadata
+
+**OTPRequest file:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/OTPRequest.java`
+
+```java
+public class OTPRequest {
+    private String token;          // the raw OTP string
+    private OTPMetadata metadata;
+    
+    public boolean isValid() {
+        ZonedDateTime expireTime = metadata.getRequestTime()
+                                           .plusSeconds(metadata.getTokenLiveTimeInSec());
+        return ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()).isBefore(expireTime);
+    }
+}
+```
+
+**OTPMetadata file:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/data/OTPMetadata.java`
+
+```java
+public class OTPMetadata {
+    private ZonedDateTime requestTime;
+    private int tokenLiveTimeInSec;       // from config: "otp-token-live-time"
+    private boolean extendedAccessToken;  // controls which access-token TTL is used later
+    private OTPDeliveryMethod deliveryMethod;
+}
+```
+
+`OTPMetadata` is the object returned to the API caller from `POST /api/v1/twofactor` — it tells the client *when* the OTP was issued and how long it is valid, without revealing the OTP itself.
+
+---
+
+## RandomOTPGenerator
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/RandomOTPGenerator.java`
+
+Not a Spring bean — instantiated directly inside the `TwoFactorService` implementation.
+
+```java
+private static final String allowedCharacters =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVQXYZ";  // note: no lowercase, no 'W'/'Y'
+
+private final int tokenLength;
+private final SecureRandom secureRandom = new SecureRandom();
+
+public String generate() {
+    StringBuilder builder = new StringBuilder();
+    for (int i = 0; i < tokenLength; i++) {
+        builder.append(
+            allowedCharacters.charAt(
+                (int)(secureRandom.nextDouble() * allowedCharacters.length())
+            )
+        );
+    }
+    return builder.toString();
+}
+```
+
+Token length is read from `TwoFactorConfigurationService.getOTPTokenLength()` which reads the `otp-token-length` config key. `SecureRandom.nextDouble()` multiplied by the alphabet length introduces a very slight bias toward lower indices — this is unlikely to be cryptographically significant for OTPs of typical length (4–8 digits), but worth knowing.
+
+---
+
+## UUIDAccessTokenGenerationService
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/service/UUIDAccessTokenGenerationService.java`
+
+**Bean:** `@Service`
+
+```java
+@Override
+public String generateRandomToken() {
+    return UUID.randomUUID().toString().replaceAll("-", "");
+}
+```
+
+Produces a 32-character lowercase hex string suitable for the `token` column (`length=32`). Version 4 UUID provides 122 bits of randomness.
+
+---
+
+## TwoFactorApiResource
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/TwoFactorApiResource.java`
+
+**Path:** `@Path("/v1/twofactor")`
+
+**Active when:** `@ConditionalOnProperty("fineract.security.2fa.enabled")`
+
+| HTTP method + path | Auth requirement | What it does |
+|---|---|---|
+| `GET /api/v1/twofactor` | `fullyAuthenticated()` | Returns `List<OTPDeliveryMethod>` for the current user |
+| `POST /api/v1/twofactor?deliveryMethod={name}&extendedToken={bool}` | `fullyAuthenticated()` | Creates OTP, sends it to user, returns `OTPMetadata` |
+| `POST /api/v1/twofactor/validate?token={otp}` | `fullyAuthenticated()` | Exchanges OTP for `AccessTokenData` (the `TFAccessToken`) |
+| `POST /api/v1/twofactor/invalidate` | `fullyAuthenticated()` + `TWOFACTOR_AUTHENTICATED` | Invalidates an existing access token by token value |
+
+The `invalidate` endpoint accepts JSON `{"token": "<access-token-value>"}` and goes through the command bus → `InvalidateTFAccessTokenCommandHandler`.
+
+---
+
+## TwoFactorConfigurationApiResource
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/api/TwoFactorConfigurationApiResource.java`
+
+**Path:** `@Path("/v1/twofactor/configure")`
+
+**Active when:** `@ConditionalOnProperty("fineract.security.2fa.enabled")`
+
+```java
+private static final String RESOURCE_NAME_FOR_PERMISSIONS = "TWOFACTOR_CONFIG";
+```
+
+| HTTP method | Path | Permission required | What it does |
+|---|---|---|---|
+| `GET` | `/api/v1/twofactor/configure` | `READ_TWOFACTOR_CONFIG` | Returns all configuration entries as a `Map<String, Object>` |
+| `PUT` | `/api/v1/twofactor/configure` | (via command bus) | Updates one or more config keys via `UpdateTwoFactorConfigCommandHandler` |
+
+The `GET` calls `context.authenticatedUser().validateHasReadPermission("TWOFACTOR_CONFIG")` explicitly before delegating to `TwoFactorConfigurationService.retrieveAll()`.
+
+---
+
+## TwoFactorConfiguration Entity and Keys
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/domain/TwoFactorConfiguration.java`
+
+**Table:** `twofactor_configuration`
+
+**Unique constraint:** `name`
+
+Each row is a named config entry with `name VARCHAR(32)` and `value VARCHAR(1024)`.
+
+**Key names** (from `TwoFactorConfigurationConstants.java`):
+
+| Key name | Type | Description |
+|---|---|---|
+| `otp-delivery-email-enable` | Boolean | Enable email OTP delivery |
+| `otp-delivery-email-subject` | String | Email subject template |
+| `otp-delivery-email-body` | String | Email body template (supports placeholders) |
+| `otp-delivery-sms-enable` | Boolean | Enable SMS OTP delivery |
+| `otp-delivery-sms-provider` | Number (Integer) | SMS provider ID (foreign key to SMS provider config) |
+| `otp-delivery-sms-text` | String | SMS message text template |
+| `otp-token-live-time` | Number (Integer) | OTP validity in seconds |
+| `otp-token-length` | Number (Integer) | Length of generated OTP string |
+| `access-token-live-time` | Number (Integer) | Standard 2FA access token TTL in seconds |
+| `access-token-live-time-extended` | Number (Integer) | Extended TTL when `extendedToken=true` was requested |
+
+`TwoFactorConfiguration.getObjectValue()` converts the raw string to the appropriate Java type using:
+```java
+if (TwoFactorConfigurationConstants.NUMBER_PARAMETERS.contains(name)) {
+    return NumberUtils.createInteger(value);
+}
+if (TwoFactorConfigurationConstants.BOOLEAN_PARAMETERS.contains(name)) {
+    return BooleanUtils.toBooleanObject(value);
+}
+return getValue();
+```
+
+---
+
+## Command Handlers
+
+### InvalidateTFAccessTokenCommandHandler
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/command/InvalidateTFAccessTokenCommandHandler.java`
+
+**Annotation:** `@CommandType(entity = "TWOFACTOR_ACCESSTOKEN", action = "INVALIDATE")`
+
+Validates the incoming JSON (must have a non-blank `"token"` field), retrieves the current `AppUser` from `PlatformSecurityContext`, delegates to `TwoFactorService.invalidateAccessToken(user, command)`. Returns a `CommandProcessingResult` with `resourceIdAsString` set to the token value.
+
+### UpdateTwoFactorConfigCommandHandler
+
+**File:** `fineract-security/src/main/java/org/apache/fineract/infrastructure/security/command/UpdateTwoFactorConfigCommandHandler.java`
+
+**Annotation:** `@CommandType(entity = "TWOFACTOR_CONFIGURATION", action = "UPDATE")`
+
+Delegates to `TwoFactorConfigurationValidator.validateForUpdate(json)` then `TwoFactorConfigurationService.update(command)`. Returns a `CommandProcessingResult` with `changes` populated.
+
+---
+
+## Database Tables
+
+| Table | Purpose |
+|---|---|
+| `twofactor_access_token` | Persisted 2FA access tokens (`TFAccessToken` entity); columns: `id, token, appuser_id, valid_from, valid_to, enabled` |
+| `twofactor_configuration` | Runtime configuration key-value store (`TwoFactorConfiguration` entity); columns: `id, name, value` |
+
+OTP requests themselves are stored in memory (or via `OTPRequestRepository` if a JPA-backed implementation is provided) — they are not retained after the OTP is consumed or expires.
+
+---
+
+## 2FA Flow — Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant BasicAuthFilter as TenantAwareBasicAuthFilter
+    participant TwoFactorFilter as TwoFactorAuthenticationFilter
+    participant TwoFactorAPI as TwoFactorApiResource
+    participant TFService as TwoFactorService
+    participant TFRepo as TFAccessTokenRepository
+
+    Note over Client: Step 1 — Initial Login
+    Client->>BasicAuthFilter: POST /api/v1/authentication\n(Basic credentials)
+    BasicAuthFilter-->>Client: 200 {authenticated:true, isTwoFactorAuthenticationRequired:true}
+
+    Note over Client: Step 2 — Request OTP
+    Client->>TwoFactorAPI: GET /api/v1/twofactor\n(Basic credentials, no TFA token)
+    TwoFactorAPI-->>Client: [{name:"email",displayName:"Email"}]
+
+    Client->>TwoFactorAPI: POST /api/v1/twofactor?deliveryMethod=email
+    TwoFactorAPI->>TFService: createNewOTPToken(user, "email", false)
+    TFService->>TFService: RandomOTPGenerator.generate()
+    TFService->>TFService: send OTP via email
+    TwoFactorAPI-->>Client: OTPMetadata {requestTime, tokenLiveTimeInSec, deliveryMethod}
+
+    Note over Client: Step 3 — Exchange OTP for Access Token
+    Client->>TwoFactorAPI: POST /api/v1/twofactor/validate?token=ABC123
+    TwoFactorAPI->>TFService: createAccessTokenFromOTP(user, "ABC123")
+    TFService->>TFService: validate OTPRequest.isValid()
+    TFService->>TFRepo: save(TFAccessToken)
+    TwoFactorAPI-->>Client: AccessTokenData {token:"uuid32chars", validFrom, validTo}
+
+    Note over Client: Step 4 — Authenticated API calls
+    Client->>BasicAuthFilter: GET /api/v1/loans\n(Basic + Fineract-Platform-TFA-Token: uuid32chars)
+    BasicAuthFilter->>TwoFactorFilter: passes through
+    TwoFactorFilter->>TFService: fetchAccessTokenForUser(user, "uuid32chars")
+    TFRepo-->>TFService: TFAccessToken
+    TFService-->>TwoFactorFilter: valid token
+    TwoFactorFilter->>TwoFactorFilter: add TWOFACTOR_AUTHENTICATED authority
+    TwoFactorFilter-->>Client: 200 (request proceeds)
+```
+
+---
+
+## Connections
+
+### What depends on `TwoFactorService`
+
+- `TwoFactorApiResource` — direct injection
+- `TwoFactorAuthenticationFilter` — `fetchAccessTokenForUser` for token validation
+- `InvalidateTFAccessTokenCommandHandler` — `invalidateAccessToken`
+- `SecurityConfig.twoFactorAuthenticationFilter()` — instantiation
+
+### What `TwoFactorAuthenticationFilter` depends on
+
+- `TwoFactorService` (constructor injection)
+- `SecurityContextHolder` (static)
+- `FineractJwtAuthenticationToken` (in `fineract-security/.../data/FineractJwtAuthenticationToken.java`) — for JWT-authed requests
+
+---
+
+## Gotchas and Invariants
+
+1. **`GenericFilterBean` not `OncePerRequestFilter`.** `TwoFactorAuthenticationFilter` extends `GenericFilterBean`, meaning it can run on forward and include dispatches, not only initial requests. This is rarely a problem in API usage but can cause double-invocation in tests that mock `DispatcherServlet` dispatches.
+
+2. **No token → no `TWOFACTOR_AUTHENTICATED`, but request is not blocked at the filter.** If a caller submits valid Basic Auth credentials but no `Fineract-Platform-TFA-Token` header, `TwoFactorAuthenticationFilter` calls `chain.doFilter()` without adding the authority. The request is then blocked at the `SecurityConfig.authorizeHttpRequests` level (which requires `TWOFACTOR_AUTHENTICATED`) — but only for paths that fall through to the `allOfRequestManagers` catch-all. The bootstrap endpoints (`/api/*/twofactor`) are explicitly exempted and will work.
+
+3. **BYPASS_TWOFACTOR short-circuits the token check entirely.** A user with `BYPASS_TWOFACTOR` permission receives `TWOFACTOR_AUTHENTICATED` automatically without any token. This is intended for service accounts and system users that run batch jobs via API.
+
+4. **Tenant timezone used for validity.** `TFAccessToken.isValid()` calls `DateUtils.isAfterTenantDateTime(validTo)` which uses the tenant's configured timezone (from `ThreadLocalContextUtil.getTenant()`). If the tenant timezone is wrong, tokens may appear expired or unexpectedly valid.
+
+5. **OTP character set excludes `W` and `Y`.** `RandomOTPGenerator.allowedCharacters` is `"0123456789ABCDEFGHIJKLMNOPQRSTUVQXYZ"` — missing `W` and `Y`. The alphabet has 36 characters but is not the full 36-character alphanumeric set. This is a historical quirk; changing it would invalidate existing OTPs mid-flight.
+
+6. **`extendedAccessToken` flag is sticky to the OTP request.** When the user calls `POST /api/v1/twofactor?extendedToken=true`, the `OTPMetadata.extendedAccessToken` flag is stored. When the OTP is later validated, the service reads this flag to choose between `access-token-live-time` and `access-token-live-time-extended` for the `TFAccessToken.validTo` calculation.

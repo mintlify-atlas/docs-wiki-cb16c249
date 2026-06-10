@@ -1,0 +1,360 @@
+---
+title: "Reporting, XBRL, SPM Surveys, and Report Mailing"
+sidebarTitle: "Reporting"
+description: "Fineract reporting SPI, RunreportsApiResource, MIX Market XBRL generation, ad-hoc queries, SPM surveys, and scheduled report mailing job reference."
+---
+
+Apache Fineract's reporting layer is built around a **plugin SPI** defined in `fineract-report`, with concrete implementations contributed by other modules (Pentaho, BIRT, SQL, etc.). Reports are stored as metadata records and executed on demand via `RunreportsApiResource`. The `fineract-mix` module adds MIX Market XBRL reporting for microfinance regulatory submissions. Social Performance Management (SPM) surveys and the general-purpose survey system round out the analytical capabilities.
+
+---
+
+## Module File Inventory
+
+### `fineract-report` (SPI Module)
+
+| File | Purpose |
+|------|---------|
+| `fineract-report/src/main/java/org/apache/fineract/infrastructure/report/annotation/ReportService.java` | `@ReportService` annotation: marks a bean as a report processor |
+| `fineract-report/src/main/java/org/apache/fineract/infrastructure/report/service/ReportingProcessService.java` | Core SPI interface |
+| `fineract-report/src/main/java/org/apache/fineract/infrastructure/report/service/AbstractReportingProcessService.java` | Abstract base with shared utilities |
+| `fineract-report/src/main/java/org/apache/fineract/infrastructure/report/provider/ReportingProcessServiceProvider.java` | Spring singleton: registry of all `ReportingProcessService` beans |
+
+### `fineract-provider` (REST Controllers)
+
+| File | Purpose |
+|------|---------|
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/ReportsApiResource.java` | Path `/v1/reports` — CRUD for report metadata |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/RunreportsApiResource.java` | Path `/v1/runreports` — execute reports |
+| `fineract-provider/src/main/java/org/apache/fineract/adhocquery/api/AdHocApiResource.java` | Path `/v1/adhocquery` — saved ad-hoc SQL queries |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/reportmailingjob/api/ReportMailingJobApiResource.java` | Path `/v1/reportmailingjob` — scheduled report emails |
+| `fineract-provider/src/main/java/org/apache/fineract/spm/api/SpmApiResource.java` | Path `/v1/surveys` — SPM survey management |
+| `fineract-provider/src/main/java/org/apache/fineract/infrastructure/survey/api/SurveyApiResource.java` | Path `/v1/survey` — general survey CRUD |
+
+### `fineract-mix` (MIX Market XBRL)
+
+| File | Purpose |
+|------|---------|
+| `fineract-mix/src/main/java/org/apache/fineract/mix/api/MixReportApiResource.java` | Path `/v1/mixreport` — generate XBRL report |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/api/MixTaxonomyApiResource.java` | Path `/v1/mixtaxonomy` — taxonomy list |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/api/MixTaxonomyMappingApiResource.java` | Path `/v1/mixmapping` — GL→XBRL mapping |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/service/MixReportXBRLBuilder.java` | Builds XBRL XML document using dom4j |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/service/MixReportXBRLResultService.java` | Queries GL data for the report period |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/service/MixReportXBRLResultServiceImpl.java` | Implementation |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/domain/MixTaxonomy.java` | Spring Data entity, table `mix_taxonomy` |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/domain/MixTaxonomyMapping.java` | Spring Data entity, table `mix_taxonomy_mapping` |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/domain/MixReportXBRLNamespace.java` | Spring Data entity: XBRL namespace declarations |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/service/MixTaxonomyReadService.java` | Read service for taxonomy |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/service/MixTaxonomyMappingReadService.java` | Read service for GL→taxonomy mapping |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/service/MixTaxonomyMappingWriteService.java` | Write service for updating mapping |
+| `fineract-mix/src/main/java/org/apache/fineract/mix/handler/MixTaxonomyMappingUpdateCommandHandler.java` | CQRS handler: `UPDATE_MIX_TAXONOMY_MAPPING` |
+
+---
+
+## Reporting SPI
+
+### `@ReportService` Annotation
+
+```java
+// fineract-report/src/main/java/org/apache/fineract/infrastructure/report/annotation/ReportService.java
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@Documented
+public @interface ReportService {
+    String[] type();  // e.g. {"SQL"}, {"Pentaho"}, {"Chart"}
+}
+```
+
+Any Spring bean annotated with `@ReportService` and implementing `ReportingProcessService` is automatically registered in `ReportingProcessServiceProvider`.
+
+### `ReportingProcessService` Interface
+
+```java
+// fineract-report/src/main/java/org/apache/fineract/infrastructure/report/service/ReportingProcessService.java
+public interface ReportingProcessService {
+    Response processRequest(String reportName, MultivaluedMap<String, String> queryParams);
+    List<ReportExportType> getAvailableExportTargets();
+    Map<String, String> getReportParams(MultivaluedMap<String, String> queryParams);
+}
+```
+
+`processRequest` is the execution entry point — it receives the report name and all HTTP query parameters, and returns a JAX-RS `Response` with the appropriate content type (JSON, CSV, PDF, XLS, HTML).
+
+`getAvailableExportTargets()` returns the list of `ReportExportType` values this processor supports — used by `GET /v1/runreports/availableExports/{reportName}`.
+
+`getReportParams()` strips non-report parameters (e.g. `exportCSV`, `isSelfServiceUserReport`) and returns a clean parameter map for the underlying report engine.
+
+### `ReportingProcessServiceProvider`
+
+```java
+// fineract-report/src/main/java/org/apache/fineract/infrastructure/report/provider/ReportingProcessServiceProvider.java
+@Component
+@Scope("singleton")
+public class ReportingProcessServiceProvider {
+    public static final String SERVICE_MISSING = "...";
+
+    public ReportingProcessService findReportingProcessService(String reportType) { ... }
+    public Collection<String> findAllReportingTypes() { ... }
+}
+```
+
+On startup, iterates all `ReportingProcessService` beans, reads their `@ReportService(type=...)` values, and builds an `ImmutableMap<String, ReportingProcessService>`. A missing implementation for a requested type causes `PlatformServiceUnavailableException` with error key `err.msg.report.service.implementation.missing`.
+
+---
+
+## Report Metadata CRUD — `ReportsApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/ReportsApiResource.java`  
+Path: `/v1/reports`  
+Permission resource name: `"REPORT"`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/reports` | List all report metadata records |
+| GET | `/v1/reports/{id}` | Retrieve one report record |
+| GET | `/v1/reports/{id}?template=true` | Retrieve with available parameters template |
+| POST | `/v1/reports` | Create a new report definition |
+| PUT | `/v1/reports/{id}` | Update report definition |
+| DELETE | `/v1/reports/{id}` | Delete a non-core report |
+
+Report metadata fields (in `ReportData`): `id`, `reportName`, `reportType` (matches `@ReportService.type()`), `reportSubType`, `reportCategory`, `description`, `reportSql` (for SQL-type), `coreReport` (system reports cannot be deleted), `useReport`, `reportParameters`.
+
+`ReadReportingService.getReportType(reportName, parameterType)` looks up the `reportType` column from the report metadata — this string is then used to route to the correct `ReportingProcessService` implementation.
+
+---
+
+## Report Execution — `RunreportsApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/dataqueries/api/RunreportsApiResource.java`  
+Path: `/v1/runreports`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/runreports/availableExports/{reportName}` | List available export formats for a report |
+| GET | `/v1/runreports/{reportName}` | Execute a report |
+
+`GET /v1/runreports/{reportName}` accepts:
+- `?exportCSV=true` — returns CSV
+- `?isSelfServiceUserReport=true` — restricts to self-service reports only
+- Any additional key=value pairs are passed as report parameters to the underlying engine
+
+**Execution flow:**
+1. `RunreportsApiResource.runReport()` calls `ReadReportingService.getReportType(reportName, parameterType)`.
+2. `ReportingProcessServiceProvider.findReportingProcessService(reportType)` resolves the bean.
+3. Bean's `processRequest(reportName, queryParams)` is invoked.
+4. If no service found: `PlatformServiceUnavailableException`.
+
+Produces: `application/json`, `text/csv`, `application/vnd.ms-excel`, `application/pdf`, `text/html`.
+
+---
+
+## Ad-Hoc SQL Queries — `AdHocApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/adhocquery/api/AdHocApiResource.java`  
+Path: `/v1/adhocquery`
+
+Ad-hoc queries are named SQL fragments that operators can save and reuse. They differ from reports in that they are simpler SQL statements without a full report engine backing.
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/adhocquery` | List all saved ad-hoc queries |
+| GET | `/v1/adhocquery/template` | Retrieve creation template |
+| GET | `/v1/adhocquery/{id}` | Retrieve one query |
+| POST | `/v1/adhocquery` | Create a new query |
+| PUT | `/v1/adhocquery/{id}` | Update a query |
+| DELETE | `/v1/adhocquery/{id}` | Delete a query |
+
+Response fields: `id`, `name`, `query`, `tableName`, `tableField`, `isActive`, `createdBy`, `createdOn`, `createdById`, `updatedById`, `updatedOn`, `email`.
+
+Backed by `AdHocReadPlatformService` and `PortfolioCommandSourceWritePlatformService`.
+
+---
+
+## Scheduled Report Emails — `ReportMailingJobApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/reportmailingjob/api/ReportMailingJobApiResource.java`  
+Path: `/v1/reportmailingjob` (constant from `ReportMailingJobConstants.REPORT_MAILING_JOB_RESOURCE_NAME`)
+
+Allows configuring cron-scheduled jobs that run a report and email the output to specified recipients.
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/reportmailingjob` | Paginated list of mailing jobs |
+| GET | `/v1/reportmailingjob/{jobId}` | Retrieve a mailing job |
+| GET | `/v1/reportmailingjob/template` | Template with report and schedule options |
+| POST | `/v1/reportmailingjob` | Create a mailing job |
+| PUT | `/v1/reportmailingjob/{jobId}` | Update a mailing job |
+| DELETE | `/v1/reportmailingjob/{jobId}` | Delete a mailing job |
+
+The mailing job references a `Report` by name, specifies a recurrence rule (cron expression), email recipients, and optional report parameters. Backed by `ReportMailingJobReadPlatformService` and `PortfolioCommandSourceWritePlatformService`.
+
+---
+
+## MIX Market XBRL Reporting
+
+The `fineract-mix` module implements MIX Market XBRL reporting — a standardised XML format used by microfinance institutions to report financial data to the MIX Market global database.
+
+### `MixTaxonomy` — `mix_taxonomy`
+
+Spring Data JDBC entity (not JPA — uses `@Table` and `@Column` from `spring-data-relational`):
+
+| Column | Field | Type |
+|--------|-------|------|
+| `id` | `id` | `Long` |
+| `name` | `name` | `String` |
+| `namespace_id` | `namespaceId` | `Long` (FK to `mix_report_xbrl_namespace`) |
+| `dimension` | `dimension` | `String` (instant or duration) |
+| `type` | `type` | `Integer` (1=monetary, 2=pure) |
+| `description` | `description` | `String` |
+
+### `MixTaxonomyMapping` — `mix_taxonomy_mapping`
+
+| Column | Field | Type | Notes |
+|--------|-------|------|-------|
+| `id` | `id` | `Long` | |
+| `identifier` | `identifier` | `String` | XBRL element identifier (e.g. `mx:TotalAssets`) |
+| `config` | `config` | `String` | JSON config describing which GL accounts contribute to this element |
+| `currency` | `currency` | `String` | ISO currency code |
+
+### `MixReportXBRLNamespace` — `mix_report_xbrl_namespace`
+
+| Column | Field | Type |
+|--------|-------|------|
+| `id` | `id` | `Long` |
+| `prefix` | `prefix` | `String` |
+| `url` | `url` | `String` |
+
+### `MixReportXBRLBuilder`
+
+`fineract-mix/src/main/java/org/apache/fineract/mix/service/MixReportXBRLBuilder.java`
+
+Builds an XBRL XML document from a `MixReportXBRLData` object using **dom4j** (`DocumentHelper.createDocument()`).
+
+Key constants:
+- `SCHEME_URL = "http://www.themix.org"` — XBRL identifier scheme
+- `IDENTIFIER = "000000"` — default entity identifier
+- `UNITID_PURE = "Unit1"` — unit for pure (ratio) values
+- `UNITID_CUR = "Unit2"` — unit for monetary values
+- Schema reference URL: `"http://www.themix.org/sites/default/files/Taxonomy2010/dct/dc-all_2010-08-31.xsd"`
+
+`build(MixReportXBRLData)` delegates to `build(Map<MixTaxonomyData, BigDecimal>, startDate, endDate, currency)`:
+1. Creates a root `<xbrl>` element.
+2. Iterates the `Map<MixTaxonomyData, BigDecimal>` (taxonomy element → computed GL balance).
+3. For each entry: adds an XBRL element with namespace, context reference (instant or duration), unit reference, and decimal value.
+4. Adds `<context>` elements for each unique scenario (instant/duration × period).
+5. Adds `<unit>` elements for `Unit1` (pure) and `Unit2` (currency).
+6. Returns `doc.asXML()` as an XML string.
+
+`MixReportXBRLMappingInvalidException` is thrown if `startDate` or `endDate` is null.
+
+### `MixReportXBRLResultService`
+
+`fineract-mix/src/main/java/org/apache/fineract/mix/service/MixReportXBRLResultService.java` — queries the Fineract GL system to compute balances for each `MixTaxonomyMapping.identifier` for the requested period. Returns a `MixReportXBRLData` containing the result map.
+
+### MIX REST Endpoints
+
+#### `MixReportApiResource` — `/v1/mixreport`
+
+```java
+@GET
+@Produces({ MediaType.APPLICATION_XML })
+public String retrieveXBRLReport(
+    @QueryParam("startDate") Date startDate,
+    @QueryParam("endDate") Date endDate,
+    @QueryParam("currency") String currency)
+```
+
+Returns the XBRL XML document as `application/xml`. The entire pipeline is: `MixReportXBRLResultService.getXBRLResult(startDate, endDate, currency)` → `MixReportXBRLBuilder.build(data)`.
+
+#### `MixTaxonomyApiResource` — `/v1/mixtaxonomy`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/mixtaxonomy` | List all taxonomy elements |
+
+Returns `List<MixTaxonomyData>` via `MixTaxonomyReadService`.
+
+#### `MixTaxonomyMappingApiResource` — `/v1/mixmapping`
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/mixmapping` | Retrieve current GL→taxonomy mapping configuration |
+| PUT | `/v1/mixmapping` | Update the mapping (replaces entire configuration) |
+
+The update is dispatched via `CommandDispatcher` to `MixTaxonomyMappingUpdateCommandHandler` which calls `MixTaxonomyMappingWriteService`.
+
+---
+
+## SPM Surveys — `SpmApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/spm/api/SpmApiResource.java`  
+Path: `/v1/surveys`
+
+Social Performance Management (SPM) surveys are structured questionnaires used to measure the social impact of lending programs.
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/surveys` | List all active surveys (optionally all including inactive via `?isActive=false`) |
+| GET | `/v1/surveys/{surveyId}` | Retrieve a survey with its questions and responses |
+| POST | `/v1/surveys` | Create a survey |
+| PUT | `/v1/surveys/{surveyId}` | Deactivate (close) or update a survey |
+| POST | `/v1/surveys/{surveyId}/scorecards` | Submit a scorecard (questionnaire response) for a client |
+| GET | `/v1/surveys/{surveyId}/scorecards` | List scorecards for a survey |
+| GET | `/v1/surveys/{surveyId}/clients/{clientId}` | Get all scorecards submitted for a specific client |
+| GET | `/v1/surveys/scorecards/{scorecardId}` | Retrieve a single scorecard |
+
+Backed by `SpmService` and `SurveyMapper` (MapStruct). Domain entity: `Survey` (table `m_survey`). Uses `@Transactional` directly at the resource level.
+
+---
+
+## General Survey System — `SurveyApiResource`
+
+`fineract-provider/src/main/java/org/apache/fineract/infrastructure/survey/api/SurveyApiResource.java`  
+Path: `/v1/survey`
+
+A lighter-weight survey system backed by the datatable mechanism.
+
+| HTTP | Path | Description |
+|------|------|-------------|
+| GET | `/v1/survey` | List all registered surveys (datatable-backed) |
+| GET | `/v1/survey/{surveyName}` | Retrieve survey structure |
+| POST | `/v1/survey/{surveyName}` | Register a new survey |
+| DELETE | `/v1/survey/{surveyName}` | Deregister a survey |
+| GET | `/v1/survey/{surveyName}/{clientId}` | Get survey responses for a client |
+| POST | `/v1/survey/{surveyName}/{clientId}` | Submit survey responses for a client |
+| PUT | `/v1/survey/{surveyName}/{clientId}` | Update responses |
+| GET | `/v1/survey/{surveyName}/{clientId}/score` | Get client score overview |
+
+Backed by `ReadSurveyService`, `GenericDataService`, and `PortfolioCommandSourceWritePlatformService`. Returns `SurveyDataTableData`, `SurveyData`, and `ClientScoresOverview`.
+
+---
+
+## Control Flow: Report Execution
+
+```
+GET /v1/runreports/MyReport?param1=value1&exportCSV=true
+  → RunreportsApiResource.runReport("MyReport", uriInfo)
+  → ReadReportingService.getReportType("MyReport", false)     // looks up m_report.report_type
+  → ReportingProcessServiceProvider.findReportingProcessService("SQL")
+  → SqlReportingProcessService.processRequest("MyReport", {param1: value1, exportCSV: true})
+  → Returns Response(text/csv, ...)
+```
+
+---
+
+## Connections
+
+- **Report types and implementations**: The `ReadReportingService` returns the report type string from the `m_report` table. The type must exactly match a `@ReportService(type=...)` value. Known built-in types include `"SQL"` (from Pentaho/SQL service), `"Pentaho"`, `"Chart"`. Custom implementations can be added by creating a Spring bean with `@ReportService(type={"MyType"})`.
+- **MIX mapping and GL accounts**: `MixTaxonomyMapping.config` stores a JSON structure that tells `MixReportXBRLResultService` which `GLAccount` codes to sum for each XBRL element. Changes to the GL account structure may require re-mapping via `PUT /v1/mixmapping`.
+- **Report mailing and scheduler**: `ReportMailingJobApiResource` creates job metadata. A separate Spring Batch job (scheduled by the platform job scheduler) picks up active mailing jobs and runs them on the configured cron schedule.
+
+---
+
+## Gotchas and Invariants
+
+- **`coreReport = true` reports cannot be deleted** via `DELETE /v1/reports/{id}`. The `ReportsApiResource` enforces this check.
+- **`ReportingProcessServiceProvider` is a singleton built at startup**: adding a new `@ReportService` bean requires an application restart. The provider logs each registered report type at INFO level on startup.
+- **MIX reports use Spring Data JDBC** (not JPA): `MixTaxonomy`, `MixTaxonomyMapping`, and `MixReportXBRLNamespace` use `@org.springframework.data.relational.core.mapping.Table` and `@Column` annotations — not `jakarta.persistence`. Their repositories (`MixTaxonomyRepository`, `MixTaxonomyMappingRepository`, `MixReportXBRLNamespaceRepository`) extend `CrudRepository`, not `JpaRepository`.
+- **XBRL XML generation uses dom4j**: the `TODO` comment in `MixReportXBRLBuilder` acknowledges this should migrate to JAXB. The current implementation calls `DocumentHelper.createDocument()` and mutates a DOM tree.
+- **SPM `SpmApiResource` is `@Transactional` at the class level**: all handler methods participate in a single transaction. Errors in scorecard creation will roll back the entire request.
+- **`SurveyApiResource` path is `/v1/survey` (singular)** while `SpmApiResource` path is `/v1/surveys` (plural) — these are two separate survey systems with different backing stores.
+- **`RunreportsApiResource` measures execution time** via Micrometer: `@Timed(value="fineract.report.execution", extraTags={"component","reporting"})`. Monitor this metric for slow reports.

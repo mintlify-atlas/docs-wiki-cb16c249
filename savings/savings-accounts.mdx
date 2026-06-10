@@ -1,0 +1,533 @@
+---
+title: "Savings Accounts: Entities, Transactions, and Services"
+sidebarTitle: "Savings Accounts"
+description: "Deep reference for SavingsAccount JPA entity, transaction types, charge model, GSIM, service layer, scheduled interest posting, and REST API resources in Apache Fineract."
+---
+
+The savings account subsystem is the central ledger abstraction for all demand-deposit and transactional accounts in Apache Fineract. Every monetary movement — deposit, withdrawal, fee, interest posting, hold, or transfer — is recorded as a `SavingsAccountTransaction` against a `SavingsAccount` parent. Fixed and recurring deposit accounts extend the same base entity via `InheritanceType.SINGLE_TABLE`, giving the module a single backing table (`m_savings_account`) for all three deposit categories.
+
+---
+
+## File Inventory
+
+| File | Role |
+|---|---|
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccount.java` | Core JPA entity — `m_savings_account` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountTransaction.java` | Transaction entity — `m_savings_account_transaction` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountCharge.java` | Per-account charge record — `m_savings_account_charge` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountSummary.java` | Embedded summary fields on `m_savings_account` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsOfficerAssignmentHistory.java` | Field officer history — `m_savings_officer_assignment_history` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsEvent.java` | Enum of domain event identifiers |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/GroupSavingsIndividualMonitoring.java` | GSIM parent record — `gsim_accounts` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/DepositAccountOnHoldTransaction.java` | On-hold/lien transactions — `m_deposit_account_on_hold_transaction` |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountTransactionTaxDetails.java` | Tax withholding per-transaction |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountChargePaidBy.java` | Charge-to-transaction link |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountReadPlatformService.java` | Read service interface |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountWritePlatformService.java` | Write service interface |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsApplicationProcessWritePlatformService.java` | Application lifecycle service |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountDomainService.java` | Low-level domain service |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountInterestPostingService.java` | Interest calculation / posting |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsSchedularInterestPoster.java` | Batch scheduled poster |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/search/SavingsAccountTransactionSearchService.java` | Advanced transaction search |
+| `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsAccountTransactionType.java` | Transaction-type enum |
+| `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java` | Status enum (inside domain package) |
+
+---
+
+## `SavingsAccount` JPA Entity
+
+**Table:** `m_savings_account`
+**Class:** `org.apache.fineract.portfolio.savings.domain.SavingsAccount`
+**Inheritance:** `SINGLE_TABLE` via discriminator column `deposit_type_enum`; value `100` = regular savings, `200` = fixed deposit, `300` = recurring deposit.
+**Unique constraints:** `account_no`, `external_id`.
+
+### Identity & Ownership Fields
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `account_no` | `accountNumber` | `String(20)` | Auto-generated if blank at submit |
+| `external_id` | `externalId` | `ExternalId` | Nullable, unique |
+| `client_id` | `client` | `@ManyToOne Client` | Null for group accounts |
+| `group_id` | `group` | `@ManyToOne Group` | Null for individual accounts |
+| `gsim_id` | `gsim` | `@ManyToOne GroupSavingsIndividualMonitoring` | GSIM parent |
+| `product_id` | `product` | `@ManyToOne SavingsProduct` | Non-null |
+| `field_officer_id` | `savingsOfficer` | `@ManyToOne Staff` | Nullable |
+| `deposit_type_enum` | `depositType` | `Integer` | Insert-only discriminator |
+
+### Status & Lifecycle Fields
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `status_enum` | `status` | `Integer` | Maps to `SavingsAccountStatusType` |
+| `sub_status_enum` | `sub_status` | `Integer` | Default 0 |
+| `account_type_enum` | `accountType` | `Integer` | Maps to `AccountType` (Individual/JLG/Group) |
+| `submittedon_date` | `submittedOnDate` | `LocalDate` | |
+| `submittedon_userid` | `submittedBy` | `AppUser` | |
+| `approvedon_date` | `approvedOnDate` | `LocalDate` | |
+| `approvedon_userid` | `approvedBy` | `AppUser` | |
+| `activatedon_date` | `activatedOnDate` | `LocalDate` | |
+| `activatedon_userid` | `activatedBy` | `AppUser` | |
+| `closedon_date` | `closedOnDate` | `LocalDate` | |
+| `closedon_userid` | `closedBy` | `AppUser` | |
+| `rejectedon_date` | `rejectedOnDate` | `LocalDate` | |
+| `rejectedon_userid` | `rejectedBy` | `AppUser` | |
+| `withdrawnon_date` | `withdrawnOnDate` | `LocalDate` | |
+| `withdrawnon_userid` | `withdrawnBy` | `AppUser` | |
+| `reason_for_block` | `reasonForBlock` | `String` | Populated on block |
+
+### Interest & Balance Fields
+
+| Column | Java Field | Type |
+|---|---|---|
+| `nominal_annual_interest_rate` | `nominalAnnualInterestRate` | `BigDecimal(19,6)` |
+| `interest_compounding_period_enum` | `interestCompoundingPeriodType` | `Integer` → `SavingsCompoundingInterestPeriodType` |
+| `interest_posting_period_enum` | `interestPostingPeriodType` | `Integer` → `SavingsPostingInterestPeriodType` |
+| `interest_calculation_type_enum` | `interestCalculationType` | `Integer` → `SavingsInterestCalculationType` |
+| `interest_calculation_days_in_year_type_enum` | `interestCalculationDaysInYearType` | `Integer` → `SavingsInterestCalculationDaysInYearType` |
+| `min_required_opening_balance` | `minRequiredOpeningBalance` | `BigDecimal(19,6)` |
+| `lockin_period_frequency` | `lockinPeriodFrequency` | `Integer` |
+| `lockin_period_frequency_enum` | `lockinPeriodFrequencyType` | `Integer` → `SavingsPeriodFrequencyType` |
+| `lockedin_until_date_derived` | `lockedInUntilDate` | `LocalDate` |
+| `start_interest_calculation_date` | `startInterestCalculationDate` | `LocalDate` |
+| `min_balance_for_interest_calculation` | `minBalanceForInterestCalculation` | `BigDecimal(19,6)` |
+| `accrued_till_date` | `accruedTillDate` | `LocalDate` |
+
+### Overdraft & Lien Fields
+
+| Column | Java Field | Type |
+|---|---|---|
+| `allow_overdraft` | `allowOverdraft` | `boolean` |
+| `overdraft_limit` | `overdraftLimit` | `BigDecimal(19,6)` |
+| `nominal_annual_interest_rate_overdraft` | `nominalAnnualInterestRateOverdraft` | `BigDecimal(19,6)` |
+| `min_overdraft_for_interest_calculation` | `minOverdraftForInterestCalculation` | `BigDecimal(19,6)` |
+| `enforce_min_required_balance` | `enforceMinRequiredBalance` | `boolean` |
+| `min_required_balance` | `minRequiredBalance` | `BigDecimal(19,6)` |
+| `is_lien_allowed` | `lienAllowed` | `boolean` |
+| `max_allowed_lien_limit` | `maxAllowedLienLimit` | `BigDecimal(19,6)` |
+| `on_hold_funds_derived` | `onHoldFunds` | `BigDecimal(19,6)` |
+| `total_savings_amount_on_hold` | `savingsOnHoldAmount` | `BigDecimal(19,6)` |
+
+### Tax & Other Fields
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `withhold_tax` | `withHoldTax` | Triggers `WITHHOLD_TAX` transaction |
+| `tax_group_id` | `taxGroup` | `@ManyToOne TaxGroup` |
+| `withdrawal_fee_for_transfer` | `withdrawalFeeApplicableForTransfer` | |
+| `last_closed_business_date` | `lastClosedBusinessDate` | COB tracking |
+
+### Associations
+
+- `transactions` — `@OneToMany(CascadeType.ALL, mappedBy="savingsAccount")` → `List<SavingsAccountTransaction>`, ordered by `dateOf, createdDate, id`
+- `charges` — `@OneToMany(CascadeType.ALL)` → `Set<SavingsAccountCharge>`
+- `savingsOfficerHistory` — `@OneToMany(CascadeType.ALL)` → `Set<SavingsOfficerAssignmentHistory>`
+- `identifiers` — `@OneToMany(CascadeType.ALL)` → `List<InteropIdentifier>`
+- `summary` — `@Embedded SavingsAccountSummary`
+- `currency` — `@Embedded MonetaryCurrency`
+
+---
+
+## Status Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> SUBMITTED_AND_PENDING_APPROVAL : submitApplication()
+    SUBMITTED_AND_PENDING_APPROVAL --> APPROVED : approveApplication()
+    SUBMITTED_AND_PENDING_APPROVAL --> WITHDRAWN_BY_APPLICANT : applicantWithdrawsFromApplication()
+    SUBMITTED_AND_PENDING_APPROVAL --> REJECTED : rejectApplication()
+    APPROVED --> SUBMITTED_AND_PENDING_APPROVAL : undoApplicationApproval()
+    APPROVED --> ACTIVE : activate()
+    ACTIVE --> TRANSFER_IN_PROGRESS : initiateSavingsTransfer()
+    TRANSFER_IN_PROGRESS --> ACTIVE : withdrawSavingsTransfer() / rejectSavingsTransfer()
+    TRANSFER_IN_PROGRESS --> TRANSFER_ON_HOLD : (hold)
+    TRANSFER_ON_HOLD --> ACTIVE : acceptSavingsTransfer()
+    ACTIVE --> CLOSED : close()
+    ACTIVE --> PRE_MATURE_CLOSURE : prematureClose() [FD/RD]
+    ACTIVE --> MATURED : maturity date reached [FD/RD]
+```
+
+`SavingsAccountStatusType` enum values (file: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountStatusType.java`):
+
+| Value | Constant |
+|---|---|
+| 0 | `INVALID` |
+| 100 | `SUBMITTED_AND_PENDING_APPROVAL` |
+| 200 | `APPROVED` |
+| 300 | `ACTIVE` |
+| 303 | `TRANSFER_IN_PROGRESS` |
+| 304 | `TRANSFER_ON_HOLD` |
+| 400 | `WITHDRAWN_BY_APPLICANT` |
+| 500 | `REJECTED` |
+| 600 | `CLOSED` |
+| 700 | `PRE_MATURE_CLOSURE` |
+| 800 | `MATURED` |
+
+---
+
+## `SavingsAccountTransaction` Entity
+
+**Table:** `m_savings_account_transaction`
+**Class:** `org.apache.fineract.portfolio.savings.domain.SavingsAccountTransaction`
+**Ordering:** Summary wrapper orders transactions by `dateOf, createdDate, id` for reproducible interest calculations.
+
+### All Fields
+
+| Column | Java Field | Type | Notes |
+|---|---|---|---|
+| `savings_account_id` | `savingsAccount` | `@ManyToOne SavingsAccount` | Non-null FK |
+| `office_id` | `office` | `@ManyToOne Office` | Non-null |
+| `payment_detail_id` | `paymentDetail` | `@ManyToOne PaymentDetail` | Nullable |
+| `transaction_type_enum` | `typeOf` | `Integer` | Maps to `SavingsAccountTransactionType` |
+| `transaction_date` | `dateOf` | `LocalDate` | Business date of transaction |
+| `submitted_on_date` | `submittedOnDate` | `LocalDate` | Batch submission date |
+| `amount` | `amount` | `BigDecimal(19,6)` | Non-null |
+| `is_reversed` | `reversed` | `boolean` | True if undone |
+| `is_reversal` | `reversalTransaction` | `boolean` | True if this is the reversal record |
+| `original_transaction_id` | `originalTxnId` | `Long` | Points to reversed tx |
+| `external_id` | `externalId` | `ExternalId(100)` | Unique |
+| `running_balance_derived` | `runningBalance` | `BigDecimal(19,6)` | Running balance at this point |
+| `cumulative_balance_derived` | `cumulativeBalance` | `BigDecimal(19,6)` | Used for interest calc |
+| `balance_end_date_derived` | `balanceEndDate` | `LocalDate` | |
+| `balance_number_of_days_derived` | `balanceNumberOfDays` | `Integer` | |
+| `overdraft_amount_derived` | `overdraftAmount` | `BigDecimal(19,6)` | |
+| `is_manual` | `isManualTransaction` | `boolean` | |
+| `is_loan_disbursement` | `isLoanDisbursement` | `boolean` | Disbursement credit |
+| `is_lien_transaction` | `lienTransaction` | `Boolean` | Hold/release for lien |
+| `release_id_of_hold_amount` | `releaseIdOfHoldAmountTransaction` | `Long` | Links to AMOUNT_HOLD tx |
+| `reason_for_block` | `reasonForBlock` | `String` | |
+| `ref_no` | `refNo` | `String` | External reference |
+
+### `SavingsAccountTransactionType` Enum — All Values
+
+File: `fineract-core/src/main/java/org/apache/fineract/portfolio/savings/SavingsAccountTransactionType.java`
+
+| Value | Constant | Entry Type |
+|---|---|---|
+| 0 | `INVALID` | — |
+| 1 | `DEPOSIT` | CREDIT |
+| 2 | `WITHDRAWAL` | DEBIT |
+| 3 | `INTEREST_POSTING` | CREDIT |
+| 4 | `WITHDRAWAL_FEE` | DEBIT |
+| 5 | `ANNUAL_FEE` | DEBIT |
+| 6 | `WAIVE_CHARGES` | — |
+| 7 | `PAY_CHARGE` | DEBIT |
+| 8 | `DIVIDEND_PAYOUT` | CREDIT |
+| 10 | `ACCRUAL` | — |
+| 12 | `INITIATE_TRANSFER` | — |
+| 13 | `APPROVE_TRANSFER` | — |
+| 14 | `WITHDRAW_TRANSFER` | — |
+| 15 | `REJECT_TRANSFER` | — |
+| 16 | `WRITTEN_OFF` | — |
+| 17 | `OVERDRAFT_INTEREST` | DEBIT |
+| 18 | `WITHHOLD_TAX` | DEBIT |
+| 19 | `ESCHEAT` | DEBIT |
+| 20 | `AMOUNT_HOLD` | DEBIT |
+| 21 | `AMOUNT_RELEASE` | CREDIT |
+
+Note: value `9` and `11` are absent (reserved). Static factory `SavingsAccountTransaction.deposit(...)`, `SavingsAccountTransaction.withdrawal(...)` etc. are the only valid constructors — direct `new` is package-private.
+
+---
+
+## `SavingsAccountCharge` Entity
+
+**Table:** `m_savings_account_charge`
+**Class:** `org.apache.fineract.portfolio.savings.domain.SavingsAccountCharge`
+
+| Column | Java Field | Type |
+|---|---|---|
+| `savings_account_id` | `savingsAccount` | `@ManyToOne SavingsAccount` |
+| `charge_id` | `charge` | `@ManyToOne Charge` |
+| `charge_time_enum` | `chargeTime` | `Integer` → `ChargeTimeType` |
+| `charge_due_date` | `dueDate` | `LocalDate` |
+| `fee_on_month` | `feeOnMonth` | `Integer` |
+| `fee_on_day` | `feeOnDay` | `Integer` |
+| `fee_interval` | `feeInterval` | `Integer` (months between recurring charges) |
+| `charge_calculation_enum` | `chargeCalculation` | `Integer` → `ChargeCalculationType` |
+| `free_withdrawal_count` | `freeWithdrawalCount` | `Integer` |
+| `charge_reset_date` | `chargeResetDate` | `LocalDate` |
+| `calculation_percentage` | `percentage` | `BigDecimal(19,6)` |
+| `calculation_on_amount` | `amountPercentageAppliedTo` | `BigDecimal(19,6)` |
+| `amount` | `amount` | `BigDecimal(19,6)` |
+| `amount_paid_derived` | `amountPaid` | `BigDecimal(19,6)` |
+| `amount_waived_derived` | `amountWaived` | `BigDecimal(19,6)` |
+| `amount_writtenoff_derived` | `amountWrittenOff` | `BigDecimal(19,6)` |
+| `amount_outstanding_derived` | `amountOutstanding` | `BigDecimal(19,6)` |
+
+The `Charge` referenced via `charge_id` lives in `m_charge` and holds the template definition. `SavingsAccountCharge` is the per-account materialisation. Assembly is handled by `SavingsAccountChargeAssembler` in `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsAccountChargeAssembler.java`.
+
+---
+
+## `SavingsAccountSummary` Embedded Object
+
+**Class:** `org.apache.fineract.portfolio.savings.domain.SavingsAccountSummary`
+**Embedded in:** `m_savings_account` (all columns stored in the same table)
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `total_deposits_derived` | `totalDeposits` | Sum of all non-reversed DEPOSIT + DIVIDEND_PAYOUT |
+| `total_withdrawals_derived` | `totalWithdrawals` | Sum of WITHDRAWAL |
+| `total_interest_earned_derived` | `totalInterestEarned` | Calculated during interest run |
+| `total_interest_posted_derived` | `totalInterestPosted` | Booked INTEREST_POSTING txns |
+| `total_withdrawal_fees_derived` | `totalWithdrawalFees` | |
+| `total_fees_charge_derived` | `totalFeeCharge` | |
+| `total_penalty_charge_derived` | `totalPenaltyCharge` | |
+| `total_annual_fees_derived` | `totalAnnualFees` | |
+| `account_balance_derived` | `accountBalance` | Authoritative real-time balance |
+| `total_overdraft_interest_derived` | `totalOverdraftInterestDerived` | |
+| `total_withhold_tax_derived` | `totalWithholdTax` | |
+| `last_interest_calculation_date` | `lastInterestCalculationDate` | |
+| `interest_posted_till_date` | `interestPostedTillDate` | Last interest posting date |
+
+`updateSummary()` recomputes all fields from the full transaction list. `updateSummaryWithPivotConfig()` is the incremental path used in COB (Close of Business) where only delta transactions are applied.
+
+---
+
+## `SavingsOfficerAssignmentHistory` Entity
+
+**Table:** `m_savings_officer_assignment_history`
+**Class:** `org.apache.fineract.portfolio.savings.domain.SavingsOfficerAssignmentHistory`
+
+| Column | Java Field |
+|---|---|
+| `account_id` | `savingsAccount` (`@ManyToOne`) |
+| `savings_officer_id` | `savingsOfficer` (`@ManyToOne Staff`) |
+| `start_date` | `startDate` (`LocalDate`) |
+| `end_date` | `endDate` (`LocalDate`, null = current) |
+
+Created via `SavingsOfficerAssignmentHistory.createNew(account, officer, startDate)`. End date is set when a reassignment or unassignment occurs. Exceptions thrown: `SavingsOfficerAssignmentDateException`, `SavingsOfficerUnassignmentDateException`.
+
+---
+
+## `SavingsEvent` Enum
+
+**File:** `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/SavingsEvent.java`
+
+All values and their string keys used in audit/domain-event publishing:
+
+| Constant | Value |
+|---|---|
+| `SAVINGS_APPLICATION_REJECTED` | `application.rejected` |
+| `SAVINGS_APPLICATION_WITHDRAWAL_BY_CUSTOMER` | `application.withdrawal` |
+| `SAVINGS_APPLICATION_APPROVED` | `application.approval` |
+| `SAVINGS_APPLICATION_APPROVAL_UNDO` | `application.approval.undo` |
+| `SAVINGS_ACTIVATE` | `activate` |
+| `SAVINGS_DEPOSIT` | `deposit` |
+| `SAVINGS_WITHDRAWAL` | `withdraw` |
+| `SAVINGS_POST_INTEREST` | `interest.post` |
+| `SAVINGS_UNDO_TRANSACTION` | `transaction.undo` |
+| `SAVINGS_ADJUST_TRANSACTION` | `transaction.adjust` |
+| `SAVINGS_APPLY_CHARGE` | `charge.apply` |
+| `SAVINGS_WAIVE_CHARGE` | `charge.waive` |
+| `SAVINGS_PAY_CHARGE` | `charge.pay` |
+| `SAVINGS_CLOSE_ACCOUNT` | `account.close` |
+
+---
+
+## `GroupSavingsIndividualMonitoring` (GSIM)
+
+**Table:** `gsim_accounts`
+**Class:** `org.apache.fineract.portfolio.savings.domain.GroupSavingsIndividualMonitoring`
+
+GSIM is a group-savings parent record that aggregates several individual savings accounts under one umbrella for collective monitoring. A group applies once; the GSIM record holds the total expected deposit and tracks how many child accounts have been opened.
+
+| Column | Java Field | Type |
+|---|---|---|
+| `group_id` | `group` | `@ManyToOne Group` |
+| `account_number` | `accountNumber` | `String` (unique) |
+| `parent_deposit` | `parentDeposit` | `BigDecimal` |
+| `child_accounts_count` | `childAccountsCount` | `Long` |
+| `accepting_child` | `isAcceptingChild` | `Boolean` |
+| `savings_status_id` | `savingsStatus` | `Integer` |
+| `application_id` | `applicationId` | `BigDecimal` |
+
+Each child `SavingsAccount` carries a `gsim_id` FK. The `GSIMRepositoy` interface (note typo in source) is at `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/domain/GSIMRepositoy.java`. GSIM-specific commands are routed through `SavingsApplicationProcessWritePlatformService.submitGSIMApplication()`, `approveGSIMApplication()`, `rejectGSIMApplication()`, and `undoGSIMApplicationApproval()`.
+
+---
+
+## `DepositAccountOnHoldTransaction` Entity
+
+**Table:** `m_deposit_account_on_hold_transaction`
+**Class:** `org.apache.fineract.portfolio.savings.domain.DepositAccountOnHoldTransaction`
+
+Used when funds need to be frozen (lien or guarantee hold) without debiting the account balance. Two types exist — `HOLD` (type 1) and `RELEASE` (type 2) — driven by `DepositAccountOnHoldTransactionType`.
+
+| Column | Java Field | Notes |
+|---|---|---|
+| `savings_account_id` | `savingsAccount` | FK, nullable |
+| `amount` | `amount` | `BigDecimal(19,6)` |
+| `transaction_type_enum` | `transactionType` | 1=HOLD / 2=RELEASE |
+| `transaction_date` | `transactionDate` | `LocalDate` |
+| `is_reversed` | `reversed` | `boolean` |
+
+Static constructors: `DepositAccountOnHoldTransaction.hold(account, amount, date)` and `DepositAccountOnHoldTransaction.release(account, amount, date)`. These are separate from `SavingsAccountTransaction` type 20/21 (`AMOUNT_HOLD`/`AMOUNT_RELEASE`) — the on-hold table records external freeze events; the transaction table records the ledger impact.
+
+---
+
+## Service Layer
+
+### `SavingsAccountReadPlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountReadPlatformService.java`
+
+Key methods:
+- `retrieveAll(SearchParameters)` → `Page<SavingsAccountData>`
+- `retrieveOne(Long savingsId)` → `SavingsAccountData`
+- `retrieveAllTransactions(Long savingsId, DepositAccountType)` → `Collection<SavingsAccountTransactionData>`
+- `retrieveDepositTransactionTemplate(Long savingsId, DepositAccountType)` → `SavingsAccountTransactionData`
+- `retrieveActiveForLookup(Long clientId, DepositAccountType)` → used by loan disbursement
+
+### `SavingsAccountWritePlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountWritePlatformService.java`
+
+Key methods:
+- `activate(Long, JsonCommand)` — transitions to ACTIVE, applies any deferred charges
+- `deposit(Long, JsonCommand)` — creates DEPOSIT transaction
+- `withdrawal(Long, JsonCommand)` — creates WITHDRAWAL; checks balance, lock-in, min required balance
+- `calculateInterest(Long)` — recomputes `totalInterestEarned` in `SavingsAccountSummary`
+- `postInterest(SavingsAccountData, boolean, LocalDate, boolean)` — materialises INTEREST_POSTING transactions
+- `reverseTransaction(Long, Long, boolean, JsonCommand)` — creates reversal record
+- `undoTransaction(Long, Long, boolean)` — marks original as reversed
+- `adjustSavingsTransaction(Long, Long, JsonCommand)` — reverse + create new
+- `close(Long, JsonCommand)` — transitions to CLOSED
+- `addSavingsAccountCharge(JsonCommand)` / `waiveCharge(Long, Long)` / `payCharge(Long, Long, JsonCommand)` — charge management
+- `assignFieldOfficer(Long, JsonCommand)` / `unassignFieldOfficer(Long, JsonCommand)` — officer history
+- `initiateSavingsTransfer`, `withdrawSavingsTransfer`, `acceptSavingsTransfer`, `rejectSavingsTransfer` — inter-account transfer flow
+
+### `SavingsApplicationProcessWritePlatformService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsApplicationProcessWritePlatformService.java`
+
+Handles the application lifecycle:
+- `submitApplication(JsonCommand)` — creates account in SUBMITTED_AND_PENDING_APPROVAL
+- `modifyApplication(Long, JsonCommand)` — updates pre-approval fields
+- `deleteApplication(Long)` — deletes if not yet approved
+- `approveApplication(Long, JsonCommand)` — transitions to APPROVED
+- `undoApplicationApproval(Long, JsonCommand)` — reverts to SUBMITTED
+- `rejectApplication(Long, JsonCommand)` — transitions to REJECTED
+- `applicantWithdrawsFromApplication(Long, JsonCommand)` — transitions to WITHDRAWN_BY_APPLICANT
+- `createActiveApplication(SavingsAccountDataDTO)` — programmatic bypass (loan disbursement account creation)
+- GSIM variants: `submitGSIMApplication`, `approveGSIMApplication`, `rejectGSIMApplication`, `undoGSIMApplicationApproval`
+
+### `SavingsAccountDomainService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountDomainService.java`
+
+Low-level, called by the write service. Handles transactional plumbing:
+- `handleWithdrawal(account, fmt, date, amount, paymentDetail, SavingsTransactionBooleanValues, backdatedTxnsAllowedTill)` — balance check + create withdrawal tx + post journal entries
+- `handleDeposit(account, fmt, date, amount, paymentDetail, isAccountTransfer, isRegularTransaction, backdatedTxnsAllowedTill)`
+- `postJournalEntries(account, existingTxnIds, existingReversedIds, backdated)` — delegates to accounting module
+- `handleDividendPayout(account, date, amount, backdated)` — DIVIDEND_PAYOUT transaction
+- `handleReversal(account, txns, backdated)` — creates reversal records for a list of transactions
+- `handleHold(account, amount, date, lienAllowed)` — creates AMOUNT_HOLD + `DepositAccountOnHoldTransaction`
+
+### `SavingsAccountInterestPostingService`
+
+File: `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsAccountInterestPostingService.java`
+
+Single method:
+```java
+SavingsAccountData postInterest(MathContext mc,
+    LocalDate interestPostingUpToDate,
+    boolean isInterestTransfer,
+    boolean isSavingsInterestPostingAtCurrentPeriodEnd,
+    Integer financialYearBeginningMonth,
+    LocalDate postInterestOnDate,
+    boolean backdatedTxnsAllowedTill,
+    SavingsAccountData savingsAccountData);
+```
+Invoked by `SavingsSchedularInterestPoster` and the on-demand `postInterest` command.
+
+---
+
+## `SavingsSchedularInterestPoster` — Scheduled Interest Posting
+
+**File:** `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/SavingsSchedularInterestPoster.java`
+
+This is a **Lombok `@RequiredArgsConstructor`** bean, not a `@Scheduled` method itself. It is configured and invoked by `SavingsSchedularInterestPosterTask`. Flow:
+
+1. `SavingsSchedularInterestPosterTask` queries all active savings accounts and partitions them into chunks.
+2. Each chunk is handed to a `SavingsSchedularInterestPoster` instance (one per thread).
+3. `postInterest()` iterates `savingAccounts`, calling `savingsAccountWritePlatformService.postInterest(savingsAccountData, false, null, backdatedTxnsAllowedTill)` per account.
+4. Successful results accumulate in `savingsAccountDataList`.
+5. After all accounts in the chunk succeed, `batchUpdate()` writes journal entries and balance updates in a single JDBC batch at `Isolation.READ_UNCOMMITTED`.
+6. Errors are aggregated; if any remain, a `JobExecutionException` is thrown.
+
+The `backdatedTxnsAllowedTill` flag controls whether the interest period is anchored to the config date or the current business date.
+
+---
+
+## `SavingsAccountTransactionSearchService`
+
+**File:** `fineract-savings/src/main/java/org/apache/fineract/portfolio/savings/service/search/SavingsAccountTransactionSearchService.java`
+
+```java
+Page<SavingsAccountTransactionData> searchTransactions(
+    @NonNull Long savingsId,
+    @NonNull TransactionSearchRequest searchParameters);
+
+Page<JsonObject> queryAdvanced(
+    @NonNull Long savingsId,
+    @NonNull PagedLocalRequest<AdvancedQueryRequest> pagedRequest);
+```
+`TransactionSearchRequest` wraps date-range and type filters. `queryAdvanced` delegates to the Fineract advanced-search engine for ad-hoc JSON-schema queries.
+
+---
+
+## REST API Resources
+
+All resources are in `fineract-provider/src/main/java/org/apache/fineract/portfolio/savings/api/`.
+
+| Resource Class | Base Path | Notable Operations |
+|---|---|---|
+| `SavingsAccountsApiResource` | `/v1/savingsaccounts` | GET template, GET list, POST create, POST `/gsim`, GET `{id}`, GET `/external-id/{externalId}`, PUT update, PUT `/gsim/{parentId}`, POST `{id}` (commands), DELETE, bulk upload |
+| `SavingsAccountTransactionsApiResource` | `/v1/savingsaccounts/{savingsId}/transactions` | GET `{transactionId}`, POST deposit/withdrawal/hold/release, POST `{txId}` undo/reverse/adjust |
+| `SavingsAccountChargesApiResource` | `/v1/savingsaccounts/{savingsId}/charges` | GET list, GET `{chargeId}`, POST add, PUT update, DELETE, POST `{chargeId}` pay/waive/inactivate |
+| `SavingsProductsApiResource` | `/v1/savingsproducts` | CRUD for `SavingsProduct` |
+| `DepositAccountOnHoldFundTransactionsApiResource` | `/v1/savingsaccounts/{savingsId}/onholdtransactions` | GET list of on-hold transactions |
+| `InternalSavingsAccountInformationApiResource` | (internal) | Internal ledger info endpoint |
+
+Commands dispatched via `POST {accountId}?command=`:
+`approve`, `undoapproval`, `reject`, `withdrawnByApplicant`, `activate`, `calculateInterest`, `postInterest`, `close`, `assignSavingsOfficer`, `unassignSavingsOfficer`, `modifyApplication`, `blockAccount`, `unblockAccount`, `blockCredit`, `unblockCredit`, `blockDebit`, `unblockDebit`
+
+---
+
+## Exceptions
+
+All in package `org.apache.fineract.portfolio.savings.exception` unless noted:
+
+| Class | Trigger |
+|---|---|
+| `SavingsAccountNotFoundException` | Account ID or external ID not found |
+| `SavingsAccountTransactionNotFoundException` | Transaction ID not found |
+| `SavingsAccountBlockedException` | Transaction attempted on blocked account |
+| `SavingsAccountCreditsBlockedException` | Credit to a credits-blocked account |
+| `SavingsAccountDebitsBlockedException` | Debit from a debits-blocked account |
+| `SavingsAccountClosingNotAllowedException` | Close attempted with disqualifying state |
+| `InsufficientAccountBalanceException` | Withdrawal exceeds available balance |
+| `SavingsTransferTransactionsCannotBeUndoneException` | Attempt to undo a transfer tx |
+| `SavingsActivityPriorToClientTransferException` | Backdated tx before client transfer |
+| `TransactionUpdateNotAllowedException` | Modification of a non-adjustable tx |
+| `TransactionBeforePivotDateNotAllowed` | COB pivot date violation |
+| `PostInterestAsOnDateException` | Invalid `postInterestOnDate` |
+| `PostInterestClosingDateException` | Interest post on closing date |
+| `SavingsOfficerAssignmentDateException` | Assignment date conflict |
+| `SavingsOfficerAssignmentException` | Business rule on assignment |
+| `SavingsOfficerUnassignmentDateException` | Unassignment date conflict |
+| `SavingsOfficerUnassignmentException` | Business rule on unassignment |
+| `SavingsProductNotFoundException` | Product not found |
+| `SavingsAccountChargeNotFoundException` | (package `charge.exception`) |
+| `SavingsAccountChargeCannotBeWaivedException` | (package `charge.exception`) |
+| `SavingsAccountChargeWithoutMandatoryFieldException` | (package `charge.exception`) |
+
+---
+
+## Gotchas & Invariants
+
+- **SINGLE_TABLE inheritance:** `deposit_type_enum` is `insertable=true, updatable=false` on `SavingsAccount` but `insertable=false, updatable=false` on the mapped `depositType` field — do not try to change this column.
+- **Interest calculation order:** Transactions must be sorted by `(dateOf, createdDate, id)` before computing running balances. The `SavingsAccountTransactionComparator` enforces this.
+- **Reversal vs. Undo:** `reversed=true` marks the original; a separate record with `reversalTransaction=true` is created for the reversal itself. Both records stay in `m_savings_account_transaction`.
+- **Overdraft:** When `allowOverdraft=false` and balance would go negative, `InsufficientAccountBalanceException` is thrown from `SavingsAccount.validateAccountBalanceDoesNotBecomeNegative`.
+- **Lien and on-hold funds:** `on_hold_funds_derived` and `total_savings_amount_on_hold` are separate columns. The first is used for general holds (AMOUNT_HOLD tx); the second for lien-specific amounts.
+- **Batch posting:** `SavingsSchedularInterestPoster.batchUpdate()` uses `READ_UNCOMMITTED` isolation — avoid cross-account queries in the same transaction to prevent dirty-read issues.
+- **GSIM approval:** Approving a GSIM parent triggers approval of all child savings accounts in sequence via `SavingsApplicationProcessWritePlatformService.approveGSIMApplication()`.
